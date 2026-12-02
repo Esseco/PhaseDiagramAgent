@@ -55,10 +55,42 @@ def review(state, target_ids, client=None):
     digest = hashlib.sha256(
         json.dumps(evidence, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
     ).hexdigest()
+    from pathlib import Path
+
+    from phase_agent.analysis.cost.estimate_task_cost import estimate_task_cost
+
     totals, unknown = [], []
     rows = []
+    budgets = (state.get("confirmed_config") or {}).get("budgets")
     for t in selected:
-        cost = t.get("planned_relative_cost", t.get("budget"))
+        cost = t.get("planned_relative_cost")
+        if cost is None:
+            cost = t.get("budget")
+        if cost is None:
+            cost = t.get("estimated_cost")
+        if cost is None and t.get("stage") and budgets:
+            atom_count = t.get("atom_count")
+            if atom_count is None and t.get("structure_path"):
+                path = Path(str(t["structure_path"]))
+                if path.exists():
+                    try:
+                        from ase.io import read as ase_read
+
+                        atom_count = len(ase_read(str(path)))
+                    except Exception:
+                        atom_count = None
+            try:
+                est = estimate_task_cost(
+                    t["stage"],
+                    atom_count=atom_count,
+                    budgets=budgets,
+                    state=state,
+                )
+                scenarios = est.get("scenarios") or []
+                if scenarios:
+                    cost = scenarios[0].get("estimated_cost")
+            except (KeyError, ValueError, TypeError):
+                cost = None
         valid = (
             isinstance(cost, (int, float))
             and not isinstance(cost, bool)

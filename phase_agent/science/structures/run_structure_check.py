@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from Process_AL_MC.structure_check import check_structure
+from mat_core.struct.analysis.framework_check import check_structure
 
 from phase_agent.science.structures.boundary_utils import load_structure
 from phase_agent.science.structures.identify_branch import identify_branch_parameters

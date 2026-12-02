@@ -128,10 +128,47 @@ def _extrapolation_monitor_factory():
     return lambda atoms: CollapseMonitor(atoms, encoder, stop_on_extrapolation=False)
 
 
-def _threshold_monitor_factory(threshold):
-    """Apply a scope-specific threshold while preserving the original monitor."""
-    if isinstance(threshold, bool) or threshold not in (1.0, 3.0):
+MACE_FEATURE_THRESHOLDS = (20.0, 50.0)
+VALID_FEATURE_THRESHOLDS = (1.0, 3.0, 20.0, 50.0)
+
+
+def _mace_monitor_factory(
+    model_path,
+    *,
+    head=None,
+    device="cpu",
+    default_dtype="float64",
+    threshold=20.0,
+    stop_on_extrapolation=False,
+):
+    """MACE element_mean Δ(L1+L2) monitors; reuse the relaxing calculator when attached."""
+    del stop_on_extrapolation  # worker monitors record failures and never abort relaxation
+    from phase_agent.science.mlip.mace_collapse_monitor import mace_collapse_monitor_factory
+
+    def load_calculator():
+        from Process_MLIP import create_mace_calculator
+
+        return create_mace_calculator(
+            str(model_path), device=device, head=head, default_dtype=default_dtype
+        )
+
+    return mace_collapse_monitor_factory(
+        threshold, calculator_loader=load_calculator if model_path else None
+    )
+
+
+def _threshold_monitor_factory(threshold, *, model_path=None, mace_head=None, device="cpu"):
+    """Apply a scope-specific threshold (MACE 20/50 or legacy M3GNet 1/3)."""
+    if isinstance(threshold, bool) or threshold not in VALID_FEATURE_THRESHOLDS:
         raise ValueError("invalid_feature_difference_threshold")
+    if threshold in MACE_FEATURE_THRESHOLDS:
+        return _mace_monitor_factory(
+            model_path,
+            head=mace_head,
+            device=device,
+            threshold=threshold,
+            stop_on_extrapolation=False,
+        )
     factory = _extrapolation_monitor_factory()
     if threshold == 1.0:
         return factory
@@ -155,15 +192,30 @@ def _threshold_monitor_factory(threshold):
     return make
 
 
+def _call_threshold_monitor_factory(threshold, *, model_path=None, mace_head=None, device="cpu"):
+    params = inspect.signature(_threshold_monitor_factory).parameters
+    if "model_path" in params:
+        return _threshold_monitor_factory(
+            threshold, model_path=model_path, mace_head=mace_head, device=device
+        )
+    return _threshold_monitor_factory(threshold)
+
+
 def run_mace_worker(job: dict) -> dict:
     output = Path(job["output_directory"])
     output.mkdir(parents=True, exist_ok=True)
     parameters = dict(job.get("parameters") or {})
     operation = job["operation"]
-    feature_threshold = parameters.pop("feature_difference_threshold", 1.0)
-    if isinstance(feature_threshold, bool) or feature_threshold not in (1.0, 3.0):
+    framework_name = str(parameters.get("framework") or "mace").lower()
+    default_threshold = (
+        (20.0 if parameters.get("model_refresh_operation") else 50.0)
+        if framework_name == "mace"
+        else 1.0
+    )
+    feature_threshold = parameters.pop("feature_difference_threshold", default_threshold)
+    if isinstance(feature_threshold, bool) or feature_threshold not in VALID_FEATURE_THRESHOLDS:
         raise ValueError("invalid_feature_difference_threshold")
-    if parameters.get("model_refresh_operation") and feature_threshold != 1.0:
+    if parameters.get("model_refresh_operation") and feature_threshold not in (1.0, 20.0):
         raise ValueError("model_refresh_feature_threshold_must_be_one")
     if operation == "predict":
         from phase_agent.science.mlip.predict_structure import predict_structure
@@ -217,16 +269,19 @@ def run_mace_worker(job: dict) -> dict:
             structure_path = output / "initial_relaxed.vasp"
             write(structure_path, atoms, format="vasp", direct=True)
             final_difference = monitor.check_final(atoms)
+            from phase_agent.science.mlip.mace_collapse_monitor import compact_monitor_failures
             from phase_agent.tools.remote.integrity import file_checksum
 
+            bounded_failures, failure_count = compact_monitor_failures(monitor.failures)
             return {
                 "status": "completed",
                 "optimizer": "BFGS",
                 "extrapolation_monitor": {
                     "final_feature_difference": final_difference,
                     "feature_difference_threshold": feature_threshold,
-                    "extrapolation_failure": bool(monitor.failures),
-                    "failures": monitor.failures,
+                    "extrapolation_failure": bool(failure_count),
+                    "failure_count": failure_count,
+                    "failures": bounded_failures,
                 },
                 "structure_path": str(structure_path),
                 "structure_checksum": file_checksum(structure_path),
@@ -256,12 +311,15 @@ def run_mace_worker(job: dict) -> dict:
         initial_atoms = read_atoms(
             source, format="vasp" if source.suffix.lower() == ".vasp" else None
         )
-        monitor = _threshold_monitor_factory(feature_threshold)(initial_atoms)
+        device = parameters.pop("device", "cuda")
+        monitor = _call_threshold_monitor_factory(
+            feature_threshold, model_path=model_path, mace_head=mace_head, device=device
+        )(initial_atoms)
         result = relax_structure_mace(
             job["structure_path"],
             model_path,
             output_path=structure_path,
-            device=parameters.pop("device", "cuda"),
+            device=device,
             head=mace_head,
             default_dtype=parameters.pop("mace_default_dtype", "float64"),
             fmax=parameters.pop("fmax", 0.05),
@@ -276,6 +334,18 @@ def run_mace_worker(job: dict) -> dict:
         monitor_result = result.get("extrapolation_monitor") or {}
         if monitor_result:
             monitor_result["feature_difference_threshold"] = feature_threshold
+            if isinstance(monitor_result.get("failures"), list):
+                from phase_agent.science.mlip.mace_collapse_monitor import (
+                    compact_monitor_failures,
+                )
+
+                bounded_failures, failure_count = compact_monitor_failures(
+                    monitor_result["failures"]
+                )
+                monitor_result["failures"] = bounded_failures
+                monitor_result["failure_count"] = max(
+                    int(monitor_result.get("failure_count") or 0), failure_count
+                )
         result["relaxation_observation"] = {
             "structure_id": _relaxation_input_identity(
                 AseAtomsAdaptor.get_structure(initial_atoms)
@@ -368,7 +438,18 @@ def run_mace_worker(job: dict) -> dict:
     }
     if framework != "mace":
         raise ValueError("extrapolation_monitor_mc_requires_mace_backend")
-    constructor["relaxation_monitor_factory"] = _threshold_monitor_factory(feature_threshold)
+    main_idx = int(parameters.get("main_model_index", 0))
+    mc_model_path = (
+        model_paths[main_idx]
+        if model_paths and 0 <= main_idx < len(model_paths)
+        else (model_paths[0] if model_paths else job.get("model_path"))
+    )
+    constructor["relaxation_monitor_factory"] = _call_threshold_monitor_factory(
+        feature_threshold,
+        model_path=mc_model_path,
+        mace_head=mace_head,
+        device=constructor["device"],
+    )
     if model_paths:
         constructor["model_paths"] = model_paths
     accepted = inspect.signature(LayeredOxide_MCOrderingClass).parameters

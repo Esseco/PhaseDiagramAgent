@@ -171,8 +171,10 @@ def prepare_parent_first_bundle(
         or any(i not in available for i in ids)
     ):
         raise ValueError("parent_first_parent_selection_invalid")
-    model, model_sha, _ = original_round_model(state, {}, "mace-mh-1")
-    if initial_direct and not model_sha:
+    model, model_sha, _ = original_round_model(
+        state, state.get("confirmed_config") or {}, "mace-mh-1"
+    )
+    if not model_sha:
         model_sha = parameters.get("model_sha256") or model.get("model_sha256")
     if (
         model.get("framework", "").lower() != "mace"
@@ -247,6 +249,8 @@ def prepare_parent_first_bundle(
         }
         if dft_settings is not None:
             manifest["dft_settings"] = dft_settings
+        if parameters.get("include_relaxed_parents"):
+            manifest["include_relaxed_parents"] = True
         (root / "input_manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf8"
         )

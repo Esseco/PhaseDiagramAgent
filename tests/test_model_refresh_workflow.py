@@ -518,3 +518,55 @@ def test_batch_id_remains_unique_after_skipping_preserved_directory(tmp_path, mo
     second = runner.prepare(first["state"])
     assert first["batch"]["batch_id"] == "remote-000002"
     assert second["batch"]["batch_id"] == "remote-000003"
+
+
+def test_refresh_preview_collects_unassessed_structures_when_no_prior_mlip_results(tmp_path):
+    from ase.build import bulk
+    from ase.io import write
+    from phase_agent.persistence.ledger.phase_data_manager import PhaseDataManager
+    from phase_agent.tools.workflows.model_refresh_state import refresh_preview
+
+    pos = tmp_path / "O3.vasp"
+    atoms = bulk("Cu", "fcc", a=3.6)
+    atoms.set_chemical_symbols(["Na", "Co", "O", "O"][: len(atoms)])
+    write(pos, bulk("NaCl", "rocksalt", a=4.5), format="vasp")
+    # Write a proper Na-Co-O structure
+    from ase import Atoms
+
+    nacoo2 = Atoms("NaCoO2", positions=[[0, 0, 0], [1.4, 1.4, 1.4], [0.7, 0.7, 0.7], [2.1, 2.1, 2.1]], cell=[4.0, 4.0, 4.0], pbc=True)
+    write(pos, nacoo2, format="vasp")
+
+    manager = PhaseDataManager({"P": ["O3"], "H": {"O3": [[[1, 0, 0], [0, 1, 0], [0, 0, 1]]]}, "TM_ratio": {"Co": 1}})
+    bid = manager.add_branch(P="O3", H=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], x=1.0, T=["Co"], composition={"Na": 1, "Co": 1, "O": 2})
+    sid = manager.add_structure(
+        branch_id=bid,
+        arrangement=[0],
+        composition={"Na": 1, "Co": 1, "O": 2},
+        source_path=str(pos),
+    )
+
+    state = {
+        "mlip_energy_policy": "latest_valid_per_structure_v1",
+        "active_model": {"version": "finetuned-v1"},
+        "active_model_version": "finetuned-v1",
+        "phase_records": [{"task_id": "dft-1", "structure_id": sid}],
+        "model_refresh": {
+            "status": "approval_required",
+            "old_model_version": "mace-mh-1",
+            "new_model_version": "finetuned-v1",
+            "wave": 0,
+            "old_diagram": {
+                "status": "unknown",
+                "reason": "no_results_for_active_model",
+                "entries": [],
+                "model_version": "mace-mh-1",
+            },
+        },
+    }
+    from phase_agent.configuration.defaults.default_budget_rules import default_budget_rules
+
+    config = {"budgets": default_budget_rules(), "mlip": {"relax_parameters": {"fmax": 0.05}}}
+    plan = refresh_preview(state, manager, config)
+    assert len(plan["candidates"]) == 1
+    assert plan["candidates"][0]["structure_id"] == sid
+    assert plan["candidates"][0]["selection_reason"] == "unassessed"

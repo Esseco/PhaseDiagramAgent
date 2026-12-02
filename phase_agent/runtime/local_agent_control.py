@@ -871,7 +871,7 @@ class LocalAgentControl:
                 with FileLock(str(Path(ledger_path).resolve()) + ".lock", timeout=30):
                     refresh_if_changed(manager, ledger_path)
 
-            def signature():
+            def disk_signature():
                 from phase_agent.runtime.codex.context import shared_codex_identity
                 from phase_agent.persistence.state.read_versions import read_identity
 
@@ -880,6 +880,11 @@ class LocalAgentControl:
                     file_signature(config_path),
                     file_signature(editable),
                     file_signature(ledger_path),
+                )
+
+            def signature():
+                return (
+                    *disk_signature(),
                     _data_digest(manager.data) if isinstance(manager, PhaseDataManager) else None,
                     _json_digest(
                         {
@@ -896,7 +901,7 @@ class LocalAgentControl:
             if cached and cached[0] == before:
                 record_read_metric("codex_context_hit")
                 result = deepcopy(cached[1])
-                if signature() != before:
+                if disk_signature() != before[:4]:
                     raise ValueError("codex_context_sources_changed_during_build")
                 return result
             names = (

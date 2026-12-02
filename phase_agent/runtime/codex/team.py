@@ -15,6 +15,7 @@ class Start(Input):
     question: str = Field(min_length=1, max_length=1000)
     consult: list[Role] | None = Field(default=None, max_length=2)
     human_directed: bool = False
+    target_tool: str | None = None
     compact: bool = True
 
     @field_validator("consult")
@@ -92,6 +93,7 @@ class Feedback(Revision):
     supersedes: list[str] = Field(default_factory=list, max_length=100)
     role_tasks: dict[Role, SpecialistTask] | None = None
     human_directed: bool | None = None
+    auto_propose: bool = False
     compact: bool = True
 
 
@@ -205,7 +207,7 @@ def call_team_tool(control, name, arguments):
             value.team_id, value.revision, value.plan.model_dump(), compact=value.compact
         )
     if name == "phase_team_feedback":
-        return team.feedback(
+        fb_result = team.feedback(
             value.team_id,
             value.revision,
             value.decision,
@@ -217,6 +219,14 @@ def call_team_tool(control, name, arguments):
             if value.role_tasks is not None
             else None,
         )
+        if (
+            value.auto_propose
+            and value.decision == "accept"
+            and isinstance(fb_result, dict)
+            and fb_result.get("status") == "ready_to_propose"
+        ):
+            return team.propose(value.team_id, value.revision, compact=value.compact)
+        return fb_result
     if name == "phase_team_plot_dft":
         return team.plot_dft_draft(value.team_id, value.revision)
     if name == "phase_team_propose":

@@ -59,12 +59,16 @@ def prepare_remote_branch_generation_bundle(
         "    run_remote_branch_generation(Path('branch_gen_manifest.json'), Path('output'))\n",
         encoding="utf-8",
     )
+    from phase_agent.tools.remote.slurm_walltime import estimate_slurm_walltime
+
+    branch_time = estimate_slurm_walltime("branch_gen_cpu", count=len(packed_parents))["slurm_time"]
     slurm_path = out / "submit_cpu.sh"
     slurm_path.write_text(
         "#!/usr/bin/env bash\n"
         "#SBATCH --job-name=branch-gen-cpu\n"
         "#SBATCH --ntasks=1\n"
         "#SBATCH --cpus-per-task=16\n"
+        f"#SBATCH --time={branch_time}\n"
         "set -euo pipefail\n"
         'cd -- "${SLURM_SUBMIT_DIR:?}"\n'
         "python3 run_branch_gen.py\n",

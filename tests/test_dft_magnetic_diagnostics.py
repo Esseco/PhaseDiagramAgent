@@ -27,7 +27,7 @@ def test_local_warning_retained_and_cached():
     assert report["anomalous_atoms"][0]["element"] == "Mn"
     assert incoming["outputs"]["magnetic_check"].get("status") is None
     assert checked["status"] == "completed" and checked["outputs"]["energy"] == -9
-    with patch("Process_Vasp.check_layered_oxide_moments", side_effect=AssertionError("must reuse")):
+    with patch("mat_core.vasp.check_layered_oxide_moments", side_effect=AssertionError("must reuse")):
         assert diagnose_result_magnetism(checked, manager()) == checked
     state = {}
     record_dft_products(state, checked)
@@ -51,7 +51,7 @@ def test_missing_is_unknown_and_phase_can_establish_layered():
 
 def test_remote_missing_reader_doesnt_change_energy_labels(tmp_path):
     struct = Structure.from_dict(result()["outputs"]["structure"])
-    with patch("Process_Vasp.read_dft_magnetic_data", side_effect=OSError("missing OUTCAR")):
+    with patch("mat_core.vasp.read_dft_magnetic_data", side_effect=OSError("missing OUTCAR")):
         report = extract_magnetic_diagnostics(tmp_path, SimpleNamespace(final_structure=struct, ionic_steps=[{}]))
     assert report["status"] == "unknown"
 
@@ -76,7 +76,7 @@ def test_parser_keeps_relax_frames_and_warning(tmp_path):
     parsed = SimpleNamespace(final_structure=struct, final_energy=-9, converged=True,
         converged_ionic=True, ionic_steps=frames, parameters={"NELM": 50})
     (tmp_path / "vasprun.xml").write_text("synthetic", encoding="utf-8")
-    with patch("Process_Vasp.read_dft_magnetic_data", return_value={
+    with patch("mat_core.vasp.read_dft_magnetic_data", return_value={
             "status": "available", "elements": ["Fe", "Mn", "O"], "moments": [4.3, 1, 0]}):
         stored = parse_vasp_result(tmp_path, parser=lambda _: parsed)
     assert stored["status"] == "completed", stored

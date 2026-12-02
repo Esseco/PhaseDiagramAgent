@@ -233,8 +233,14 @@ class CodexOffline:
             ) == training_state.get("active_model_version"):
                 from phase_agent.tools.workflows.model_refresh_gate import advance_refresh
 
+                from phase_agent.persistence.ledger.phase_data_manager import PhaseDataManager
+
+                ledger = getattr(self.handler, "ledger_path", None)
+                mgr = PhaseDataManager.load(ledger) if ledger else None
                 training_state, refresh_waiting = advance_refresh(
-                    training_state, refresh_wait_decision or ""
+                    training_state,
+                    refresh_wait_decision or "",
+                    manager=mgr,
                 )
             if training_state != updated:
                 _save_runner_state(training_state, self.handler.state_path)

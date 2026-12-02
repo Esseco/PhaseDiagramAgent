@@ -27,7 +27,14 @@ def active_model_diagram(state, fallback=None):
             )
         )
         and refresh.get("new_model_version") == model
-        and refresh.get("status") in {"approval_required", "pending", "running", "waiting_results"}
+        and refresh.get("status")
+        in {
+            "approval_required",
+            "pending",
+            "running",
+            "waiting_results",
+            "abandoned_extrapolation",
+        }
     ):
         # The retained previous hull is a baseline, not a current-model result.
         return {

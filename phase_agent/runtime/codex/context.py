@@ -219,21 +219,42 @@ def ensure_codex_round_budget_review(action, decision_context):
         return action
     tool = action.get("tool") or action.get("action_type")
     team = action.get("_decision_team") or {}
+    human_accepted = team.get("backend") == "codex_native" and any(
+        event.get("kind") == "human_accept" and event.get("revision") == team.get("revision")
+        for event in team.get("human_review") or []
+        if isinstance(event, dict)
+    )
     approved_relax_mc = (
         tool == "prepare_local_batch_files"
         and action.get("operation") == "prepare_relax_mc_batch"
         and (action.get("parameters") or {}).get("mode") == "relax_mc_inputs"
         and bool((action.get("parameters") or {}).get("relax_mc_preview"))
-        and team.get("backend") == "codex_native"
-        and any(
-            event.get("kind") == "human_accept" and event.get("revision") == team.get("revision")
-            for event in team.get("human_review") or []
-            if isinstance(event, dict)
-        )
+        and human_accepted
     )
-    if tool not in {"select_dft_candidates", "generate_branches"} and not approved_relax_mc:
+    approved_team_action = human_accepted and tool in {
+        "update_mlip",
+        "prepare_local_batch_files",
+    }
+    if (
+        tool
+        not in {
+            "select_dft_candidates",
+            "generate_branches",
+            "restart_failed_task",
+            "allocate_mc_bohb",
+        }
+        and not approved_relax_mc
+        and not approved_team_action
+    ):
         return action
-    choice = "supplement_dft" if tool == "select_dft_candidates" else "new_search"
+    choice = (
+        "finetune"
+        if tool == "update_mlip"
+        else "supplement_dft"
+        if tool in {"select_dft_candidates", "restart_failed_task", "prepare_local_batch_files"}
+        and not approved_relax_mc
+        else "new_search"
+    )
     budget = action.get("budget")
     estimated = budget if type(budget) in (int, float) and budget >= 0 else None
     selected_benefit = (

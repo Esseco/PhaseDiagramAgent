@@ -152,13 +152,22 @@ def _business_state_is_clean_for_stale_checkpoint(state_path, *, pending_plan_id
     if recovery.get("status") != "clear" or recovery.get("unsettled"):
         old_issues = recovery.get("unsettled") or []
         audited = state.get("execution_reconciliations") or {}
+
         def audited_issue(item):
             invocation = (item.get("identity") or {}).get("invocation_id")
             record = audited.get(invocation) or {}
-            return bool(invocation and record.get("resolution") in {
-                "verified_no_effect", "verified_registered_effects", "verified_abandoned_staging"
-            } and (record.get("identity") or {}).get("invocation_id") == invocation
-                and record.get("evidence") and record.get("reviewed_at"))
+            return bool(
+                invocation
+                and record.get("resolution")
+                in {
+                    "verified_no_effect",
+                    "verified_registered_effects",
+                    "verified_abandoned_staging",
+                }
+                and (record.get("identity") or {}).get("invocation_id") == invocation
+                and record.get("evidence")
+                and record.get("reviewed_at")
+            )
 
         if not old_issues or not all(audited_issue(item) for item in old_issues):
             return False
@@ -223,11 +232,19 @@ def _business_state_is_clean_for_stale_checkpoint(state_path, *, pending_plan_id
     for key, reservation in (state.get("budget_reservations") or {}).items():
         if not isinstance(reservation, dict):
             return False
+        if (
+            reservation.get("stage") == "update_mlip"
+            and float(reservation.get("reserved_cost") or 0.0) == 0.0
+            and float(reservation.get("relative_cost") or 0.0) == 0.0
+            and not reservation.get("reconciliation_required")
+        ):
+            continue  # Zero-cost update_mlip handoff reservation is not an active HPC hold.
         if is_refresh_planning_hold(state, key, reservation):
             continue  # Keep the allowance; fresh analysis decides its next use.
         if terminal_reservation_is_proven(state, key, reservation):
             continue  # Terminal execution is separate from unresolved cost accounting.
         from phase_agent.tools.state.scheduler_terminal_evidence import user_waived_dft_reservation
+
         if user_waived_dft_reservation(state, key, reservation):
             continue  # User stopped waiting; keep the existing unsettled cost reservation.
         try:
@@ -321,7 +338,11 @@ def _pending_approval_for_request(state_path, invocation_id, human_feedback, *, 
             try:
                 pending = indexed.get("pending_execution_policies") or {}
                 indexed.verify(remember=True)
-                return invocation_id if isinstance(pending, dict) and invocation_id in pending else None
+                return (
+                    invocation_id
+                    if isinstance(pending, dict) and invocation_id in pending
+                    else None
+                )
             except IndexUnavailable:
                 pass  # The authoritative reader also supports unindexed and older state.
         state = _read_business_state(state_path)

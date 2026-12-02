@@ -62,7 +62,17 @@ def test_busy_studio_blocks_mutation_without_calling_it(tmp_path):
             lambda: calls.append(1), request_id="busy", request={"route": "/phase/decision"}
         )
         done = wait(store, operation["operation_id"])
-    assert done["status"] == "blocked" and calls == []
+    assert (
+        done["status"] == "blocked" and done.get("zero_execution_lock_busy") is True and calls == []
+    )
+    # Retrying the exact same request after lock is released must succeed instead of replaying blocked
+    retried = store.submit(
+        lambda: calls.append(1) or {"status": "completed"},
+        request_id="busy",
+        request={"route": "/phase/decision"},
+    )
+    done2 = wait(store, retried["operation_id"])
+    assert done2["status"] == "completed" and calls == [1]
 
 
 def test_changed_request_cannot_reuse_idempotency_key(tmp_path):

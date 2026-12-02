@@ -96,7 +96,7 @@ work, plan, transfer = ns['unpack'](root, extra_payloads=ns['EXTRA_PAYLOADS'])
 runtime = work / 'runtime'
 sys.path.insert(0, str(runtime))
 os.environ['PYTHONPATH'] = os.pathsep.join([str(runtime), str(fake)])
-from Process_Vasp.workflows import atomate_runner
+from mat_core.vasp.workflows import atomate_runner
 from pymatgen.core import Structure
 atomate_runner._validate = lambda path, stage: Structure.from_str((path / 'final.vasp').read_text(), fmt='poscar')
 

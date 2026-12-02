@@ -7,7 +7,7 @@ from pathlib import Path
 
 def check_na_layer_uniformity(structure_path, composition, *, target_layers=3, structure_data=None):
     """Return an observed result or an explicit reason it is unavailable."""
-    rule = f"Process_Vasp.structure.check_layer_equal(Na, target_layers={target_layers}, EL_Equal=False)"
+    rule = f"mat_core.vasp.structures.check_layer_equal(Na, target_layers={target_layers}, EL_Equal=False)"
     if not (composition or {}).get("Na"):
         return {"uniform": None, "status": "not_applicable", "rule": rule}
     try:
@@ -17,7 +17,7 @@ def check_na_layer_uniformity(structure_path, composition, *, target_layers=3, s
         return {"uniform": None, "status": "invalid_structure_path", "rule": rule}
     try:
         from pymatgen.core import Structure
-        from Process_Vasp.structure import check_layer_equal
+        from mat_core.vasp.structures import check_layer_equal
     except ImportError:
         return {"uniform": None, "status": "py_code_unavailable", "rule": rule}
     try:

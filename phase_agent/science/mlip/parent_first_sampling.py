@@ -38,6 +38,76 @@ def _feature_checkpoint_sha(path):
     return digest.hexdigest()
 
 
+def extract_pca_coords_from_cache(cache_path, selected_items, *, reference_count=0, sources=None):
+    """Compute lightweight 2D PCA coordinates for cached candidate and reference frames."""
+    cache_file = Path(cache_path)
+    if not cache_file.is_file():
+        return None
+    import h5py
+    import numpy as np
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+
+    with h5py.File(cache_file, "r") as handle:
+        if "features" not in handle:
+            return None
+        features = np.asarray(handle["features"][:], dtype=float)
+        if (
+            features.ndim != 2
+            or len(features) < 2
+            or features.shape[1] < 1
+            or not np.isfinite(features).all()
+        ):
+            return None
+        cached_sources = (
+            json.loads(handle.attrs["sources"]) if "sources" in handle.attrs else sources
+        )
+        indices = handle["indices"][:] if "indices" in handle else None
+
+    scaled = StandardScaler().fit_transform(features)
+    n_components = min(2, scaled.shape[0], scaled.shape[1])
+    if np.allclose(scaled, 0.0):
+        pc1 = [0.0] * len(features)
+        pc2 = [0.0] * len(features)
+        explained = [0.0] * n_components
+    else:
+        pca = PCA(n_components=n_components).fit(scaled)
+        coords = pca.transform(scaled)
+        pc1 = [round(float(v), 5) for v in coords[:, 0]]
+        pc2 = [round(float(v), 5) for v in coords[:, 1]] if n_components >= 2 else [0.0] * len(pc1)
+        explained = [
+            round(float(v), 6) if math.isfinite(float(v)) else 0.0
+            for v in pca.explained_variance_ratio_[:n_components]
+        ]
+
+    selected_rows = []
+    row_lookup = None
+    for item in selected_items or []:
+        row = item.get("feature_row")
+        if isinstance(row, int) and not isinstance(row, bool) and 0 <= row < len(features):
+            selected_rows.append(row)
+            continue
+        if row_lookup is None and cached_sources is not None and indices is not None:
+            row_lookup = {
+                (str(Path(cached_sources[int(src)]).resolve()), int(frame)): pos
+                for pos, (src, frame) in enumerate(indices)
+                if 0 <= int(src) < len(cached_sources)
+            }
+        if row_lookup is not None and item.get("source") is not None:
+            key = (str(Path(item["source"]).resolve()), item.get("frame"))
+            if key in row_lookup:
+                selected_rows.append(row_lookup[key])
+
+    return {
+        "n_frames": len(features),
+        "reference_count": int(reference_count),
+        "explained_variance_ratio": explained,
+        "pc1": pc1,
+        "pc2": pc2,
+        "selected_rows": selected_rows,
+    }
+
+
 def run_parent_first_sampling(
     parents,
     references,
@@ -56,6 +126,7 @@ def run_parent_first_sampling(
     binding=None,
     sampling_method="direct",
     feature_difference_threshold=1.0,
+    include_relaxed_parents=False,
     relax_fn=None,
     encoder_factory=None,
     extract_fn=None,
@@ -74,7 +145,7 @@ def run_parent_first_sampling(
     if (
         isinstance(feature_difference_threshold, bool)
         or not isinstance(feature_difference_threshold, (int, float))
-        or float(feature_difference_threshold) not in {1.0, 3.0}
+        or float(feature_difference_threshold) not in {1.0, 3.0, 20.0, 50.0}
     ):
         raise ValueError("parent_first_feature_threshold_invalid")
     feature_threshold = float(feature_difference_threshold)
@@ -239,6 +310,16 @@ def run_parent_first_sampling(
                         "final_feature_difference": float(score),
                     }
                 )
+                relaxations.append(
+                    {
+                        "parent_record_id": parent["record_id"],
+                        "input_sha256": parent["sha256"],
+                        "relaxed_sha256": result["structure_checksum"],
+                        "optimizer_converged": False,
+                        "n_perturbations": 0,
+                        "monitor": monitor,
+                    }
+                )
                 continue
             if not tm_order_preserved(read(src), read(final)):
                 raise ValueError("parent_first_tm_order_changed:" + parent["record_id"])
@@ -292,9 +373,25 @@ def run_parent_first_sampling(
                     "relaxed_sha256": _sha(final),
                     "optimizer_converged": True,
                     "n_perturbations": generated["n_frames"],
+                    **({"n_relaxation_frames": 1} if include_relaxed_parents else {}),
                     "monitor": monitor,
                 }
             )
+        if include_relaxed_parents:
+            for parent, final, _ in relaxed_parents:
+                relaxed_path = str(Path(final).resolve())
+                identities[relaxed_path] = [
+                    {
+                        "parent_record_id": parent["record_id"],
+                        "parent_sha256": parent["sha256"],
+                        "relaxed_sha256": _sha(final),
+                        "branch_id": parent.get("branch_id"),
+                        "phase": parent.get("phase"),
+                        "H": parent.get("H"),
+                        "x_Na_per_O2": parent.get("x_Na_per_O2"),
+                        "candidate_kind": "relaxed_parent",
+                    }
+                ]
         (checkpoint / "candidate_exclusions.json").write_text(
             json.dumps({"geometry_excluded": geometry_excluded}, ensure_ascii=False, indent=2),
             encoding="utf8",
@@ -388,6 +485,10 @@ def run_parent_first_sampling(
                 source, frame = int(source), int(frame)
                 if source < nref:
                     kept.append(position)
+                elif source < nref + nparent:
+                    if include_relaxed_parents:
+                        differences[(parent_paths[source - nref], frame)] = 0.0
+                        kept.append(position)
                 elif source >= nref + nparent:
                     parent_index = source - nref - nparent
                     if not 0 <= parent_index < nparent:
@@ -457,11 +558,18 @@ def run_parent_first_sampling(
                 n_select=target,
                 seed=seed,
             )
-            nref_nparent = len(reference_paths) + len(parent_paths)
+            nref = len(reference_paths)
+            nref_nparent = nref + len(parent_paths)
+            cand_row_positions = np.flatnonzero(~ref_mask)
             selected = [
                 {
-                    "source": candidate_paths[int(cand_indices[i][0]) - nref_nparent],
+                    "source": (
+                        parent_paths[int(cand_indices[i][0]) - nref]
+                        if int(cand_indices[i][0]) < nref_nparent
+                        else candidate_paths[int(cand_indices[i][0]) - nref_nparent]
+                    ),
                     "frame": int(cand_indices[i][1]),
+                    "feature_row": int(cand_row_positions[i]),
                 }
                 for i in chosen_idx
             ]
@@ -478,6 +586,14 @@ def run_parent_first_sampling(
             selected = json.loads(
                 (selection_dir / "selected_indices.json").read_text(encoding="utf8")
             )
+        pca_coords = extract_pca_coords_from_cache(
+            cache,
+            selected,
+            reference_count=len(reference_paths),
+            sources=[*reference_paths, *parent_paths, *candidate_paths],
+        )
+        if pca_coords is not None:
+            report = {**report, "pca_coords": pca_coords}
         if len(selected) != target or report.get("n_samples") != target:
             raise ValueError("parent_first_direct_count_not_met")
         exported = root / "export"
@@ -589,6 +705,7 @@ def main(argv=None):
         binding=binding,
         sampling_method=data.get("sampling_method", "direct"),
         feature_difference_threshold=data.get("feature_difference_threshold", 1.0),
+        include_relaxed_parents=bool(data.get("include_relaxed_parents", False)),
     )
     print(json.dumps(result, ensure_ascii=False))
 

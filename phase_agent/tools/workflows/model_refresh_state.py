@@ -126,21 +126,28 @@ def refresh_preview(state, manager, config):
         state.get("mlip_energy_policy") or (config.get("model_refresh") or {}).get("energy_policy")
     ) == "latest_valid_per_structure_v1"
     recovery = state.get("extrapolation_recovery_cycle") or {}
-    recovery_refresh = (recovery.get("policy_version") == "epoch_refresh_v1"
-                        and recovery.get("status") == "awaiting_new_model_refresh"
-                        and recovery.get("replacement_model_version") == refresh["new_model_version"])
+    recovery_refresh = (
+        recovery.get("policy_version") == "epoch_refresh_v1"
+        and recovery.get("status") == "awaiting_new_model_refresh"
+        and recovery.get("replacement_model_version") == refresh["new_model_version"]
+    )
     if recovery_refresh:
-        if (diagram.get("status") != "completed"
+        if (
+            diagram.get("status") != "completed"
             or diagram.get("version") != recovery.get("baseline_hull_version")
             or diagram.get("model_version") != recovery.get("baseline_model_version")
-            or diagram != recovery.get("baseline_diagram")):
+            or diagram != recovery.get("baseline_diagram")
+        ):
             raise ValueError("外推恢复的上一有效凸包证据不一致")
         vertices = []
         for entry in diagram.get("entries") or []:
             ehull = entry.get("ehull")
             is_vertex = entry.get("is_stable") is True or (
-                "is_stable" not in entry and isinstance(ehull, (int, float))
-                and not isinstance(ehull, bool) and 0 <= ehull < 0.001)
+                "is_stable" not in entry
+                and isinstance(ehull, (int, float))
+                and not isinstance(ehull, bool)
+                and 0 <= ehull < 0.001
+            )
             if is_vertex:
                 vertices.append(entry)
         if not vertices:
@@ -148,46 +155,15 @@ def refresh_preview(state, manager, config):
         # The failed refresh cannot supply a baseline. Apply the normal H/D
         # screening and full far-hull prediction to the last trusted baseline instead.
         from phase_agent.analysis.phase.phase_quality_reports import get_phase_quality_report
-        review_state = {**state, "active_model_version": old,
-                        "phase_diagrams": {**(state.get("phase_diagrams") or {}), "mlip": diagram}}
-        report = get_phase_quality_report(review_state, snapshot=diagram)
-        high, reference_ehull = _hd_reference(diagram, report)
-        for entry in diagram.get("entries") or []:
-            is_high = entry.get("record_id") in high
-            selected_entry = entry if is_high else {
-                **entry, "ehull": reference_ehull[entry["record_id"]], "ehull_unit": "eV/atom"}
-            append(selected_entry, mixed=True, hd_required=is_high)
-    elif latest_policy:
-        from phase_agent.analysis.phase.update_phase_diagram import update_phase_diagram
-
-        if not state.get("phase_records"):
-            raise ValueError("新 epoch 刷新缺少可核验的历史相图记录；不能用单模型或空数据替代")
-        latest = update_phase_diagram(
-            state["phase_records"],
-            active_model_version=old,
-            output_state=state,
-            latest_per_structure=True,
-            latest_only=True,
-        )["diagrams"]["mlip"]
-        if latest.get("status") != "completed":
-            detail = (
-                latest.get("issues")
-                or latest.get("reason")
-                or latest.get("error")
-                or latest.get("status")
-                or "unknown"
-            )
-            raise ValueError("最新结构能量谱系未解决，不能生成刷新预览：" + str(detail))
-        from phase_agent.analysis.phase.phase_quality_reports import get_phase_quality_report
 
         review_state = {
             **state,
             "active_model_version": old,
-            "phase_diagrams": {**(state.get("phase_diagrams") or {}), "mlip": latest},
+            "phase_diagrams": {**(state.get("phase_diagrams") or {}), "mlip": diagram},
         }
-        report = get_phase_quality_report(review_state, snapshot=latest)
-        high, reference_ehull = _hd_reference(latest, report)
-        for entry in latest.get("entries") or []:
+        report = get_phase_quality_report(review_state, snapshot=diagram)
+        high, reference_ehull = _hd_reference(diagram, report)
+        for entry in diagram.get("entries") or []:
             is_high = entry.get("record_id") in high
             selected_entry = (
                 entry
@@ -199,6 +175,57 @@ def refresh_preview(state, manager, config):
                 }
             )
             append(selected_entry, mixed=True, hd_required=is_high)
+    elif latest_policy:
+        from phase_agent.analysis.phase.update_phase_diagram import update_phase_diagram
+
+        no_prior_mlip = diagram.get("reason") == "no_results_for_active_model" and not (
+            diagram.get("entries") or []
+        )
+        if not state.get("phase_records"):
+            if not no_prior_mlip:
+                raise ValueError("新 epoch 刷新缺少可核验的历史相图记录；不能用单模型或空数据替代")
+            latest = None
+        else:
+            latest = update_phase_diagram(
+                state["phase_records"],
+                active_model_version=old,
+                output_state=state,
+                latest_per_structure=True,
+                latest_only=True,
+            )["diagrams"]["mlip"]
+            if latest.get("status") != "completed":
+                detail = (
+                    latest.get("issues")
+                    or latest.get("reason")
+                    or latest.get("error")
+                    or latest.get("status")
+                    or "unknown"
+                )
+                if not (no_prior_mlip and detail == "no_identified_energy_records"):
+                    raise ValueError("最新结构能量谱系未解决，不能生成刷新预览：" + str(detail))
+                latest = None
+        if latest is not None:
+            from phase_agent.analysis.phase.phase_quality_reports import get_phase_quality_report
+
+            review_state = {
+                **state,
+                "active_model_version": old,
+                "phase_diagrams": {**(state.get("phase_diagrams") or {}), "mlip": latest},
+            }
+            report = get_phase_quality_report(review_state, snapshot=latest)
+            high, reference_ehull = _hd_reference(latest, report)
+            for entry in latest.get("entries") or []:
+                is_high = entry.get("record_id") in high
+                selected_entry = (
+                    entry
+                    if is_high
+                    else {
+                        **entry,
+                        "ehull": reference_ehull[entry["record_id"]],
+                        "ehull_unit": "eV/atom",
+                    }
+                )
+                append(selected_entry, mixed=True, hd_required=is_high)
     else:
         for entry in diagram.get("entries") or []:
             append(entry)
@@ -224,7 +251,9 @@ def refresh_preview(state, manager, config):
                     raise ValueError("注册结构缺少可用于凸包的有效MLIP结果：" + str(sid))
         append({"structure_id": sid})
     plan = build_model_refresh_plan(
-        candidates, old_version=old, new_version=refresh["new_model_version"],
+        candidates,
+        old_version=old,
+        new_version=refresh["new_model_version"],
         include_all=False,
     )
     if recovery_refresh:
@@ -239,7 +268,7 @@ def refresh_preview(state, manager, config):
             "high_record_ids": sorted(high),
             "reference_scope": "counterfactual_selection_only",
         }
-    elif latest_policy:
+    elif latest_policy and latest is not None:
         plan["energy_policy"] = "latest_valid_per_structure_v1"
         plan["energy_source_models"] = latest.get("source_model_versions", [])
         plan["mixed_model_versions"] = latest.get("mixed_model_versions", False)
@@ -250,6 +279,10 @@ def refresh_preview(state, manager, config):
             "high_record_ids": sorted(high),
             "reference_scope": "counterfactual_selection_only",
         }
+    elif latest_policy:
+        plan["energy_policy"] = "latest_valid_per_structure_v1"
+        plan["energy_source_models"] = []
+        plan["mixed_model_versions"] = False
     if not plan["candidates"]:
         raise ValueError("累计结构池为空，不能生成刷新方案")
     from phase_agent.analysis.cost.calibrate_relative_cost import calibrate_relative_cost
@@ -293,7 +326,10 @@ def refresh_preview(state, manager, config):
         raise ValueError("刷新模型路径与激活版本不一致")
     plan["relax_parameters"] = deepcopy((config.get("mlip") or {}).get("relax_parameters") or {})
     if refresh.get("reopened_from_plan") and not recovery_refresh:
-        from phase_agent.tools.workflows.model_refresh_reuse import archived_refresh, matching_refresh_results
+        from phase_agent.tools.workflows.model_refresh_reuse import (
+            archived_refresh,
+            matching_refresh_results,
+        )
 
         prior = archived_refresh(state, refresh["reopened_from_plan"])
         if prior is None:

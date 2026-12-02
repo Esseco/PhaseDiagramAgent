@@ -64,12 +64,16 @@ def prepare_remote_dft_manifest_bundle(
         "    materialize_remote_dft_batch(Path('dft_batch_manifest.json'), Path('dft_jobs'))\n",
         encoding="utf-8",
     )
+    from phase_agent.tools.remote.slurm_walltime import estimate_slurm_walltime
+
+    prep_time = estimate_slurm_walltime("dft_prep_cpu", count=len(manifest_tasks))["slurm_time"]
     prep_sh = out / "prepare_cpu.sh"
     prep_sh.write_text(
         "#!/usr/bin/env bash\n"
         "#SBATCH --job-name=dft-prep-cpu\n"
         "#SBATCH --ntasks=1\n"
         "#SBATCH --cpus-per-task=4\n"
+        f"#SBATCH --time={prep_time}\n"
         "set -euo pipefail\n"
         'cd -- "${SLURM_SUBMIT_DIR:?}"\n'
         "python3 materialize_dft.py\n",

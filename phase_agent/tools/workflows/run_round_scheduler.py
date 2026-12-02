@@ -119,6 +119,8 @@ def run_round_scheduler(
         "dft_budget": active["strategy"]["dft_budget"],
         "dft_selection_owner": "decision_layer",
     }
-    active.setdefault("invocations", {})[invocation_id] = deepcopy(response)
+    from phase_agent.tools.workflows.compact_action_history import compact_action_history
+
+    active.setdefault("invocations", {})[invocation_id] = compact_action_history(response)
     current["active_round"] = active
     return {**response, "state": current, "round": active, "idempotent_replay": False}

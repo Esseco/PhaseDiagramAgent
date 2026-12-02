@@ -547,24 +547,30 @@ def _assess_workflow_round(frame):
             category="io",
         )
         return {**frame, "feedback": feedback}
+    before_state = feedback["state"]
     feedback["state"] = timed_call(
         "round_same_frame_checks",
         refresh_dft_comparisons,
-        feedback["state"],
+        before_state,
         assessment=assessment,
         manager=manager,
-        evaluator=_dft_comparison_evaluator(runtime_adapters, effective_config, feedback["state"]),
+        evaluator=_dft_comparison_evaluator(runtime_adapters, effective_config, before_state),
     )
+    comparisons_refreshed = feedback["state"] is not before_state
     # Persist analysis products before asking the LLM what to do next. The
     # proposal must follow the recovered-round analysis, not precede its export.
     from phase_agent.analysis.feedback.export_dft_products import export_dft_products
 
-    timed_call(
-        "round_dft_export",
-        export_dft_products,
-        feedback["state"],
-        effective_config.get("phase_diagram_directory"),
-    )
+    phase_diagram_directory = effective_config.get("phase_diagram_directory")
+    if comparisons_refreshed or not export_dft_products(
+        feedback["state"], phase_diagram_directory, check_reuse_only=True
+    ):
+        timed_call(
+            "round_dft_export",
+            export_dft_products,
+            feedback["state"],
+            phase_diagram_directory,
+        )
     from phase_agent.analysis.convergence.feedback_cycles import record_feedback_cycle
 
     timed_call("round_feedback_cycle", record_feedback_cycle, feedback["state"])

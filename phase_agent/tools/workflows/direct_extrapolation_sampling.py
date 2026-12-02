@@ -42,10 +42,15 @@ def valid_direct_receipt(receipt):
 
 def successful_dft_references(state):
     """Return verified finished DFT geometries as DIRECT coverage references."""
-    references = [r for r in state.get("dft_dataset_records") or []
-                  if r.get("status") == "completed" and r.get("checks_passed") is True
-                  and r.get("converged") is True and r.get("final_frame_valid") is True
-                  and r.get("training_ready") is True]
+    references = [
+        r
+        for r in state.get("dft_dataset_records") or []
+        if r.get("status") == "completed"
+        and r.get("checks_passed") is True
+        and r.get("converged") is True
+        and r.get("final_frame_valid") is True
+        and r.get("training_ready") is True
+    ]
     if any(not r.get("task_id") or not isinstance(r.get("structure"), dict) for r in references):
         raise ValueError("direct_reference_frame_invalid")
     return [{"task_id": r["task_id"], "structure": deepcopy(r["structure"])} for r in references]
@@ -66,6 +71,7 @@ def _whole_batch_candidates(state, tasks, scope, model):
     supplement = state.get("endpoint_supplement") or {}
     if supplement:
         from phase_agent.evidence.endpoint_supplement import supplement_facts
+
         facts = supplement_facts(state)
         if not facts or facts.get("invalid"):
             raise ValueError("direct_endpoint_supplement_invalid")
@@ -158,22 +164,33 @@ def _mc_batch_candidates(tasks, scope, model):
         task = tasks[tid]
         output = task.get("outputs") or {}
         if task.get("stage") == "relax_and_feature":
-            initial, _ = _whole_batch_candidates({"tasks": [task], "active_model_version": model},
-                                                 tasks, {tid}, model)
+            initial, _ = _whole_batch_candidates(
+                {"tasks": [task], "active_model_version": model}, tasks, {tid}, model
+            )
             rows.extend(initial)
             continue
         if task.get("stage") != "deep_search":
             raise ValueError("direct_mc_task_stage_invalid:" + tid)
         observations = output.get("relaxation_observations") or []
         steps = output.get("actual_mc_steps")
-        if (output.get("relaxation_observations_complete") is not True or type(steps) is not int
-            or steps < 0 or len(observations) != steps + 1):
+        if (
+            output.get("relaxation_observations_complete") is not True
+            or type(steps) is not int
+            or steps < 0
+            or len(observations) != steps + 1
+        ):
             raise ValueError("direct_mc_complete_frame_inventory_required:" + tid)
         for index, observation in enumerate(observations):
-            path, checksum = observation.get("structure_path"), observation.get("structure_checksum")
-            if (observation.get("monitor_complete") is not True
+            path, checksum = (
+                observation.get("structure_path"),
+                observation.get("structure_checksum"),
+            )
+            if (
+                observation.get("monitor_complete") is not True
                 or type(observation.get("extrapolation_failure")) is not bool
-                or not path or not checksum):
+                or not path
+                or not checksum
+            ):
                 raise ValueError("direct_mc_complete_frame_inventory_required:" + tid)
             try:
                 actual = _hash(path)
@@ -181,12 +198,21 @@ def _mc_batch_candidates(tasks, scope, model):
                 raise ValueError("direct_mc_frame_unavailable:" + tid) from error
             if actual != checksum:
                 raise ValueError("direct_mc_frame_checksum_invalid:" + tid)
-            rows.append({"candidate_id": f"DIRECT-{tid}-{index}", "source_task_id": tid,
-                         "structure_id": task.get("structure_id"), "branch_id": task.get("branch_id"),
-                         "structure_path": path, "structure_sha256": checksum, "model_version": model,
-                         "extrapolation_failure": observation["extrapolation_failure"],
-                         "final_feature_difference": observation.get("final_feature_difference"),
-                         "candidate_origin": "direct_recovery", "qbc": {"status": "not_available_exact_current_geometry"}})
+            rows.append(
+                {
+                    "candidate_id": f"DIRECT-{tid}-{index}",
+                    "source_task_id": tid,
+                    "structure_id": task.get("structure_id"),
+                    "branch_id": task.get("branch_id"),
+                    "structure_path": path,
+                    "structure_sha256": checksum,
+                    "model_version": model,
+                    "extrapolation_failure": observation["extrapolation_failure"],
+                    "final_feature_difference": observation.get("final_feature_difference"),
+                    "candidate_origin": "direct_recovery",
+                    "qbc": {"status": "not_available_exact_current_geometry"},
+                }
+            )
     return rows, {}
 
 
@@ -254,23 +280,29 @@ def prepare_direct_sampling(*, action, context):
 
     if (
         scope_id == "epoch_refresh"
-        and
-        state.get("endpoint_supplement")
+        and state.get("endpoint_supplement")
         and extrapolation_review(state).get("failure_count") is None
     ):
         raise ValueError("direct_extrapolation_evidence_invalid")
     route = parameters.get("recovery_route", "extrapolation")
     if route == "extrapolation":
-        candidates, materialize = (_whole_batch_candidates(state, tasks, scope, model)
-                                   if scope_id == "epoch_refresh" else _mc_batch_candidates(tasks, scope, model))
+        candidates, materialize = (
+            _whole_batch_candidates(state, tasks, scope, model)
+            if scope_id == "epoch_refresh"
+            else _mc_batch_candidates(tasks, scope, model)
+        )
         if {r["source_task_id"] for r in candidates} != scope:
             raise ValueError("direct_batch_candidates_missing_or_duplicated")
         perturbation_excluded = None
     elif route == "perturbation":
         from phase_agent.tools.workflows.perturbation_direct import perturbation_candidates
+
         candidates, perturbation_excluded = perturbation_candidates(
-            state, state.get("perturbation_recovery_batch") or {}, scope_id=scope_id,
-            round_digest=round_facts["evidence_digest"])
+            state,
+            state.get("perturbation_recovery_batch") or {},
+            scope_id=scope_id,
+            round_digest=round_facts["evidence_digest"],
+        )
         materialize = {}
     else:
         raise ValueError("direct_recovery_route_invalid")
@@ -282,7 +314,12 @@ def prepare_direct_sampling(*, action, context):
     eligible = []
     for row in candidates:
         score = row.get("final_feature_difference")
-        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or score < 0:
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+            or score < 0
+        ):
             excluded["unknown"] += 1
         elif score > 1:
             excluded["above_threshold"] += 1
@@ -298,7 +335,10 @@ def prepare_direct_sampling(*, action, context):
     candidates = list(unique.values())
     approved_target = None
     if route == "perturbation":
-        from phase_agent.tools.workflows.perturbation_direct import approved_perturbation_direct_target
+        from phase_agent.tools.workflows.perturbation_direct import (
+            approved_perturbation_direct_target,
+        )
+
         approved_target = approved_perturbation_direct_target(state)
         if approved_target is not None:
             if target != approved_target:
@@ -338,7 +378,10 @@ def prepare_direct_sampling(*, action, context):
         "round_evidence_digest": round_facts["evidence_digest"],
         "target": target,
         "feature_difference_filter": {"maximum": 1.0, "excluded": excluded},
-        "candidates": [(r["candidate_id"], r["structure_sha256"], r["final_feature_difference"]) for r in candidates],
+        "candidates": [
+            (r["candidate_id"], r["structure_sha256"], r["final_feature_difference"])
+            for r in candidates
+        ],
         "references": [{"task_id": r["task_id"], "structure": r["structure"]} for r in references],
     }
     if parameters.get("extrapolation_policy_version") == "epoch_refresh_v1":
@@ -360,11 +403,14 @@ def prepare_direct_sampling(*, action, context):
     legacy = root / "model_epoch_unrecorded" / "direct_sampling" / digest[:16]
     previous_receipt = (state.get("direct_sampling_results") or {}).get(scope_id) or {}
     current_cycle = state.get("extrapolation_recovery_cycle") or {}
-    same_receipt = (previous_receipt.get("source_digest") == digest
-                    and valid_direct_receipt(previous_receipt)
-                    and (not current_cycle or current_cycle.get("direct_source_digest") == digest))
+    same_receipt = (
+        previous_receipt.get("source_digest") == digest
+        and valid_direct_receipt(previous_receipt)
+        and (not current_cycle or current_cycle.get("direct_source_digest") == digest)
+    )
     if parameters.get("extrapolation_policy_version") == "epoch_refresh_v1" and not same_receipt:
         from phase_agent.evidence.extrapolation_recovery import epoch_recovery_policy
+
         policy = epoch_recovery_policy(state, round_facts, legacy=True)
         if policy != {"status": "sampling_required", "route": route}:
             raise ValueError("direct_epoch_policy_rejected:" + str(policy.get("status")))
@@ -372,12 +418,19 @@ def prepare_direct_sampling(*, action, context):
     old_directory = epoch_directory / digest[:16]
     if parameters.get("extrapolation_policy_version") == "epoch_refresh_v1":
         from phase_agent.evidence.extrapolation_recovery import recovery_label_facts
+
         cycle = state.get("extrapolation_recovery_cycle") or {}
-        progress = recovery_label_facts(state) if cycle.get("policy_version") == "epoch_refresh_v1" else {}
+        progress = (
+            recovery_label_facts(state) if cycle.get("policy_version") == "epoch_refresh_v1" else {}
+        )
         from phase_agent.evidence.extrapolation_policy import recovery_lineage
+
         attempt = progress.get("attempt_count", 0) + 1
         metadata = recovery_lineage(cycle, model, round_facts["evidence_digest"], epoch)
-        directory = epoch_directory / f"round_{metadata['extrapolation_round']:02d}_attempt_{attempt:02d}_{route}_{digest[:16]}"
+        directory = (
+            epoch_directory
+            / f"round_{metadata['extrapolation_round']:02d}_attempt_{attempt:02d}_{route}_{digest[:16]}"
+        )
         if same_receipt:
             directory = Path(previous_receipt["plan_path"]).parent
         elif old_directory.exists():
@@ -403,7 +456,11 @@ def prepare_direct_sampling(*, action, context):
             if parameters.get("extrapolation_policy_version") != "epoch_refresh_v1":
                 raise ValueError("direct_existing_receipt_conflict")
             from phase_agent.evidence.extrapolation_recovery import epoch_recovery_policy
-            if epoch_recovery_policy(state, round_facts, legacy=True) != {"status": "sampling_required", "route": route}:
+
+            if epoch_recovery_policy(state, round_facts, legacy=True) != {
+                "status": "sampling_required",
+                "route": route,
+            }:
                 raise ValueError("direct_existing_receipt_conflict")
         state.setdefault("direct_sampling_results", {})[scope_id] = manifest
         _register_selected_candidates(state, manifest, candidates)
@@ -422,7 +479,9 @@ def prepare_direct_sampling(*, action, context):
     from phase_agent.runtime.turn_process import process_event
     import h5py
 
-    process_event("DIRECT 开始", {"结构数": len(candidates), "DFT参考数": len(references), "目标数": target})
+    process_event(
+        "DIRECT 开始", {"结构数": len(candidates), "DFT参考数": len(references), "目标数": target}
+    )
     base = directory.parent
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".direct-", dir=base) as temporary:
@@ -462,8 +521,14 @@ def prepare_direct_sampling(*, action, context):
 
         def progress(count):
             if count % progress_step == 0 or count == total_frames:
-                process_event("DIRECT 特征计算", {"已完成": count, "总帧数": total_frames,
-                              "耗时秒": round(time.perf_counter() - extraction_started, 1)})
+                process_event(
+                    "DIRECT 特征计算",
+                    {
+                        "已完成": count,
+                        "总帧数": total_frames,
+                        "耗时秒": round(time.perf_counter() - extraction_started, 1),
+                    },
+                )
 
         extract(paths, encoder, cache, progress=progress)
         extraction_seconds = time.perf_counter() - extraction_started
@@ -473,6 +538,11 @@ def prepare_direct_sampling(*, action, context):
         )
         sampling_seconds = time.perf_counter() - sampling_started
         selected = json.loads((stage / "selected/selected_indices.json").read_text(encoding="utf8"))
+        from phase_agent.science.mlip.parent_first_sampling import extract_pca_coords_from_cache
+
+        pca_coords = extract_pca_coords_from_cache(cache, selected, reference_count=len(references))
+        if pca_coords is not None:
+            sampling = {**sampling, "pca_coords": pca_coords}
         bypath = {str(path): row for path, row in zip(paths[len(references) > 0 :], candidates)}
         chosen = []
         for item in selected:
@@ -508,9 +578,18 @@ def prepare_direct_sampling(*, action, context):
             branch = ((getattr(manager, "data", {}) or {}).get("branches") or {}).get(
                 source_task.get("branch_id"), {}
             )
-            chosen[-1]["phase"] = source_task.get("actual_phase") or source_task.get("source_phase") or branch.get("P")
-            chosen[-1]["phase_basis"] = ("task" if source_task.get("actual_phase") or source_task.get("source_phase")
-                                          else "parent_branch" if branch.get("P") else "unknown")
+            chosen[-1]["phase"] = (
+                source_task.get("actual_phase")
+                or source_task.get("source_phase")
+                or branch.get("P")
+            )
+            chosen[-1]["phase_basis"] = (
+                "task"
+                if source_task.get("actual_phase") or source_task.get("source_phase")
+                else "parent_branch"
+                if branch.get("P")
+                else "unknown"
+            )
             chosen[-1]["H"] = branch.get("H")
         if len(chosen) != sampling["n_samples"] or len({r["candidate_id"] for r in chosen}) != len(
             chosen
@@ -559,9 +638,16 @@ def prepare_direct_sampling(*, action, context):
         manifest = {
             "source_digest": digest,
             "recovery_route": route,
-            **({"policy_version": "epoch_refresh_v1"} if parameters.get("extrapolation_policy_version") == "epoch_refresh_v1" else {}),
-            "recovery_approval_record_id": ((state.get("perturbation_recovery_batch") or {}).get("approval_record_id")
-                                              if route == "perturbation" else context.get("approval_record_id")),
+            **(
+                {"policy_version": "epoch_refresh_v1"}
+                if parameters.get("extrapolation_policy_version") == "epoch_refresh_v1"
+                else {}
+            ),
+            "recovery_approval_record_id": (
+                (state.get("perturbation_recovery_batch") or {}).get("approval_record_id")
+                if route == "perturbation"
+                else context.get("approval_record_id")
+            ),
             "perturbation_excluded": perturbation_excluded,
             "model_version": model,
             "scope_id": scope_id,
@@ -575,10 +661,12 @@ def prepare_direct_sampling(*, action, context):
             "selected": chosen,
             "feature_model": encoder.metadata,
             "sampling": sampling,
-            "timing_seconds": {"model_initialization": model_seconds,
-                               "feature_extraction": extraction_seconds,
-                               "sampling": sampling_seconds,
-                               "total_before_publish": time.perf_counter() - started},
+            "timing_seconds": {
+                "model_initialization": model_seconds,
+                "feature_extraction": extraction_seconds,
+                "sampling": sampling_seconds,
+                "total_before_publish": time.perf_counter() - started,
+            },
             "plan_sha256": _hash(plan),
             "inventory_sha256": _hash(inventory),
             "plan_path": str(directory / "selection.md"),
@@ -598,6 +686,7 @@ def prepare_direct_sampling(*, action, context):
 def _publish_direct_step(state, root, receipt):
     try:
         from phase_agent.analysis.feedback.analysis_events import direct_event
+
         direct_event(state, root, receipt)
         (state.get("analysis_step_diagnostics") or {}).pop("direct", None)
     except (OSError, ValueError, KeyError, TypeError) as error:

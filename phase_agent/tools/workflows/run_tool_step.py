@@ -145,7 +145,20 @@ def _initialize_tool_step(
     )
     current.setdefault("action_records", [])
     current.setdefault("pending_execution_policies", {})
-    cached = current.get("invocations", {}).get(invocation_id)
+    invocations = current.get("invocations")
+    if isinstance(invocations, dict):
+        cached = invocations.get(invocation_id)
+    elif isinstance(invocations, list):
+        cached = next(
+            (
+                row
+                for row in invocations
+                if isinstance(row, dict) and row.get("invocation_id") == invocation_id
+            ),
+            None,
+        )
+    else:
+        cached = None
     waiting = (
         cached is not None
         and invocation_id in current["pending_execution_policies"]
@@ -439,9 +452,10 @@ def _prepare_tool_proposal(frame):
             for task in current.get("tasks") or []
         )
         stored_retry = (
-            (previous.get("tool") or previous.get("action_type")) == "restart_failed_task"
-            and (previous.get("parameters") or {}).get("repair_profile") == "dft_recalculation"
-        )
+            previous.get("tool") or previous.get("action_type")
+        ) == "restart_failed_task" and (previous.get("parameters") or {}).get(
+            "repair_profile"
+        ) == "dft_recalculation"
         if not can_review_retry or (stored and not stored_retry):
             return pairing_block
     if (
@@ -693,8 +707,10 @@ def _prepare_tool_proposal(frame):
     if pairing_block is not None:
         candidate_action = proposal.get("raw_action") or {}
         if not (
-            (candidate_action.get("tool") or candidate_action.get("action_type")) == "restart_failed_task"
-            and (candidate_action.get("parameters") or {}).get("repair_profile") == "dft_recalculation"
+            (candidate_action.get("tool") or candidate_action.get("action_type"))
+            == "restart_failed_task"
+            and (candidate_action.get("parameters") or {}).get("repair_profile")
+            == "dft_recalculation"
         ):
             return pairing_block
 
@@ -858,7 +874,9 @@ def _approval_graph_node(frame):
             policy["final_action"] = normalize_action(policy["final_action"])
             from phase_agent.agents.simulation.agent import validate_frozen_plan
 
-            if (policy["final_action"].get("parameters") or {}).get("repair_profile") == "dft_recalculation":
+            if (policy["final_action"].get("parameters") or {}).get(
+                "repair_profile"
+            ) == "dft_recalculation":
                 from phase_agent.agents.simulation.dft_recalculation import validate_action
 
                 validate_action(policy["final_action"], current)
@@ -941,7 +959,7 @@ def _approval_graph_node(frame):
                 deepcopy((stored or {}).get("feedback_history") or []),
             ),
         )
-        current.setdefault("decisions", []).append(deepcopy(response))
+        current.setdefault("decisions", []).append(compact_action_history(response))
         _store_completed(current, invocation_id, response)
         if not (frame.get("context") or {}).get("_event_state_owned"):
             current = call_with_optimizations(
@@ -1154,10 +1172,14 @@ def _dispatch_graph_node(frame):
                         (registry.get(action.get("tool")) or {}).get("handler"),
                         "_returns_owned_state",
                         False,
-                    ) is True
-                    or (action.get("tool") == "prepare_local_batch_files"
+                    )
+                    is True
+                    or (
+                        action.get("tool") == "prepare_local_batch_files"
                         and action.get("operation") == "prepare_mlip_relax"
-                        and (action.get("parameters") or {}).get("selection_scope") == "candidate_ids")
+                        and (action.get("parameters") or {}).get("selection_scope")
+                        == "candidate_ids"
+                    )
                 )
             )
         },

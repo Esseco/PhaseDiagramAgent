@@ -57,8 +57,10 @@ def rebase(value, root, *, portable=False):
         if isinstance(item, dict):
             # Reference names (O1/O3/P3) are dynamic keys, but their string
             # values are paths and must travel with the archived package.
-            return {k: convert(v, "path" if key == "phase_references" and isinstance(v, str) else k)
-                    for k, v in item.items()}
+            return {
+                k: convert(v, "path" if key == "phase_references" and isinstance(v, str) else k)
+                for k, v in item.items()
+            }
         if isinstance(item, list):
             return [convert(v, key) for v in item]
         if isinstance(item, str) and key in PATH_KEYS and item:
@@ -78,8 +80,10 @@ def rebase(value, root, *, portable=False):
     return convert(value)
 
 
-def script(profile, command, *, name):
+def script(profile, command, *, name, walltime=None):
     options = {"job-name": name, **profile.get("slurm_options", {})}
+    if walltime and not options.get("time"):
+        options["time"] = walltime
     options.pop("array", None)
     for key, value in options.items():
         if "\n" in str(key) + str(value) or "\r" in str(key) + str(value):

@@ -29,7 +29,7 @@ from phase_agent.tools.workflows.create_dft_comparison_evaluator import (
     create_dft_comparison_evaluator,
 )
 from phase_agent.tools.workflows.create_workflow_handlers import _update_mlip
-from Process_Vasp.workflows import atomate_runner
+from mat_core.vasp.workflows import atomate_runner
 
 
 @pytest.fixture

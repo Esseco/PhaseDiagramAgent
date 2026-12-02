@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from hashlib import sha256
+import importlib
 import json
 import os
 from pathlib import Path
@@ -723,6 +724,7 @@ _TOOLS = (
                 "proposal_hash": {"type": "string"},
                 "comment": {"type": "string"},
                 "include_details": {"type": "boolean"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 10},
             },
             "additionalProperties": False,
         },
@@ -880,8 +882,82 @@ class CodexMcpServer:
         self.project_roots = tuple(
             Path(root).expanduser().resolve() for root in project_roots if str(root).strip()
         )
+        self._package_root = Path(__file__).resolve().parents[2]
+        self._module_mtimes: dict[str, int] = {}
+        self._last_reload_check_ns: int = 0
+        self._seed_module_mtimes()
         if runtime_config is not None:
             self._select_project(runtime_config)
+
+    def _seed_module_mtimes(self) -> None:
+        for name, mod in list(sys.modules.items()):
+            if not name.startswith("phase_agent"):
+                continue
+            path = getattr(mod, "__file__", None)
+            if not path:
+                continue
+            try:
+                resolved = Path(path).resolve()
+                if resolved.is_relative_to(self._package_root):
+                    self._module_mtimes[name] = resolved.stat().st_mtime_ns
+            except OSError:
+                continue
+
+        import time
+
+        self._last_reload_check_ns = time.time_ns()
+
+    def _hot_reload_if_needed(self) -> list[str]:
+        """Reload changed phase_agent modules between idle MCP tool calls."""
+        global CodexOffline, call_team_tool
+        if self._codex_factory is not CodexOffline:
+            return []
+        ui_ops = sys.modules.get("phase_agent.runtime.ui_operations")
+        if ui_ops is not None and getattr(ui_ops, "_workers", None):
+            return []
+        changed: list[tuple[str, Any, int]] = []
+        for name, mod in list(sys.modules.items()):
+            if (
+                not name.startswith("phase_agent")
+                or name in {"phase_agent.runtime.codex.mcp", "__main__"}
+                or mod is None
+            ):
+                continue
+            path = getattr(mod, "__file__", None)
+            if not path:
+                continue
+            try:
+                resolved = Path(path).resolve()
+                if not resolved.is_relative_to(self._package_root):
+                    continue
+                mtime = resolved.stat().st_mtime_ns
+            except OSError:
+                continue
+            prev = self._module_mtimes.get(name)
+            if prev is None:
+                self._module_mtimes[name] = mtime
+                if mtime > self._last_reload_check_ns:
+                    changed.append((name, mod, mtime))
+            elif mtime != prev:
+                changed.append((name, mod, mtime))
+        import time
+
+        self._last_reload_check_ns = time.time_ns()
+        if not changed:
+            return []
+        reloaded: list[str] = []
+        for name, mod, mtime in sorted(changed, key=lambda item: item[0].count("."), reverse=True):
+            importlib.reload(mod)
+            self._module_mtimes[name] = mtime
+            reloaded.append(name)
+        if "phase_agent.runtime.codex.offline" in sys.modules:
+            CodexOffline = sys.modules["phase_agent.runtime.codex.offline"].CodexOffline
+            self._codex_factory = CodexOffline
+        if "phase_agent.runtime.codex.team" in sys.modules:
+            call_team_tool = sys.modules["phase_agent.runtime.codex.team"].call_team_tool
+        if self.runtime_config is not None:
+            self.codex = self._codex_factory(str(self.runtime_config))
+        return reloaded
 
     def handle(self, message: dict[str, Any]) -> dict[str, Any] | None:
         method = message.get("method")
@@ -938,6 +1014,7 @@ class CodexMcpServer:
         return self._error(request_id, -32601, f"method not found: {method}")
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> Any:
+        self._hot_reload_if_needed()
         if self.read_only and name not in _READ_ONLY_TOOLS:
             raise ValueError("read_only mode permits only saved status, memory and pending views")
         if self.analysis_only and name not in _ANALYSIS_TOOLS:
@@ -1252,7 +1329,39 @@ class CodexMcpServer:
                         else compact_decision_response(result, request["plan_id"])
                     )
 
-                return operations.submit(activate, request_id=request_id, request=request)
+                submitted = operations.submit(activate, request_id=request_id, request=request)
+                wait_seconds = args.get("wait_seconds", 2.0)
+                if (
+                    isinstance(wait_seconds, (int, float))
+                    and not isinstance(wait_seconds, bool)
+                    and wait_seconds > 0
+                    and isinstance(submitted, dict)
+                    and submitted.get("status") in {"pending", "running"}
+                    and submitted.get("operation_id")
+                ):
+                    import time
+
+                    deadline = time.monotonic() + min(float(wait_seconds), 10.0)
+                    current_op = submitted
+                    while time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        current_op = operations.get(submitted["operation_id"])
+                        if not isinstance(current_op, dict) or current_op.get("status") not in {
+                            "pending",
+                            "running",
+                        }:
+                            break
+                    if isinstance(current_op, dict) and current_op.get("status") not in {
+                        "pending",
+                        "running",
+                    }:
+                        return (
+                            current_op
+                            if include_details
+                            else compact_operation_status_response(current_op)
+                        )
+                    return submitted
+                return submitted
             result = self.codex.decide(
                 args["decision"],
                 plan_id=args["plan_id"],
@@ -1448,6 +1557,7 @@ class CodexMcpServer:
 _HEAVY_MCP_FIELDS = {
     "effective_config",
     "scientific_operations",
+    "module_operations",
     "calculation_cost_reference",
     "state",
     "team_state",

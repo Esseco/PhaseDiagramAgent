@@ -80,11 +80,17 @@ def prepare_groups(root, state, manager, manifest, batches, phase):
         + f"cd -- {shlex.quote(str(directory))}\n"
         + f'python3 -m phase_agent.tools.remote.phase_analysis_wave phase_wave.json {shlex.quote(str(root))} --group-index "$SLURM_ARRAY_TASK_ID" --spec-checksum {spec_checksum}\n'
     )
+    from phase_agent.tools.remote.slurm_walltime import estimate_slurm_walltime
+
+    phase_time = estimate_slurm_walltime("phase_analysis_cpu", count=min(len(rows), GROUP_SIZE))[
+        "slurm_time"
+    ]
     path = directory / "CPU.sh"
     text = script(
         coordinator_profile(manifest["stage_profiles"]),
         command,
         name=manifest["bundle_id"] + f"-phase-{phase}",
+        walltime=phase_time,
     )
     text = text.replace(
         "#!/usr/bin/env bash\n", f"#!/usr/bin/env bash\n#SBATCH --array=0-{count - 1}\n", 1

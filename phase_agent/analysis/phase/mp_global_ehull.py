@@ -183,7 +183,7 @@ def fetch_mp_stable_binaries(
         docs = mpr.materials.summary.search(
             chemsys=all_chemsys,
             is_stable=True,
-            fields=["structure"],
+            fields=["material_id", "formula_pretty", "energy_above_hull", "structure"],
         )
         for doc in docs:
             struct = doc.structure
@@ -193,8 +193,14 @@ def fetch_mp_stable_binaries(
             geom_hash = hashlib.sha256(
                 json.dumps(struct.as_dict(), sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()
+            material_id = getattr(doc, "material_id", None)
+            formula_pretty = getattr(doc, "formula_pretty", None)
+            ehull = getattr(doc, "energy_above_hull", None)
             results.append(
                 {
+                    "material_id": str(material_id) if material_id is not None else None,
+                    "formula_pretty": str(formula_pretty) if formula_pretty is not None else None,
+                    "energy_above_hull": float(ehull) if ehull is not None else None,
                     "composition": comp,
                     "geometry_sha256": geom_hash,
                     "structure": struct.as_dict(),

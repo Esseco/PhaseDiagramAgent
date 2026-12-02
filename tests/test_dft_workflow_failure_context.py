@@ -85,13 +85,14 @@ def test_finalizer_reports_workflow_failure_and_retains_labels(tmp_path, monkeyp
 @pytest.mark.parametrize(
     "entry",
     [
+        "from mat_core.vasp.workflows.atomate_runner import main",
         "from Process_Vasp.workflows.atomate_runner import main",
         "from Process_Vasp.atomate_runner import main",
         "from atomate_runner import main",
     ],
 )
 def test_generated_task_carries_authoritative_runner(tmp_path, entry):
-    from Process_Vasp.workflows import atomate_runner
+    from mat_core.vasp.workflows import atomate_runner
 
     source = tmp_path / "source.vasp"
     source.write_text("fake geometry")

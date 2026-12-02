@@ -126,7 +126,7 @@ def estimate_proposal_cost(action, state):
                 stages.append({"stage": stage, "tasks": count, "initial_cost": count * base})
         preview = params.get("dft_input_preview") or params.get("dft_selection_preview") or {}
         if preview.get("relative_cost") is not None:
-            stages = preview.get("workload") or [
+            stages = [dict(row) for row in preview.get("workload") or []] or [
                 {
                     "stage": "dft_relax",
                     "tasks": preview["task_count"],

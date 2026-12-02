@@ -328,6 +328,28 @@ def _run_job(graph, current, config, key, thread):
     return saved.values
 
 
+_TRAINING_DETACHED_KEYS = frozenset(
+    {
+        "tasks",
+        "tiered_mc_state",
+        "phase_records",
+        "event_history",
+        "action_records",
+        "decisions",
+        "invocations",
+        "budget_reservations",
+        "cost_history",
+        "branch_hull_batches",
+        "branch_energy_pools",
+        "mlip_feedback_baselines",
+        "recovery_review_history",
+        "execution_reconciliations",
+        "agent_state_summary",
+        "current_state_snapshot",
+    }
+)
+
+
 def run_training_handoffs(state, config, *, state_path=None, graph=None, _owned=False):
     from phase_agent.tools.local.recover_remote_training import INACTIVE
     from filelock import FileLock
@@ -345,8 +367,13 @@ def run_training_handoffs(state, config, *, state_path=None, graph=None, _owned=
     if not keys:
         return current, waits
 
+    detached = {key: current[key] for key in _TRAINING_DETACHED_KEYS if key in current}
+    slim_current = {
+        key: value for key, value in current.items() if key not in _TRAINING_DETACHED_KEYS
+    }
+
     def run(saver):
-        nonlocal current
+        nonlocal slim_current
         from copy import copy
 
         execution_graph = copy(graph) if graph is not None else build_training_handoff_graph(saver)
@@ -356,23 +383,27 @@ def run_training_handoffs(state, config, *, state_path=None, graph=None, _owned=
                 {
                     "state_path": str(Path(state_path).resolve()) if state_path else "ephemeral",
                     "job_key": key,
-                    "directory": current["remote_finetune_jobs"][key]["directory"],
+                    "directory": slim_current["remote_finetune_jobs"][key]["directory"],
                 },
                 sort_keys=True,
             )
             saved = _run_job(
-                execution_graph, current, config, key, hashlib.sha256(identity.encode()).hexdigest()
+                execution_graph,
+                slim_current,
+                config,
+                key,
+                hashlib.sha256(identity.encode()).hexdigest(),
             )
-            current = saved["business"]
+            slim_current = saved["business"]
             if saved.get("inspection") is not None:
-                handoff = current["remote_finetune_jobs"][key].get("training_handoff")
+                handoff = slim_current["remote_finetune_jobs"][key].get("training_handoff")
                 if handoff and handoff["stage"] not in {
                     "candidate_rejected",
                     "validation_rejected",
                     "activated",
                 }:
                     waits.append(handoff)
-        return current, waits
+        return {**detached, **slim_current}, waits
 
     if not state_path:
         return run(InMemorySaver())

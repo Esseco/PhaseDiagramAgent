@@ -438,8 +438,19 @@ def prepare_batch(*, action, context):
         'export PYTHONPATH="$PWD/runtime/mc_backend:$PWD/runtime:${PYTHONPATH:-}"\n'
         'python3 run_batch.py run --root "$PWD" --submit'
     )
+    from phase_agent.tools.remote.slurm_walltime import estimate_slurm_walltime
+
+    coordinator_time = estimate_slurm_walltime(
+        "relax_mc_coordinator",
+        count=max(1, len(plan.get("relax_batches") or []) + len(plan.get("mc_batches") or [])),
+    )["slurm_time"]
     (root / "submit_all.sh").write_text(
-        script(coordinator_profile(plan["stage_profiles"]), command, name=plan["bundle_id"]),
+        script(
+            coordinator_profile(plan["stage_profiles"]),
+            command,
+            name=plan["bundle_id"],
+            walltime=coordinator_time,
+        ),
         encoding="utf-8",
         newline="\n",
     )

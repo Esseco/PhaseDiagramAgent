@@ -7,6 +7,8 @@ def layered_oxide_incar(settings=None, *, static=False):
         "NELM": (settings or {}).get("NELM", 200),
         **({"ENCUT": 520} if static else {}),
         "ALGO": "Normal",
+        "ISMEAR": (settings or {}).get("ISMEAR", 0),
+        "SIGMA": (settings or {}).get("SIGMA", 0.05),
         "AMIX": (settings or {}).get("AMIX", 0.2),
         "BMIX": (settings or {}).get("BMIX", 0.0001),
         "AMIX_MAG": (settings or {}).get("AMIX_MAG", 0.8),

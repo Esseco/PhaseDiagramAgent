@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 
-from phase_agent.analysis.phase.identify_result_phase import STAGES, identify_result_phase
+from phase_agent.analysis.phase.identify_result_phase import (
+    STAGES,
+    _classification_scope,
+    _portable_classification_scope,
+    identify_result_phase,
+)
 from phase_agent.analysis.phase.phase_identification_cache import (
     load_cache as _merge_cache_file,
     compact_cache as _persist_cache_file,
@@ -46,6 +52,7 @@ def ensure_phase_identification(
     cache_error = _merge_cache_file(cache, cache_file)
     persisted_keys = set(cache)
     scope_cache = {}
+    local_scope_cache = {}
     task_by_id = {}
     task_by_identity = {}
     checked = identified = unknown = outside = newly_identified = 0
@@ -111,17 +118,27 @@ def ensure_phase_identification(
                     "phase_identification": deepcopy(prior_by_digest[digest]),
                     "_phase_inherited": True,
                 }
-        from phase_agent.interface_compatibility import call_with_optimizations
-
-        updated = call_with_optimizations(
-            identify_result_phase,
+        reused = _try_reuse_file_phase_identification(
             task,
             manager,
             phase_references=phase_references,
-            cache=cache,
             scope_cache=scope_cache,
-            _optimizations={"_owned": True},
+            local_scope_cache=local_scope_cache,
         )
+        if reused is not None:
+            updated = reused
+        else:
+            from phase_agent.interface_compatibility import call_with_optimizations
+
+            updated = call_with_optimizations(
+                identify_result_phase,
+                task,
+                manager,
+                phase_references=phase_references,
+                cache=cache,
+                scope_cache=scope_cache,
+                _optimizations={"_owned": True},
+            )
         tasks[index] = updated
         if updated.get("task_id"):
             task_by_id[updated["task_id"]] = updated
@@ -296,6 +313,97 @@ def ensure_phase_identification(
         report["cache_warning"] = cache_error
     current["phase_identification_summary"] = report
     return current, report
+
+
+def _try_reuse_file_phase_identification(
+    task,
+    manager,
+    *,
+    phase_references,
+    scope_cache,
+    local_scope_cache,
+):
+    """Reuse verified file-backed phase evidence (including portable remote_cpu) without re-parsing."""
+    outputs = task.get("outputs") or {}
+    if outputs.get("structure") is not None or outputs.get("final_frame_valid") is False:
+        return None
+    if (
+        outputs.get("final_frame_index") is not None
+        and outputs.get("training_frame_index") != outputs["final_frame_index"]
+    ):
+        return None
+    prior = outputs.get("phase_identification") or {}
+    prior_status = prior.get("status")
+    reusable_prior = prior_status in {"identified", "outside_boundary"} or (
+        prior_status == "unknown"
+        and (outputs.get("_phase_inherited") is True or prior.get("origin") == "remote_cpu")
+        and (
+            str(prior.get("reason", "")).startswith("ValueError: unrecognized_phase:")
+            or (prior.get("origin") == "remote_cpu" and bool(prior.get("reason")))
+        )
+    )
+    if not reusable_prior or not prior.get("structure_sha256"):
+        return None
+    configured = (
+        prior.get("phase")
+        if prior.get("method") in {"unique_configured_phase", "Na_free_O1_default"}
+        else None
+    )
+    if prior.get("portable_classification_scope"):
+        if configured in scope_cache:
+            portable_scope = scope_cache[configured]
+        else:
+            portable_scope = _portable_classification_scope(
+                manager, phase_references, configured_phase=configured
+            )
+            scope_cache[configured] = portable_scope
+        if not portable_scope or prior.get("portable_classification_scope") != portable_scope:
+            return None
+    else:
+        if configured in local_scope_cache:
+            local_scope = local_scope_cache[configured]
+        else:
+            local_scope = _classification_scope(
+                manager, phase_references, configured_phase=configured
+            )
+            local_scope_cache[configured] = local_scope
+        if prior.get("classification_scope") != local_scope:
+            return None
+    value = outputs.get("structure_path") or outputs.get("final_structure_path")
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_file():
+        return None
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    if digest != prior.get("structure_sha256"):
+        return None
+    structure_id = task.get("structure_id")
+    branch_id = task.get("branch_id") or (
+        manager.data.get("structures", {}).get(structure_id) or {}
+    ).get("branch_id")
+    source_phase = (manager.data.get("branches", {}).get(branch_id) or {}).get("P")
+    evidence = deepcopy(prior)
+    task["source_phase"] = source_phase
+    task["actual_phase"] = evidence.get("phase") if prior_status == "identified" else None
+    task["observed_phase"] = evidence.get("phase") or evidence.get("observed_phase")
+    task["phase_identification_status"] = prior_status
+    if evidence.get("reason"):
+        task["phase_identification_reason"] = evidence["reason"]
+    else:
+        task.pop("phase_identification_reason", None)
+    clean_outputs = {key: val for key, val in outputs.items() if key != "_phase_inherited"}
+    task["outputs"] = {
+        **clean_outputs,
+        "source_phase": source_phase,
+        "actual_phase": task["actual_phase"],
+        "observed_phase": task["observed_phase"],
+        "phase_identification": evidence,
+    }
+    return task
 
 
 def _cache_key(evidence):

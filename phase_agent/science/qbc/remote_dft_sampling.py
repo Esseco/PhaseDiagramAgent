@@ -298,7 +298,7 @@ def collect_trajectory_frames(
         result_path = Path(task.get("result_path") or "")
         if not result_path.is_absolute():
             result_path = root / result_path
-        task_dir = result_path.parent if result_path.name == "result.json" else result_path
+        task_dir = result_path if result_path.is_dir() else result_path.parent
 
         traj_sources: list[tuple[str, list[dict[str, Any]]]] = []
         init_traj = _read_json_maybe_gz(task_dir / "initial_relax_traj.json")
@@ -306,7 +306,12 @@ def collect_trajectory_frames(
             traj_sources.append(("initial_relax_traj", init_traj))
         pool_summary = _read_json_maybe_gz(task_dir / "pool" / "pool_summary.json")
         if not isinstance(pool_summary, list):
-            pool_summary = outputs.get("pool_summary") or []
+            pool_summary = outputs.get("pool_summary")
+        if not isinstance(pool_summary, list):
+            result_doc = _read_json_maybe_gz(task_dir / "result.json")
+            if isinstance(result_doc, dict):
+                pool_summary = (result_doc.get("outputs") or {}).get("pool_summary")
+        pool_summary = pool_summary if isinstance(pool_summary, list) else []
         for row in pool_summary:
             traj_name = row.get("relax_traj_file")
             if traj_name:
@@ -317,8 +322,19 @@ def collect_trajectory_frames(
                     traj_sources.append((traj_name, traj))
             # Also allow pool_summary row itself as fallback frame
             if row.get("structure_file"):
-                spath = task_dir / "pool" / row["structure_file"]
-                if spath.is_file():
+                spath = next(
+                    (
+                        cand
+                        for cand in (
+                            task_dir / "pool" / row["structure_file"],
+                            task_dir / row["structure_file"],
+                            task_dir / Path(row["structure_file"]).name,
+                        )
+                        if cand.is_file()
+                    ),
+                    None,
+                )
+                if spath is not None:
                     traj_sources.append(
                         (
                             row["structure_file"],
@@ -399,12 +415,19 @@ def extract_mace_omat_l1_l2_features(
 
     resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     if model_path:
-        calc = MACECalculator(
-            model_paths=str(model_path),
-            device=resolved_device,
-            head=head,
-            default_dtype="float64",
-        )
+        try:
+            calc = MACECalculator(
+                model_paths=str(model_path),
+                device=resolved_device,
+                head=head,
+                default_dtype="float64",
+            )
+        except (KeyError, ValueError):
+            calc = MACECalculator(
+                model_paths=str(model_path),
+                device=resolved_device,
+                default_dtype="float64",
+            )
     else:
         calc = mace_mp(model="medium-omat-0", device=resolved_device, default_dtype="float64")
     vectors = []
@@ -540,6 +563,15 @@ def run_remote_dft_sampling(
 
     traj_frames = collect_trajectory_frames(root, state, snapshot, existing_hashes=seen_hashes)
     remaining_quota = max(0, target - len(gs_selected))
+    has_completed_mc = any(
+        t.get("status") == "completed" and t.get("stage") == "deep_search"
+        for t in state.get("tasks") or []
+    )
+    if remaining_quota > 0 and has_completed_mc and not traj_frames:
+        raise RuntimeError(
+            "remote_dft_sampling_empty_trajectory_pool: completed deep_search tasks exist "
+            "but 0 trajectory frames were collected"
+        )
 
     sampled_traj: list[dict[str, Any]] = []
     feature_dim = 0
@@ -560,10 +592,17 @@ def run_remote_dft_sampling(
         all_atoms = ref_atoms + gs_atoms + cand_atoms
 
         extractor = feature_extractor or extract_mace_omat_l1_l2_features
-        model_cfg = (manifest.get("config") or {}).get("mlip") or {}
+        cfg = manifest.get("config") or {}
+        model_cfg = cfg.get("mlip") or {}
+        direct_cfg = cfg.get("direct") or {}
         feats = extractor(
             all_atoms,
-            model_path=model_cfg.get("feature_model_path") or model_cfg.get("model_path"),
+            model_path=(
+                direct_cfg.get("feature_model_path")
+                or model_cfg.get("feature_model_path")
+                or model_cfg.get("model_path")
+                or model_cfg.get("remote_model_path")
+            ),
         )
         feats = np.asarray(feats, dtype=np.float64)
         feature_dim = int(feats.shape[1]) if feats.ndim == 2 else 0

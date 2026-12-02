@@ -38,6 +38,29 @@ def write_training_submission(directory, environment, *, template=None):
     execution = plan["execution"]
     count = len(execution["training_models"])
     concurrency = min(count, execution["max_parallel_training_jobs"])
+    from phase_agent.tools.remote.slurm_walltime import (
+        apply_slurm_time,
+        estimate_slurm_walltime,
+    )
+
+    dataset_size = (
+        (plan.get("dataset") or {}).get("total_structures")
+        or (plan.get("dataset") or {}).get("train_count")
+        or len((plan.get("dataset") or {}).get("records") or [])
+        or None
+    )
+    max_epochs = (
+        (plan.get("training") or {}).get("max_num_epochs")
+        or execution.get("max_num_epochs")
+        or None
+    )
+    train_time = estimate_slurm_walltime(
+        "mlip_training",
+        count=1,
+        dataset_size=dataset_size,
+        max_epochs=max_epochs,
+    )["slurm_time"]
+    collect_time = estimate_slurm_walltime("mlip_training_collect")["slurm_time"]
     worker = script.replace(command, 'cd "${SLURM_SUBMIT_DIR:-.}"\nbash run_training.sh')
     worker = worker.replace("#SBATCH --output=out", "#SBATCH --output=train-%A_%a.out").replace(
         "#SBATCH --error=err", "#SBATCH --error=train-%A_%a.err"
@@ -45,12 +68,14 @@ def write_training_submission(directory, environment, *, template=None):
     worker = worker.replace(
         "\n#SBATCH", f"\n#SBATCH --array=0-{count - 1}%{concurrency}\n#SBATCH", 1
     )
+    worker = apply_slurm_time(worker, train_time)
     write_unix_shell_script(directory / "GPU.sh", _render_job_name(worker, "mlip-finetune"))
     collector = (
         script.replace(command, 'cd "${SLURM_SUBMIT_DIR:-.}"\npython collect_training_results.py')
         .replace("#SBATCH --output=out", "#SBATCH --output=collect-%j.out")
         .replace("#SBATCH --error=err", "#SBATCH --error=collect-%j.err")
     )
+    collector = apply_slurm_time(collector, collect_time)
     write_unix_shell_script(
         directory / "collect_results.sh", _render_job_name(collector, "mlip-training-review")
     )

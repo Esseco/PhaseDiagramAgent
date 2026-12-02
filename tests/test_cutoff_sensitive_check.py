@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from pymatgen.core import Lattice, Structure
 
-from Process_AL_MC.structure_check import (
+from mat_core.struct.analysis.framework_check import (
     LayeredFrameworkReference,
     check_structure,
     compact_structure_check,

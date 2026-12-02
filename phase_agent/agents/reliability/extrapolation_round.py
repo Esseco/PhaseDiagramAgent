@@ -9,7 +9,7 @@ import math
 from phase_agent.evidence.relaxation_extrapolation_round import assess_round
 
 
-def _monitor_observation(task, *, round_kind=None):
+def _monitor_observation(task, *, round_kind=None, refresh_threshold=1.0):
     """Only a finite final feature check establishes a monitored relaxation."""
     output = task.get("outputs") or {}
     monitor = output.get("extrapolation_monitor") or {}
@@ -17,13 +17,16 @@ def _monitor_observation(task, *, round_kind=None):
     failures = monitor.get("failures")
     flag = monitor.get("extrapolation_failure")
     threshold = monitor.get("feature_difference_threshold", 1.0)
+    effective_threshold = 3.0 if round_kind == "epoch_refresh" and refresh_threshold == 3.0 else 1.0
     valid = (
         not isinstance(threshold, bool)
         and threshold in (1.0, 3.0)
-        and (round_kind != "epoch_refresh" or threshold == 1.0)
-        and (not (task.get("parameters") or {}).get("model_refresh_operation") or threshold == 1.0)
-        and
-        isinstance(score, (int, float))
+        and (round_kind != "epoch_refresh" or threshold in {1.0, effective_threshold})
+        and (
+            not (task.get("parameters") or {}).get("model_refresh_operation")
+            or threshold in {1.0, effective_threshold}
+        )
+        and isinstance(score, (int, float))
         and not isinstance(score, bool)
         and math.isfinite(score)
         and score >= 0
@@ -31,6 +34,11 @@ def _monitor_observation(task, *, round_kind=None):
         and type(flag) is bool
         and flag == bool(failures)
         and (score <= threshold or flag)
+    )
+    effective_flag = (
+        bool(score > effective_threshold)
+        if valid and effective_threshold == 3.0 and threshold == 1.0
+        else flag
     )
     identity = output.get("relaxation_observation") or {}
     if not identity:
@@ -50,11 +58,13 @@ def _monitor_observation(task, *, round_kind=None):
         "structure_id": identity.get("structure_id") or task.get("structure_id"),
         "identity_scheme": identity.get("identity_scheme"),
         "monitor_complete": valid,
-        "extrapolation_failure": flag if valid else None,
+        "extrapolation_failure": effective_flag if valid else None,
     }
 
 
-def assess_recovered_round(tasks, *, model_version, scope_complete, round_kind):
+def assess_recovered_round(
+    tasks, *, model_version, scope_complete, round_kind, refresh_threshold=1.0
+):
     """Assess only the supplied bound round; unknown work cannot clear the gate."""
     if round_kind not in {"epoch_refresh", "relax_mc"} or type(scope_complete) is not bool:
         raise ValueError("invalid_extrapolation_round_scope")
@@ -91,7 +101,11 @@ def assess_recovered_round(tasks, *, model_version, scope_complete, round_kind):
             followup = output.get("refresh_force_followup") or {}
             if output.get("single_point_completed") is True and followup.get("relaxed") is False:
                 continue
-            rows.append(_monitor_observation(task, round_kind=round_kind))
+            rows.append(
+                _monitor_observation(
+                    task, round_kind=round_kind, refresh_threshold=refresh_threshold
+                )
+            )
     if any(row.get("identity_scheme") != "periodic_input_v1" for row in rows):
         complete = False
     result = assess_round(rows, scope_complete=complete)
@@ -158,9 +172,16 @@ def assess_current_rounds(state):
             and all(tid in by_id for tid in refresh_ids)
         )
         bound = [by_id[tid] for tid in refresh_ids if tid in by_id]
+        refresh_threshold = state.get("epoch_refresh_feature_threshold", 1.0)
+        if refresh_threshold not in (1.0, 3.0):
+            refresh_threshold = 1.0
         try:
             result = assess_recovered_round(
-                bound, model_version=model, scope_complete=complete, round_kind="epoch_refresh"
+                bound,
+                model_version=model,
+                scope_complete=complete,
+                round_kind="epoch_refresh",
+                refresh_threshold=float(refresh_threshold),
             )
         except ValueError:
             result = {
@@ -174,30 +195,50 @@ def assess_current_rounds(state):
         # an independently verified lower bound can still prove the 10% trigger.
         if result.get("direct_sampling_required") is None and complete:
             from phase_agent.evidence.extrapolation_review import extrapolation_review
+
             endpoint = extrapolation_review(state)
-            if (endpoint.get("status") == "endpoint_classified_incomplete"
-                    and endpoint.get("coverage_complete") is True
-                    and endpoint.get("task_count") == len(bound)
-                    and state.get("endpoint_supplement")):
+            if (
+                endpoint.get("status") == "endpoint_classified_incomplete"
+                and endpoint.get("coverage_complete") is True
+                and endpoint.get("task_count") == len(bound)
+                and state.get("endpoint_supplement")
+            ):
                 identities = {t.get("structure_id") for t in bound}
                 import csv
                 from pathlib import Path
+
                 with (Path(state["endpoint_supplement"]["directory"]) / "evidence.csv").open(
-                        encoding="utf-8-sig", newline="") as stream:
-                    supplement_failures = {row["task_id"] for row in csv.DictReader(stream)
-                                           if row["classification"] == "extrapolation_failure"}
-                failed = {t.get("structure_id") for t in bound
-                          if (t.get("extrapolation_review") or {}).get("status") == "extrapolation_failure"
-                          or t.get("task_id") in supplement_failures}
-                if (None not in identities and all(isinstance(x, str) and x for x in identities)
-                        and len(failed) > 0 and len(failed) * 10 >= len(identities)):
-                    result = {**result, "status": "endpoint_failure_lower_bound",
-                              "failure_count": None, "failure_fraction": None,
-                              "direct_sampling_required": True,
-                              "endpoint_failure_structure_count": len(failed),
-                              "endpoint_structure_count": len(identities),
-                              "force_jump_evidence_available": False,
-                              "reason": "已核验初末态外推失败数量达到阈值；逐步监测仍不完整"}
+                    encoding="utf-8-sig", newline=""
+                ) as stream:
+                    supplement_failures = {
+                        row["task_id"]
+                        for row in csv.DictReader(stream)
+                        if row["classification"] == "extrapolation_failure"
+                    }
+                failed = {
+                    t.get("structure_id")
+                    for t in bound
+                    if (t.get("extrapolation_review") or {}).get("status")
+                    == "extrapolation_failure"
+                    or t.get("task_id") in supplement_failures
+                }
+                if (
+                    None not in identities
+                    and all(isinstance(x, str) and x for x in identities)
+                    and len(failed) > 0
+                    and len(failed) * 10 >= len(identities)
+                ):
+                    result = {
+                        **result,
+                        "status": "endpoint_failure_lower_bound",
+                        "failure_count": None,
+                        "failure_fraction": None,
+                        "direct_sampling_required": True,
+                        "endpoint_failure_structure_count": len(failed),
+                        "endpoint_structure_count": len(identities),
+                        "force_jump_evidence_available": False,
+                        "reason": "已核验初末态外推失败数量达到阈值；逐步监测仍不完整",
+                    }
         rounds.append(
             {
                 "scope_id": "epoch_refresh",
@@ -255,6 +296,7 @@ def recovery_dft_failure_settled(state, cycle):
     """Permit a new recovery route only after every previously selected DFT task is terminal."""
     from pathlib import Path
     from phase_agent.evidence.extrapolation_recovery import recovery_label_facts
+
     if recovery_label_facts(state).get("status") == "complete":
         return False
     selected = {r.get("structure_sha256") for r in cycle.get("selected") or []}
@@ -264,12 +306,15 @@ def recovery_dft_failure_settled(state, cycle):
     bindings = {}
     if cycle.get("policy_version") == "epoch_refresh_v1":
         from phase_agent.evidence.extrapolation_recovery import _matches_recovery_frame
+
         for item in cycle.get("selected") or []:
             bindings.setdefault(item.get("structure_sha256"), set()).add(item.get("candidate_id"))
     for task in state.get("tasks") or []:
         if task.get("stage") not in {"dft_single_point", "dft_relax"}:
             continue
-        if bindings and not _matches_recovery_frame(task, bindings, cycle.get("invalid_model_version")):
+        if bindings and not _matches_recovery_frame(
+            task, bindings, cycle.get("invalid_model_version")
+        ):
             continue
         try:
             path = Path(task["structure_path"])
@@ -277,20 +322,31 @@ def recovery_dft_failure_settled(state, cycle):
         except (KeyError, TypeError, OSError):
             continue
         if digest in selected:
-            found.setdefault(digest, []).append(task.get("status"))
+            found.setdefault(digest, []).append(
+                (task.get("status"), task.get("recovery_cancelled") is True)
+            )
     terminal = {"completed", "failed", "timeout"}
-    if cycle.get("policy_version") != "epoch_refresh_v1":
+    is_epoch_v1 = cycle.get("policy_version") == "epoch_refresh_v1"
+    if not is_epoch_v1:
         terminal.add("cancelled")
-    finished = (set(found) == selected
-                and all(status in terminal for statuses in found.values() for status in statuses))
-    if cycle.get("policy_version") == "epoch_refresh_v1":
+
+    def _settled_entry(entry):
+        status, recovery_cancelled = entry
+        return status in terminal or (is_epoch_v1 and status == "cancelled" and recovery_cancelled)
+
+    finished = set(found) == selected and all(
+        _settled_entry(entry) for entries in found.values() for entry in entries
+    )
+    if is_epoch_v1:
         if not finished:
             return False
         records = {row.get("task_id"): row for row in state.get("dft_dataset_records") or []}
         for task in state.get("tasks") or []:
-            if (task.get("stage") not in {"dft_single_point", "dft_relax"}
+            if (
+                task.get("stage") not in {"dft_single_point", "dft_relax"}
                 or task.get("status") != "completed"
-                or not _matches_recovery_frame(task, bindings, cycle.get("invalid_model_version"))):
+                or not _matches_recovery_frame(task, bindings, cycle.get("invalid_model_version"))
+            ):
                 continue
             try:
                 digest = hashlib.sha256(Path(task["structure_path"]).read_bytes()).hexdigest()
@@ -298,11 +354,15 @@ def recovery_dft_failure_settled(state, cycle):
                 continue
             if digest in selected:
                 record = records.get(task.get("task_id")) or {}
-                if record.get("status") != "completed" or type(record.get("training_ready")) is not bool:
+                if (
+                    record.get("status") != "completed"
+                    or type(record.get("training_ready")) is not bool
+                ):
                     return False
         return True
-    return (finished and any(status in {"failed", "timeout"}
-                             for statuses in found.values() for status in statuses))
+    return finished and any(
+        status in {"failed", "timeout"} for entries in found.values() for status, _ in entries
+    )
 
 
 def required_direct_round(state):
@@ -310,13 +370,21 @@ def required_direct_round(state):
     facts = assess_current_rounds(state)
     completed = state.get("direct_sampling_results") or {}
     active_cycle = state.get("extrapolation_recovery_cycle") or {}
-    if (active_cycle.get("policy_version") == "epoch_refresh_v1"
+    if (
+        active_cycle.get("policy_version") == "epoch_refresh_v1"
         and active_cycle.get("invalid_model_version") == facts.get("model_version")
-        and active_cycle.get("status") == "awaiting_reviewed_dft_labels"):
-        bound = next((r for r in facts["rounds"] if r.get("scope_id") == active_cycle.get("scope_id")), None)
+        and active_cycle.get("status") == "awaiting_reviewed_dft_labels"
+    ):
+        bound = next(
+            (r for r in facts["rounds"] if r.get("scope_id") == active_cycle.get("scope_id")), None
+        )
         if not bound:
-            return {"scope_id": active_cycle.get("scope_id"), "evidence_digest": None,
-                    "failure_fraction": None, "status": "unknown"}
+            return {
+                "scope_id": active_cycle.get("scope_id"),
+                "evidence_digest": None,
+                "failure_fraction": None,
+                "status": "unknown",
+            }
         if bound.get("evidence_digest") != active_cycle.get("round_evidence_digest"):
             return bound
     for row in facts["rounds"]:
@@ -324,25 +392,34 @@ def required_direct_round(state):
             continue
         done = completed.get(row["scope_id"]) or {}
         from phase_agent.tools.workflows.direct_extrapolation_sampling import valid_direct_receipt
+
         cycle = state.get("extrapolation_recovery_cycle") or {}
-        if (cycle.get("policy_version") == "epoch_refresh_v1"
+        if (
+            cycle.get("policy_version") == "epoch_refresh_v1"
             and cycle.get("scope_id") == row["scope_id"]
-            and cycle.get("invalid_model_version") == facts["model_version"]):
+            and cycle.get("invalid_model_version") == facts["model_version"]
+        ):
             from phase_agent.evidence.extrapolation_recovery import recovery_label_facts
+
             progress = recovery_label_facts(state)
             if progress.get("status") == "complete":
                 continue
             if progress.get("status") == "waiting" and recovery_dft_failure_settled(state, cycle):
                 return row
         batch = state.get("perturbation_recovery_batch") or {}
-        switching = (cycle.get("status") == "awaiting_reviewed_dft_labels"
-                     and cycle.get("scope_id") == row["scope_id"]
-                     and cycle.get("direct_source_digest") == done.get("source_digest")
-                     and valid_direct_receipt(done) and recovery_dft_failure_settled(state, cycle))
-        perturbation_pending = (batch.get("scope_id") == row["scope_id"]
-                                and batch.get("round_evidence_digest") == row.get("evidence_digest")
-                                and batch.get("status") in {"waiting_results", "results_received"}
-                                and done.get("recovery_route") != "perturbation")
+        switching = (
+            cycle.get("status") == "awaiting_reviewed_dft_labels"
+            and cycle.get("scope_id") == row["scope_id"]
+            and cycle.get("direct_source_digest") == done.get("source_digest")
+            and valid_direct_receipt(done)
+            and recovery_dft_failure_settled(state, cycle)
+        )
+        perturbation_pending = (
+            batch.get("scope_id") == row["scope_id"]
+            and batch.get("round_evidence_digest") == row.get("evidence_digest")
+            and batch.get("status") in {"waiting_results", "results_received"}
+            and done.get("recovery_route") != "perturbation"
+        )
         if switching or perturbation_pending:
             return row
 
@@ -350,9 +427,17 @@ def required_direct_round(state):
             done.get("model_version") != facts["model_version"]
             or done.get("round_evidence_digest") != row.get("evidence_digest")
             or not valid_direct_receipt(done)
-            or ((done.get("feature_difference_filter") or {}).get("maximum") != 1.0
-                and not ((state.get("extrapolation_recovery_cycle") or {}).get("scope_id") == row["scope_id"]
-                         and (state.get("extrapolation_recovery_cycle") or {}).get("direct_source_digest") == done.get("source_digest")))
+            or (
+                (done.get("feature_difference_filter") or {}).get("maximum") != 1.0
+                and not (
+                    (state.get("extrapolation_recovery_cycle") or {}).get("scope_id")
+                    == row["scope_id"]
+                    and (state.get("extrapolation_recovery_cycle") or {}).get(
+                        "direct_source_digest"
+                    )
+                    == done.get("source_digest")
+                )
+            )
         ):
             return row
     return None
@@ -367,11 +452,17 @@ def unquarantined_direct_round(state):
     for scope, receipt in (state.get("direct_sampling_results") or {}).items():
         if receipt.get("model_version") != model or not valid_direct_receipt(receipt):
             continue
-        if (cycle.get("scope_id") != scope or cycle.get("invalid_model_version") != model
-            or cycle.get("direct_source_digest") != receipt.get("source_digest")):
-            archived = any(row.get("scope_id") == scope and row.get("invalid_model_version") == model
-                           and row.get("direct_source_digest") == receipt.get("source_digest")
-                           for row in state.get("extrapolation_recovery_history") or [])
+        if (
+            cycle.get("scope_id") != scope
+            or cycle.get("invalid_model_version") != model
+            or cycle.get("direct_source_digest") != receipt.get("source_digest")
+        ):
+            archived = any(
+                row.get("scope_id") == scope
+                and row.get("invalid_model_version") == model
+                and row.get("direct_source_digest") == receipt.get("source_digest")
+                for row in state.get("extrapolation_recovery_history") or []
+            )
             if not archived:
                 return scope
     return None

@@ -53,8 +53,32 @@ def test_task_preparation_binds_policy_by_scope():
     refresh = prep(
         {**base, "model_refresh_id": "r", "parameters": {"model_refresh_operation": "relax"}}
     )
-    assert batch["worker_job"]["parameters"]["feature_difference_threshold"] == 3
-    assert refresh["worker_job"]["parameters"].get("feature_difference_threshold", 1) == 1
+    assert batch["worker_job"]["parameters"]["feature_difference_threshold"] == 50.0
+    assert refresh["worker_job"]["parameters"]["feature_difference_threshold"] == 20.0
+
+    legacy_prep = create_mlip_task_preparer(
+        Manager(),
+        {},
+        {
+            "mlip": {
+                "model_path": "/m",
+                "version": "v",
+                "collapse_monitor": {"initial_relax_threshold": 3.0, "hull_refresh_threshold": 1.0},
+            }
+        },
+    )
+    assert (
+        legacy_prep({**base, "relax_mc_bundle_id": "b"})["worker_job"]["parameters"][
+            "feature_difference_threshold"
+        ]
+        == 3.0
+    )
+    assert (
+        legacy_prep(
+            {**base, "model_refresh_id": "r", "parameters": {"model_refresh_operation": "relax"}}
+        )["worker_job"]["parameters"]["feature_difference_threshold"]
+        == 1.0
+    )
 
 
 def test_threshold_three_is_valid_evidence_but_does_not_override_refresh():

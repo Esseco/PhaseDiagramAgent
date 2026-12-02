@@ -39,7 +39,7 @@ def create_review(action, state, config, manager, *, revision=0, settings=None):
     if manager is None:
         raise ValueError("DFT 模板审核缺少结构台账，未生成模板或计算任务")
     from phase_agent.science.dft.incar_policy import layered_oxide_incar
-    from Process_Vasp.generation import GPU_SCRIPT
+    from mat_core.vasp.inputs.generation import GPU_SCRIPT
 
     selected = next(
         row
@@ -95,7 +95,9 @@ def create_review(action, state, config, manager, *, revision=0, settings=None):
     (folder / "settings.json").write_text(
         json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    incar = layered_oxide_incar(settings["parameters"].get("incar_settings", {}).get(stage), static=stage == "static")
+    incar = layered_oxide_incar(
+        settings["parameters"].get("incar_settings", {}).get(stage), static=stage == "static"
+    )
     incar["GGA"] = None
     if stage == "static":
         incar.update(NSW=0, IBRION=-1)

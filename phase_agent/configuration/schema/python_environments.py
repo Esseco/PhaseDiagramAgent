@@ -31,6 +31,8 @@ def merge_python_environments(confirmed, supplied=None):
 
 def dft_environment_error(action, config):
     """Cheap admission check for remote DFT preparation; no model or filesystem IO."""
+    if not isinstance(action, dict) or not isinstance(config, dict):
+        return None
     if action.get("tool") != "select_dft_candidates" or not config.get("upload_batches_directory"):
         return None
     decisions = (action.get("parameters") or {}).get("decisions") or []

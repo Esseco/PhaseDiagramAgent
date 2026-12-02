@@ -285,9 +285,17 @@ def apply_scientific_feedback(
         if phase:
             record["actual_phase"] = phase.get("phase")
             record["phase_identification"] = deepcopy(phase.get("phase_identification"))
+    from pathlib import Path
     from phase_agent.analysis.feedback.dft_result_products import export_dft_products
 
-    export_dft_products(current, phase_diagram_directory)
+    dft_export_reused = (
+        not accepted
+        and not refreshed
+        and not rejected
+        and bool(export_dft_products(current, phase_diagram_directory, check_reuse_only=True))
+    )
+    if not dft_export_reused:
+        export_dft_products(current, phase_diagram_directory)
     selected_model = active_model_version or current.get("active_model_version")
     if selected_model is not None:
         current["active_model_version"] = selected_model
@@ -300,6 +308,7 @@ def apply_scientific_feedback(
     ):
         # Adopt the saved legacy diagram without exporting unchanged data once more.
         current["phase_diagram_input_checksum"] = records_checksum
+    diagram_updated = False
     if current.get("phase_records") and (
         records_checksum != current.get("phase_diagram_input_checksum")
         or selected_model
@@ -325,6 +334,7 @@ def apply_scientific_feedback(
         current["phase_diagrams_by_model"].update(output["mlip_by_version"])
         current["phase_diagrams"] = diagrams
         current["phase_diagram_input_checksum"] = records_checksum
+        diagram_updated = True
         if feedback_rows:
             _record_convergence_round(current, previous, diagrams)
             _record_rewards(current, previous, diagrams, feedback_rows)
@@ -332,7 +342,16 @@ def apply_scientific_feedback(
     current["agent_state_summary"] = summarize_agent_state(current)
     from phase_agent.analysis.feedback.export_dft_products import publish_output_catalog
 
-    publish_output_catalog(current, phase_diagram_directory)
+    catalog_ready = (
+        dft_export_reused
+        and not diagram_updated
+        and (
+            phase_diagram_directory is None
+            or (Path(phase_diagram_directory) / "README.md").is_file()
+        )
+    )
+    if not catalog_ready:
+        publish_output_catalog(current, phase_diagram_directory)
     if ledger_path is not None and (accepted or refreshed):
         manager.save(ledger_path)
     publish(current, manager, current.get("confirmed_config") or {})

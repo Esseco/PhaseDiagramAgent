@@ -590,7 +590,29 @@ class CodexTeam:
         return result
 
     def _recorded_submission(self, session):
-        state = read_json(self.control.state_path, {}) or {}
+        from phase_agent.persistence.state.field_index import (
+            IndexUnavailable,
+            open_indexed_state,
+        )
+
+        indexed = open_indexed_state(self.control.state_path)
+        if indexed is not None:
+            try:
+                state = {
+                    key: indexed[key]
+                    for key in (
+                        "pending_execution_policies",
+                        "action_records",
+                        "candidate_models",
+                        "model_refresh",
+                    )
+                    if key in indexed
+                }
+                indexed.verify(strong=True)
+            except IndexUnavailable:
+                state = read_json(self.control.state_path, {}) or {}
+        else:
+            state = read_json(self.control.state_path, {}) or {}
         expected = self._action(session)
         rows = list((state.get("pending_execution_policies") or {}).values())
         rows.extend(reversed(state.get("action_records") or []))
@@ -615,7 +637,7 @@ class CodexTeam:
                             "_simulation_intent"
                         ] or final.get("_decision_team") != expected.get("_decision_team"):
                             raise ValueError("recorded_team_intent_changed")
-                        validate_frozen_plan(final)
+                        validate_frozen_plan(final, state=state)
                     except (ValueError, TypeError, KeyError):
                         matches = False
             if matches:
@@ -640,6 +662,9 @@ class CodexTeam:
             return False
         tool = action.get("tool") or action.get("action_type") or ""
         op = action.get("operation") or ""
+        params = action.get("parameters") or {}
+        if tool == "restart_failed_task" and params.get("repair_profile") == "dft_recalculation":
+            return True
         return tool in {
             "prepare_local_batch_files",
             "prepare_parent_first_recovery",
@@ -650,12 +675,87 @@ class CodexTeam:
             "initial_direct",
         }
 
+    @classmethod
+    def _is_revise_reusable_action(cls, action):
+        if cls._is_deterministic_local_prep(action):
+            return True
+        if not isinstance(action, Mapping):
+            return False
+        tool = action.get("tool") or action.get("action_type") or ""
+        return tool in {
+            "update_mlip",
+            "generate_branches",
+            "select_dft_candidates",
+            "allocate_mc_bohb",
+        }
+
+    @staticmethod
+    def _compact_requests(requests):
+        heavy = {
+            "effective_config",
+            "scientific_operations",
+            "calculation_cost_reference",
+            "state",
+            "team_state",
+            "operations",
+        }
+        if not isinstance(requests, Mapping):
+            return requests
+        compacted = {}
+        for role, req in requests.items():
+            if not isinstance(req, Mapping):
+                compacted[role] = req
+                continue
+            item = {k: v for k, v in req.items() if k not in heavy}
+            contract = item.get("output_contract")
+            if isinstance(contract, Mapping) and ("$defs" in contract or "properties" in contract):
+                item["output_contract"] = {
+                    "required": list(contract.get("required") or []),
+                    "fields": sorted((contract.get("properties") or {}).keys()),
+                }
+            compacted[role] = item
+        return compacted
+
+    @staticmethod
+    def _minimal_consult_for_tool(target_tool, *, human_directed=False):
+        if target_tool in {"select_dft_candidates", "update_mlip", "reevaluate_candidates"}:
+            return ["reliability"]
+        if target_tool in {"generate_branches", "allocate_mc_bohb"}:
+            return ["exploration"]
+        if human_directed and target_tool in {
+            "prepare_local_batch_files",
+            "prepare_parent_first_recovery",
+            "initial_direct",
+            "restart_failed_task",
+            "pause_search",
+            "check_convergence",
+        }:
+            return []
+        return None
+
     def start(
-        self, *, question, consult=None, role_tasks=None, human_directed=False, compact=False
+        self,
+        *,
+        question,
+        consult=None,
+        role_tasks=None,
+        human_directed=False,
+        target_tool=None,
+        compact=False,
     ):
         question = _text(question, "question")
-        if consult is None:
-            consult = [] if human_directed else ["exploration", "reliability"]
+        consult_inferred = consult is None
+        if consult_inferred:
+            inferred = (
+                self._minimal_consult_for_tool(target_tool, human_directed=human_directed)
+                if target_tool
+                else None
+            )
+            consult = (
+                inferred
+                if inferred is not None
+                else ([] if human_directed else ["exploration", "reliability"])
+            )
         plan = ConsultationPlan(
             snapshot_id="pending", consult=consult, question=question, role_tasks=role_tasks or {}
         )
@@ -672,6 +772,30 @@ class CodexTeam:
                     raise ValueError("codex_team_active; read or revise the existing discussion")
             normalized_tasks = {role: task.model_dump() for role, task in plan.role_tasks.items()}
             context = self._context(preflight=True, question=question, role_tasks=normalized_tasks)
+            dc = context.get("decision_context") or {}
+            if (
+                consult_inferred
+                and target_tool
+                in {
+                    "update_mlip",
+                    "select_dft_candidates",
+                    "generate_branches",
+                    "restart_failed_task",
+                }
+                and (dc.get("round_budget_review_required") or dc.get("post_dft_assessment"))
+                and set(consult) != {"exploration", "reliability"}
+            ):
+                consult = ["exploration", "reliability"]
+            extrap_rounds = (dc.get("reliability_extrapolation_rounds") or {}).get("rounds") or []
+            if (
+                consult_inferred
+                and any(
+                    isinstance(row, Mapping) and row.get("direct_sampling_required") is True
+                    for row in extrap_rounds
+                )
+                and "reliability" not in consult
+            ):
+                consult = [*consult, "reliability"]
             session = {
                 "team_id": "team-" + uuid4().hex,
                 "state_path": str(self.control.state_path.resolve()),
@@ -700,7 +824,9 @@ class CodexTeam:
                 )
                 summary["snapshot"] = {"snapshot_id": snapshot["snapshot_id"]}
                 summary["requests"] = (
-                    self._view(session, context=context, snapshot=snapshot)["requests"]
+                    self._compact_requests(
+                        self._view(session, context=context, snapshot=snapshot)["requests"]
+                    )
                     if session["status"] == "consulting" and session["consult"]
                     else {}
                 )
@@ -986,8 +1112,14 @@ class CodexTeam:
             errors = action_contract_errors(action)
             if errors:
                 raise ValueError("invalid_coordinator_action: " + "; ".join(errors))
-            if (action.get("tool") or action.get("action_type")) not in context["allowed_tools"]:
+            tool = action.get("tool") or action.get("action_type")
+            if tool not in context["allowed_tools"]:
                 raise ValueError("coordinator_tool_outside_scope")
+            required_tool = context.get("required_next_tool")
+            if required_tool and tool != required_tool and tool != "pause_search":
+                raise ValueError(
+                    f"codex_stage_requires_{required_tool}; {context.get('required_next_reason', '')}"
+                )
             if (context.get("required_contracts") or {}).get("scientific_decision"):
                 from phase_agent.agents.strategic.scientific_decisions import (
                     scientific_decision_errors,
@@ -1029,7 +1161,9 @@ class CodexTeam:
             from phase_agent.agents.permissions import missing_role_reasons
             from phase_agent.agents.simulation.program_checks import (
                 dft_input_record,
+                human_directed_round_record,
                 local_batch_input_record,
+                parent_first_input_record,
             )
 
             checked_state = context.get("team_state") or {}
@@ -1054,22 +1188,64 @@ class CodexTeam:
                     or dependencies.get("run_config")
                     else {}
                 )
-                program = local_batch_input_record(
+                program = parent_first_input_record(
                     action,
                     checked_state,
                     config=eff_config,
                     manager=dependencies.get("manager"),
                 )
+                if program is None and session.get("human_directed"):
+                    program = local_batch_input_record(
+                        action,
+                        checked_state,
+                        config=eff_config,
+                        manager=dependencies.get("manager"),
+                    )
+            if program is None and session.get("human_directed"):
+                program = human_directed_round_record(action, checked_state)
             if program is not None and program["status"] != "passed":
                 raise ValueError(
                     "simulation_program_blocked: " + "; ".join(program["unmet_conditions"])
                 )
+            if (action.get("tool") or action.get("action_type")) == "allocate_mc_bohb":
+                from phase_agent.agents.simulation.program_checks import (
+                    allocate_mc_bohb_preflight_errors,
+                )
+
+                bohb_errors = allocate_mc_bohb_preflight_errors(action)
+                if bohb_errors:
+                    raise ValueError("allocate_mc_bohb_preflight_failed: " + "; ".join(bohb_errors))
+            if (action.get("tool") or action.get("action_type")) == "generate_branches":
+                from phase_agent.agents.exploration.branch_pool_review import (
+                    expand_review_indices,
+                    review_errors,
+                )
+                from phase_agent.policies.region_sampling import errors as region_errors
+                from phase_agent.runtime.codex.context import build_codex_rule_audit
+
+                dc = context.get("decision_context") or {}
+                action = expand_review_indices(action, dc)
+                if dc.get("branch_pool_review_required"):
+                    branch_errors = review_errors(action, dc) + region_errors(
+                        action.get("parameters") or {}
+                    )
+                    if branch_errors:
+                        raise ValueError(
+                            "branch_pool_review_preflight_failed: " + "; ".join(branch_errors)
+                        )
+                if action.get("parameters"):
+                    rule_audit = build_codex_rule_audit(action, checked_state, dc)
+                    if rule_audit.get("status") == "invalid":
+                        raise ValueError(
+                            "codex_rule_audit_preflight_failed: "
+                            + "; ".join(str(err) for err in rule_audit.get("errors") or [])
+                        )
             snapshot = self._snapshot(context, session)
             advice_snapshot_id = (
                 session.get("reused_advice_snapshot_id")
                 if (
                     session.get("human_directed")
-                    and self._is_deterministic_local_prep(action)
+                    and self._is_revise_reusable_action(action)
                     and session.get("reused_advice_snapshot_id")
                 )
                 else snapshot["snapshot_id"]
@@ -1120,11 +1296,6 @@ class CodexTeam:
             }
             if set(memory_ids) - available:
                 raise ValueError("unavailable_memory_reference")
-            if (action.get("tool") or action.get("action_type")) == "generate_branches":
-                from phase_agent.agents.exploration.branch_pool_review import expand_review_indices
-
-                # Freeze the resolved pool decisions before Simulation binds its hash.
-                action = expand_review_indices(action, context.get("decision_context") or {})
             if (action.get("parameters") or {}).get("mode") == "relax_mc_inputs":
                 from phase_agent.configuration.runtime.build_effective_run_config import (
                     build_effective_run_config,
@@ -1245,11 +1416,11 @@ class CodexTeam:
                     session, checked=True, snapshot_id=snapshot["snapshot_id"]
                 )
                 if session["status"] == "planning_simulation":
-                    reqs = self._view(
-                        session, context=context, snapshot=snapshot, request_role="simulation"
-                    )["requests"]
-                    if "simulation" in reqs and isinstance(reqs["simulation"], dict):
-                        reqs["simulation"].pop("operations", None)
+                    reqs = self._compact_requests(
+                        self._view(
+                            session, context=context, snapshot=snapshot, request_role="simulation"
+                        )["requests"]
+                    )
                     summary["requests"] = reqs
                 return summary
             return self._view(session, context=context, snapshot=snapshot)
@@ -1591,7 +1762,7 @@ class CodexTeam:
                     directed
                     and not role_tasks
                     and bool(session.get("advice"))
-                    and self._is_deterministic_local_prep(prev_action)
+                    and self._is_revise_reusable_action(prev_action)
                 )
                 if keep_advice:
                     session["consult"] = [opinion["role"] for opinion in session["advice"]]
@@ -1619,7 +1790,9 @@ class CodexTeam:
             if compact and decision in {"accept", "pause", "revise"}:
                 summary = self._session_summary(session, checked=decision == "accept")
                 if decision == "revise" and session.get("consult") and summary["remaining_roles"]:
-                    summary["requests"] = self._view(session, context=context)["requests"]
+                    summary["requests"] = self._compact_requests(
+                        self._view(session, context=context)["requests"]
+                    )
                 return summary
             return self._view(session, context=context)
 
@@ -1664,11 +1837,13 @@ class CodexTeam:
         # The normal control entry takes the file lock and atomically checks the
         # frozen draft, records submission intent, and enters existing approval.
         session = self._active(team_id, revision)
-        if (
-            session["status"] == "submission_uncertain"
-            and (session.get("submission") or {}).get("status")
-            == "execution_reconciliation_required"
-        ):
+        if session["status"] in {"submission_uncertain", "submitting"} and (
+            session.get("submission") or {}
+        ).get("status") in {
+            "execution_reconciliation_required",
+            "approval_reconciliation_required",
+            "dft_failure_review",
+        }:
             from phase_agent.tools.state.execution_receipts import recovery_report
 
             state = read_json(self.control.state_path, {}) or {}
@@ -1700,7 +1875,11 @@ class CodexTeam:
                 result["pending_error"] = type(error).__name__
         if not compact:
             return result
-        from phase_agent.runtime.codex.mcp import compact_pending_response
+        from phase_agent.runtime.codex.mcp import (
+            _HEAVY_MCP_FIELDS,
+            compact_decision_response,
+            compact_pending_response,
+        )
 
         reply = result.get("reply") or {}
         pending = result.get("pending")
@@ -1722,6 +1901,15 @@ class CodexTeam:
             if isinstance(compact_pending, dict)
             else None
         ) or binding.get("state_version")
+        compact_reply = (
+            {
+                k: v
+                for k, v in compact_decision_response(reply, plan_id or "").items()
+                if k not in _HEAVY_MCP_FIELDS
+            }
+            if isinstance(reply, dict)
+            else reply
+        )
         return {
             "team_id": session["team_id"],
             "revision": session["revision"],
@@ -1733,17 +1921,7 @@ class CodexTeam:
             "action_hash": _json_digest(action) if action else None,
             "plan_id": plan_id,
             "proposal_hash": proposal_hash,
-            "reply": {
-                k: v
-                for k, v in reply.items()
-                if k
-                not in {
-                    "effective_config",
-                    "scientific_operations",
-                    "calculation_cost_reference",
-                    "state",
-                }
-            },
+            "reply": compact_reply,
             **({"pending": compact_pending} if compact_pending is not None else {}),
             **({"pending_error": result["pending_error"]} if "pending_error" in result else {}),
         }
@@ -1755,12 +1933,13 @@ def _recorded_training_activation(state, action, team_id):
     if (
         action.get("tool") != "update_mlip"
         or parameters.get("action") != "ACTIVATE_CANDIDATE_MODEL"
-        or set(parameters) - {"action", "candidate_model_version", "user_approval_reason"}
+        or set(parameters)
+        - {"action", "candidate_model_version", "model_version", "user_approval_reason"}
         or action.get("target_ids")
         or action.get("budget", 0) != 0
     ):
         return None
-    version = parameters.get("candidate_model_version")
+    version = parameters.get("candidate_model_version") or parameters.get("model_version")
     candidate = (state.get("candidate_models") or {}).get(version) or {}
     if (
         not version
@@ -2010,13 +2189,16 @@ def guarded_submission(control, action, submit):
                         "configuration_version_mismatch",
                         "proposal_context_changed",
                         "saved_selection_changed",
+                        "dft_failure_review",
                     }
                 )
             )
         ) or stale_lifecycle_block
         session["status"] = (
             "submitted"
-            if reply.get("status") == "awaiting_approval" or proven_policy_execution
+            if reply.get("status")
+            in {"awaiting_approval", "awaiting_remote_training", "training_handoff"}
+            or proven_policy_execution
             else "ready_to_propose"
             if proven_rejection
             else "submission_uncertain"

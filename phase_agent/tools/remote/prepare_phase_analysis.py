@@ -124,8 +124,18 @@ def prepare_phase_analysis(state, batches, manager, references, profiles):
     cpu_command = (
         prefix + base + (' --group-index "$SLURM_ARRAY_TASK_ID"' if groups > 1 else "") + "\n"
     )
+    from phase_agent.tools.remote.slurm_walltime import estimate_slurm_walltime
+
+    phase_time = estimate_slurm_walltime("phase_analysis_cpu", count=min(len(rows), GROUP_SIZE))[
+        "slurm_time"
+    ]
     path = directory / "CPU.sh"
-    content = script(coordinator_profile(profiles), cpu_command, name="refresh-phase-analysis")
+    content = script(
+        coordinator_profile(profiles),
+        cpu_command,
+        name="refresh-phase-analysis",
+        walltime=phase_time,
+    )
     if groups > 1:
         content = content.replace(
             "#!/usr/bin/env bash\n", f"#!/usr/bin/env bash\n#SBATCH --array=0-{groups - 1}\n", 1
@@ -143,6 +153,7 @@ def prepare_phase_analysis(state, batches, manager, references, profiles):
                 coordinator_profile(profiles),
                 prefix + base + " --finalize\n",
                 name="refresh-phase-finalize",
+                walltime=estimate_slurm_walltime("phase_analysis_cpu", count=1)["slurm_time"],
             ),
             encoding="utf8",
             newline="\n",

@@ -226,6 +226,7 @@ def prepare_wave(root, state, manager, manifest):
                 profile,
                 command,
                 name=manifest["bundle_id"] + "-" + batch["batch_id"],
+                walltime=batch.get("estimated_walltime"),
             ),
             encoding="utf-8",
             newline="\n",

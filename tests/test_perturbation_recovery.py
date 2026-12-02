@@ -30,7 +30,47 @@ def test_pool_rejects_unverified_hull_or_det():
     with pytest.raises(ValueError, match="valid_hull"):
         build_perturbation_recovery_pool({}, {}, max_det_H=2)
     with pytest.raises(ValueError, match="max_det_H"):
-        build_perturbation_recovery_pool({}, {}, max_det_H=7)
+        build_perturbation_recovery_pool({}, {}, max_det_H=9)
+
+
+def test_pool_allows_det_h_8_and_input_normal_evidence(tmp_path):
+    frame = tmp_path / "frame_p3.vasp"
+    frame.write_bytes(b"p3_frame")
+    digest = sha256(frame.read_bytes()).hexdigest()
+    entry = {
+        "record_id": "r_p3",
+        "structure_id": "s_p3",
+        "structure_sha256": digest,
+        "structure_path": str(frame),
+        "phase_identification_status": "identified",
+        "phase": "P3",
+        "x_Na_per_O2": 0.5,
+    }
+    snapshot = {"status": "completed", "version": "h", "model_version": "old", "entries": [entry]}
+    task = {
+        "task_id": "t_p3",
+        "status": "completed",
+        "branch_id": "b_p3",
+        "input_structure_sha256": digest,
+        "outputs": {
+            "structure_checksum": "relaxed_digest",
+            "extrapolation_monitor": {
+                "extrapolation_failure": False,
+                "failures": [],
+                "final_feature_difference": 0.3,
+            },
+        },
+    }
+    state = {
+        "phase_diagrams": {"mlip": snapshot},
+        "phase_records": [
+            {"record_id": "r_p3", "structure_id": "s_p3", "structure_sha256": digest, "source_task_id": "t_p3"}
+        ],
+        "tasks": [task],
+    }
+    ledger = {"branches": {"b_p3": {"H": [[2, 0, 0], [0, 2, 0], [0, 0, 2]]}}}
+    result = build_perturbation_recovery_pool(state, ledger, max_det_H=8)
+    assert len(result["candidates"]) == 1 and result["candidates"][0]["det_H"] == 8
 
 
 def test_historical_endpoint_evidence_binds_input_hash(tmp_path, monkeypatch):

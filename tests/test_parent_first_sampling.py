@@ -354,3 +354,102 @@ def test_skips_unconverged_parent_and_uses_1000_relax_steps(tmp_path):
     assert saved['unconverged_parents'] == [
         {'record_id': 'r1', 'reason': 'optimizer_not_converged', 'final_feature_difference': 0.2}
     ]
+    pca_coords = saved['direct_report']['pca_coords']
+    assert pca_coords['n_frames'] == 2
+    assert pca_coords['reference_count'] == 0
+    assert len(pca_coords['pc1']) == 2
+    assert len(pca_coords['pc2']) == 2
+    assert len(pca_coords['explained_variance_ratio']) == 2
+    assert pca_coords['selected_rows'] == [0]
+
+
+def test_extract_pca_coords_from_cache_handles_feature_row_and_fallback(tmp_path):
+    import h5py
+    import numpy as np
+    from phase_agent.science.mlip.parent_first_sampling import extract_pca_coords_from_cache
+
+    cache = tmp_path / 'features.h5'
+    src_a = str((tmp_path / 'a.vasp').resolve())
+    src_b = str((tmp_path / 'b.vasp').resolve())
+    with h5py.File(cache, 'w') as h:
+        h.create_dataset(
+            'features',
+            data=np.array([[0.0, 0.0, 1.0], [1.0, 0.5, 0.0], [2.0, 1.0, -1.0], [3.0, 1.5, -2.0]]),
+        )
+        h.create_dataset('indices', data=np.array([[0, 0], [1, 0], [1, 1], [1, 2]]))
+        h.attrs['sources'] = json.dumps([src_a, src_b])
+
+    direct_coords = extract_pca_coords_from_cache(
+        cache, [{'source': src_b, 'frame': 1, 'feature_row': 2}], reference_count=1
+    )
+    assert direct_coords is not None
+    assert direct_coords['n_frames'] == 4
+    assert direct_coords['reference_count'] == 1
+    assert direct_coords['selected_rows'] == [2]
+    assert len(direct_coords['pc1']) == 4 and len(direct_coords['pc2']) == 4
+
+    fallback_coords = extract_pca_coords_from_cache(
+        cache, [{'source': src_b, 'frame': 2}], reference_count=1
+    )
+    assert fallback_coords is not None
+    assert fallback_coords['selected_rows'] == [3]
+
+    assert extract_pca_coords_from_cache(tmp_path / 'missing.h5', []) is None
+
+
+def test_kmeans_pp_can_sample_relaxed_parents_and_perturbations_together(tmp_path):
+    import numpy as np
+    from ase.build import bulk
+
+    p1 = tmp_path / 'p1.vasp'
+    model = tmp_path / 'm.model'
+    write(p1, bulk('Cu', 'fcc', a=3.6).repeat((2, 2, 2)), format='vasp')
+    model.write_bytes(b'm')
+
+    def relax(job):
+        final = Path(job['output_directory']) / 'initial_relaxed.vasp'
+        final.parent.mkdir()
+        write(final, read(job['structure_path']), format='vasp')
+        return {
+            'status': 'completed',
+            'optimizer_converged': True,
+            'structure_path': str(final),
+            'structure_checksum': sha(final),
+            'extrapolation_monitor': {
+                'extrapolation_failure': False,
+                'failures': [],
+                'final_feature_difference': 0.2,
+            },
+        }
+
+    def extract(atoms_list, *, model_path=None):
+        return np.array([[float(i) * 0.1, float(i) * 0.05, 1.0] for i in range(len(atoms_list))])
+
+    def sample(cand_feats, cand_weights, *, reference_features=None, n_select=1, seed=42):
+        assert len(cand_feats) == 3  # 1 relaxed parent + 2 perturbations
+        return [0, 2]  # pick relaxed parent (row 0) and 2nd perturbation (row 2)
+
+    out = tmp_path / 'out_joint'
+    res = run_parent_first_sampling(
+        [{'record_id': 'r1', 'path': str(p1), 'sha256': sha(p1)}],
+        [],
+        out,
+        model_path=model,
+        model_sha256=sha(model),
+        target=2,
+        frames_per_parent=2,
+        sampling_method='kmeans_pp',
+        include_relaxed_parents=True,
+        relax_fn=relax,
+        extract_fn=extract,
+        sample_fn=sample,
+    )
+    assert res['status'] == 'completed'
+    saved = json.loads((out / 'result.json').read_text())
+    assert saved['candidate_count'] == 3
+    assert saved['parent_relaxations'][0]['n_relaxation_frames'] == 1
+    assert saved['parent_relaxations'][0]['n_perturbations'] == 2
+    assert saved['selected'][0]['candidate_kind'] == 'relaxed_parent'
+    assert saved['selected'][0]['perturbation_feature_difference'] == 0.0
+    assert saved['direct_report']['pca_coords']['n_frames'] == 3
+    assert saved['direct_report']['pca_coords']['selected_rows'] == [0, 2]

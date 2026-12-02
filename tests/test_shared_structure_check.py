@@ -4,7 +4,7 @@ import json
 import pytest
 from pymatgen.core import Lattice, Structure
 
-from Process_AL_MC.structure_check import LayeredFrameworkReference, check_structure
+from mat_core.struct.analysis.framework_check import LayeredFrameworkReference, check_structure
 from tests.test_phase_framework_review import slab
 from tests.test_exact_mc_occupations import fake_runner
 

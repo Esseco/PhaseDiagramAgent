@@ -114,7 +114,9 @@ def initial_direct_record(action, state, *, config=None, manager=None):
                     original_round_model,
                 )
 
-                _, model_sha, _ = original_round_model(state, {}, "mace-mh-1")
+                model_entry, model_sha, _ = original_round_model(state, config or {}, "mace-mh-1")
+                if not model_sha and isinstance(model_entry, dict):
+                    model_sha = model_entry.get("model_sha256")
             except (ValueError, KeyError, TypeError):
                 model_sha = None
         if not re.fullmatch(r"[a-fA-F0-9]{64}", str(model_sha or "")):
@@ -230,7 +232,9 @@ def parent_first_input_record(action, state, *, config=None, manager=None):
                     original_round_model,
                 )
 
-                _, model_sha, _ = original_round_model(state, {}, "mace-mh-1")
+                model_entry, model_sha, _ = original_round_model(state, config or {}, "mace-mh-1")
+                if not model_sha and isinstance(model_entry, dict):
+                    model_sha = model_entry.get("model_sha256")
             except (ValueError, KeyError, TypeError):
                 model_sha = None
         if not re.fullmatch(r"[a-fA-F0-9]{64}", str(model_sha or "")):
@@ -255,6 +259,7 @@ def parent_first_input_record(action, state, *, config=None, manager=None):
 
 _DETERMINISTIC_LOCAL_BATCH_MODES = frozenset(
     {
+        "dft_inputs",
         "relax_mc_inputs",
         "relax_inputs",
         "mc_inputs",
@@ -264,6 +269,98 @@ _DETERMINISTIC_LOCAL_BATCH_MODES = frozenset(
         "model_refresh_inputs",
     }
 )
+
+
+def dft_recalculation_input_record(action, state):
+    """Deterministic preflight for restart_failed_task (dft_recalculation)."""
+    action = normalize_action(action)
+    params = action.get("parameters") or {}
+    if (
+        action["tool"] != "restart_failed_task"
+        or params.get("repair_profile") != "dft_recalculation"
+    ):
+        return None
+    from phase_agent.agents.simulation.dft_recalculation import validate_action
+
+    errors = []
+    if not state.get("confirmed_config_version") or not state.get("active_model_version"):
+        errors.append("unknown_config_or_model_version")
+    try:
+        validate_action(action, state)
+    except ValueError as exc:
+        errors.append(str(exc))
+    return {
+        "protocol": "dft_recalculation/v1",
+        "handler": "program",
+        "status": "blocked" if errors else "passed",
+        "target_ids": deepcopy(action.get("target_ids") or []),
+        "config_version": state.get("confirmed_config_version"),
+        "model_version": state.get("active_model_version"),
+        "checks": ["validated_failed_dft_targets", "known_config_and_model_versions"],
+        "unmet_conditions": errors,
+        "execution_checks": "not_executed",
+        "scientific_completion": "unknown",
+        "authorization": "deferred_to_existing_approval_and_tool_validation",
+    }
+
+
+_HUMAN_DIRECTED_ROUND_TOOLS = frozenset(
+    {
+        "generate_branches",
+        "select_dft_candidates",
+        "allocate_mc_bohb",
+        "update_mlip",
+    }
+)
+
+
+def allocate_mc_bohb_preflight_errors(action, config=None):
+    """Synchronously validate allocate_mc_bohb parameters during draft."""
+    action = normalize_action(action)
+    if action.get("tool") != "allocate_mc_bohb":
+        return []
+    params = action.get("parameters") or {}
+    errors = []
+    mc_budget = params.get("mc_budget")
+    if isinstance(mc_budget, bool) or not isinstance(mc_budget, int) or mc_budget <= 0:
+        errors.append("invalid_mc_budget")
+    exploration = params.get("exploration_fraction")
+    minimum = ((config or {}).get("round_strategy") or {}).get("minimum_exploration_fraction", 0.1)
+    if (
+        not isinstance(exploration, (int, float))
+        or isinstance(exploration, bool)
+        or not minimum <= exploration <= 1
+    ):
+        errors.append("invalid_exploration_fraction")
+    return errors
+
+
+def human_directed_round_record(action, state):
+    """Deterministic program preflight for human_directed scientific rounds."""
+    rec = dft_recalculation_input_record(action, state)
+    if rec is not None:
+        return rec
+    action = normalize_action(action)
+    tool = action.get("tool")
+    if tool not in _HUMAN_DIRECTED_ROUND_TOOLS:
+        return None
+    errors = []
+    if not state.get("confirmed_config_version") or not state.get("active_model_version"):
+        errors.append("unknown_config_or_model_version")
+    if tool == "allocate_mc_bohb":
+        errors.extend(allocate_mc_bohb_preflight_errors(action))
+    return {
+        "protocol": f"human_directed_{tool}/v1",
+        "handler": "program",
+        "status": "blocked" if errors else "passed",
+        "config_version": state.get("confirmed_config_version"),
+        "model_version": state.get("active_model_version"),
+        "checks": ["human_directed_scope", "known_config_and_model_versions"],
+        "unmet_conditions": errors,
+        "execution_checks": "not_executed",
+        "scientific_completion": "unknown",
+        "authorization": "deferred_to_existing_approval_and_tool_validation",
+    }
 
 
 def local_batch_input_record(action, state, *, config=None, manager=None):
@@ -302,7 +399,13 @@ def local_batch_input_record(action, state, *, config=None, manager=None):
 
 
 def validate_program(record, action, state):
-    current = parent_first_input_record(action, state) or dft_input_record(action, state)
+    current = local_batch_input_record(action, state) or human_directed_round_record(action, state)
     if current is None or current["status"] != "passed":
         raise ValueError("simulation_program_stale_or_blocked; return to Strategic")
+    if isinstance(record, dict):
+        for key in ("protocol", "config_version", "model_version"):
+            if record.get(key) is not None and record.get(key) != current.get(key):
+                raise ValueError("simulation_program_stale_or_blocked; return to Strategic")
+        if record.get("task_digest") and record.get("task_digest") != current.get("task_digest"):
+            raise ValueError("simulation_program_stale_or_blocked; return to Strategic")
     return current

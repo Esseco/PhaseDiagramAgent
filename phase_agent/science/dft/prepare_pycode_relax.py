@@ -20,7 +20,12 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
     incar = dict(parameters.get("incar_settings") or {})
     if any(stage not in {"relax", "static"} for stage in incar):
         raise ValueError("仅允许 relax/static 阶段 INCAR 参数")
-    incar = {calculation: {**layered_oxide_incar(incar.get(calculation), static=calculation == "static"), "GGA": None}}
+    incar = {
+        calculation: {
+            **layered_oxide_incar(incar.get(calculation), static=calculation == "static"),
+            "GGA": None,
+        }
+    }
     if calculation == "static":
         incar[calculation].update({"NSW": 0, "IBRION": -1})
     kpoints = dict(parameters.get("kpoints_settings") or {})
@@ -28,7 +33,7 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
         raise ValueError("仅允许 relax/static 阶段 KPOINTS 参数")
     kpoints = {calculation: kpoints.get(calculation) or {}}
     if generator is None:
-        from Process_Vasp.generation import generate_atomate_input
+        from mat_core.vasp.inputs.generation import generate_atomate_input
 
         generator = generate_atomate_input
     directory = Path(task["work_directory"])
@@ -45,9 +50,9 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
 
         workflow_config = directory / "workflow.json"
         settings = json.loads(workflow_config.read_text(encoding="utf-8"))
-        settings["run_vasp_kwargs"] = {"static": {
-            "max_errors": 2, "custodian_kwargs": {"max_errors_per_job": 2}
-        }}
+        settings["run_vasp_kwargs"] = {
+            "static": {"max_errors": 2, "custodian_kwargs": {"max_errors_per_job": 2}}
+        }
         workflow_config.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     if comparison_model:
         import json
@@ -64,13 +69,14 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
     workflow = directory / "workflow.py"
     code = workflow.read_text(encoding="utf-8")
     entries = (
+        "from mat_core.vasp.workflows.atomate_runner import main",
         "from Process_Vasp.workflows.atomate_runner import main",
         "from Process_Vasp.atomate_runner import main",
         "from atomate_runner import main",
     )
     if any(entry in code for entry in entries):
-        # Freeze the locally validated runner; the remote Py-Code may be older.
-        from Process_Vasp.workflows import atomate_runner
+        # Freeze the locally validated runner; the remote runtime may be older.
+        from mat_core.vasp.workflows import atomate_runner
 
         (directory / "_handoff_atomate_runner.py").write_bytes(
             Path(atomate_runner.__file__).read_bytes()

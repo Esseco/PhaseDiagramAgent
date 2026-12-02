@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from Process_AL_MC.structure_check import RULE as STRUCTURE_CHECK_RULE
+from mat_core.struct.analysis.framework_check import RULE as STRUCTURE_CHECK_RULE
 from phase_agent.analysis.phase.phase_boundary import phase_boundary_rule
 
 from phase_agent.analysis.phase.phase_quality import (
@@ -39,6 +39,7 @@ _REPORT_CACHE_LIMIT = 2
 # version-bound operation; never reuse this memo across writes or requests.
 from contextlib import contextmanager
 from contextvars import ContextVar
+
 _READ_REPORTS = ContextVar("phase_quality_operation_reports", default=None)
 
 
@@ -103,9 +104,17 @@ def get_phase_quality_report(state, *, method="mlip", snapshot=None, policy=None
     memo_key = None
     if memo is not None and not write:
         from phase_agent.runtime.codex.context import shared_codex_identity
+
         identity = shared_codex_identity()
         if identity is not None:
-            memo_key = (id(state), identity, method, _digest(snapshot), _digest(limits), tuple(files))
+            memo_key = (
+                id(state),
+                identity,
+                method,
+                _digest(snapshot),
+                _digest(limits),
+                tuple(files),
+            )
             if memo_key in memo:
                 return deepcopy(memo[memo_key])
     fingerprint = _digest(
@@ -367,15 +376,20 @@ def candidate_quality_evidence(state, candidates, *, report=None):
             sampling = fixed_snapshot_sampling_evidence(snapshot, report)
         except (ValueError, TypeError, KeyError, IndexError) as error:
             sampling_error = str(error)
-    retained_sources = {
-        (row.get("structure_sha256"), row.get("source_version"))
-        for row in snapshot.get("entries") or []
-        if row.get("structure_sha256") and row.get("source_version")
-    } if snapshot.get("energy_policy") == "latest_valid_per_structure_v1" else set()
+    retained_sources = (
+        {
+            (row.get("structure_sha256"), row.get("source_version"))
+            for row in snapshot.get("entries") or []
+            if row.get("structure_sha256") and row.get("source_version")
+        }
+        if snapshot.get("energy_policy") == "latest_valid_per_structure_v1"
+        else set()
+    )
     for candidate in result:
         source = candidate.get("energy_source_version")
         retained = (
-            source and candidate.get("model_version") == source
+            source
+            and candidate.get("model_version") == source
             and (candidate.get("structure_sha256"), source) in retained_sources
         )
         candidate["phase_quality_signal"] = {"status": "unavailable", "decision_made": False}

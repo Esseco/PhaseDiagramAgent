@@ -47,6 +47,67 @@ def _scientific_values(value):
     return value
 
 
+def _import_supplemental_dft_sampling(archive, destination, current, bundle_id, model):
+    rerun_archive = Path(archive).parent / "dft_sampling_rerun.zip"
+    if not rerun_archive.is_file():
+        return False
+    rerun_digest = checksum(rerun_archive)
+    existing = (current.get("remote_dft_sampling") or {}).get(bundle_id) or {}
+    if existing.get("archive_checksum") == rerun_digest:
+        return False
+    rerun_dest = (
+        Path(destination).resolve().parent / f"{rerun_digest[:16]}_dft_sampling"
+    ).resolve()
+    rerun_dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(rerun_archive) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            target = (rerun_dest / info.filename).resolve()
+            if not target.is_relative_to(rerun_dest):
+                raise ValueError("supplemental_dft_sampling_path_outside_destination")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(info.filename))
+    from phase_agent.science.qbc.remote_dft_sampling import verify_remote_dft_sampling
+
+    sampling_acceptance = verify_remote_dft_sampling(
+        rerun_dest,
+        current,
+        snapshot=(current.get("phase_diagrams") or {}).get("mlip"),
+    )
+    if sampling_acceptance.get("status") != "accepted":
+        return False
+    sampling_payload = rebase(read(rerun_dest / "dft_sampling_result.json"), rerun_dest)
+    by_id = {r.get("candidate_id"): r for r in current.get("qbc_candidates") or []}
+    for row in sampling_payload.get("selected") or []:
+        cid = row.get("candidate_id")
+        if not cid:
+            continue
+        by_id[cid] = {
+            **by_id.get(cid, {}),
+            **row,
+            "predicted_Ehull": row.get("ehull"),
+            "qbc": {
+                "status": "completed",
+                "energy_per_atom_std": row.get("energy_per_atom_std"),
+                "f_std_max": row.get("f_std_max"),
+            }
+            if row.get("energy_per_atom_std") is not None
+            else {"status": "not_configured"},
+        }
+    current["qbc_candidates"] = list(by_id.values())
+    accepted_entry = {
+        **sampling_acceptance,
+        "bundle_id": bundle_id,
+        "model_version": model,
+        "archive_checksum": rerun_digest,
+        "selected": sampling_payload.get("selected") or [],
+    }
+    current.setdefault("remote_dft_sampling", {})[bundle_id] = accepted_entry
+    current["relax_mc_batches"][bundle_id]["remote_dft_sampling"] = sampling_acceptance
+    return True
+
+
 def _restore_missing_return_files(archive, destination):
     """Re-extract missing files from the same verified archive; never replace conflicts."""
     with zipfile.ZipFile(archive) as zipped:
@@ -117,6 +178,7 @@ def import_results(*, action, context, _owned=False):
                 }
             prior.pop("return_error", None)
             prior.pop("return_diagnostic", None)
+            _import_supplemental_dft_sampling(archive, destination, current, bundle_id, model)
         from phase_agent.analysis.phase.phase_round_analysis import publish_relax_mc_analysis
 
         # Pre-feature historical imports have no round-bound analysis. Do not

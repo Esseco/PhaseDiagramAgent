@@ -46,10 +46,10 @@ def candidate_extrapolation(candidate, state):
                 and type(score) in (int, float)
                 and math.isfinite(score)
                 and type(threshold) in (int, float)
-                and threshold in (1.0, 3.0)
+                and threshold in (1.0, 3.0, 20.0, 50.0)
                 and (
                     not (task.get("parameters") or {}).get("model_refresh_operation")
-                    or threshold == 1.0
+                    or threshold in (1.0, 20.0)
                 )
                 and 0 <= score <= threshold
             ):

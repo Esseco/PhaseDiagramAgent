@@ -116,7 +116,7 @@ def prepare_reassessment_handoff(state, original, *, source_directory, returned_
         raise ValueError("no_verified_final_frames_for_reassessment")
     if not Path(source_directory).is_absolute() and not str(source_directory).startswith("/"):
         raise ValueError("reassessment_source_directory_must_be_absolute")
-    from Process_Vasp.workflows import atomate_runner
+    from mat_core.vasp.workflows import atomate_runner
 
     with tempfile.TemporaryDirectory(prefix="reassess-input-") as temporary:
         root = Path(temporary)
@@ -126,7 +126,7 @@ def prepare_reassessment_handoff(state, original, *, source_directory, returned_
         )
         (root / "_transfer.py").write_text(portable_transfer_source(), encoding="utf-8")
         _write_runtime(root)
-        target = root / "runtime/Process_Vasp/workflows/atomate_runner.py"
+        target = root / "runtime/mat_core/vasp/workflows/atomate_runner.py"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(Path(atomate_runner.__file__).read_bytes())
         for directory in list((root / "runtime").rglob("*")):

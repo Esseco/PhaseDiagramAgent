@@ -148,12 +148,25 @@ def create_mlip_task_preparer(manager, phase_references, config):
                         ),
                         **deepcopy(current.get("parameters") or {}),
                         **(
-                            {"feature_difference_threshold": 3.0}
+                            {
+                                "feature_difference_threshold": float(
+                                    (model.get("collapse_monitor") or {}).get(
+                                        "hull_refresh_threshold", 20.0
+                                    )
+                                )
+                            }
+                            if (current.get("parameters") or {}).get("model_refresh_operation")
+                            else {
+                                "feature_difference_threshold": float(
+                                    (model.get("collapse_monitor") or {}).get(
+                                        "initial_relax_threshold", 50.0
+                                    )
+                                )
+                            }
                             if (
                                 current.get("relax_mc_bundle_id")
                                 or current["stage"] == "deep_search"
                             )
-                            and not (current.get("parameters") or {}).get("model_refresh_operation")
                             else {}
                         ),
                     },

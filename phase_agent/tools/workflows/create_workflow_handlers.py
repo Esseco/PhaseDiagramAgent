@@ -52,7 +52,17 @@ def _update_mlip(*, action, context):
         from phase_agent.evidence.post_dft_assessment import post_dft_assessment
 
         assessment = post_dft_assessment(state, config)
-        if assessment and assessment["status"] != "evaluated":
+        active_version = state.get("active_model_version")
+        has_evaluated_comparisons = any(
+            isinstance(c, dict)
+            and c.get("status") == "completed"
+            and (
+                not active_version
+                or (c.get("round_scope") or {}).get("model_version") in {None, active_version}
+            )
+            for c in state.get("dft_mlip_comparisons") or []
+        )
+        if assessment and assessment["status"] != "evaluated" and not has_evaluated_comparisons:
             return {
                 "status": "not_configured",
                 "reason": "本轮原模型误差评估尚未完成；先补齐模型与评估。",
@@ -177,14 +187,23 @@ def _restart_failed_task(*, action, context):
         state = deepcopy(original_state)
     if profile == "dft_scf_diagnostic":
         from copy import deepcopy
+
         strategies = parameters.get("strategies")
-        if (not isinstance(strategies, dict) or set(strategies) != set(targets)
-                or any(x not in {"nelm_200", "nelm_200_slow_mixing"} for x in strategies.values())
-                or len(targets) != len(set(targets)) or not targets):
+        if (
+            not isinstance(strategies, dict)
+            or set(strategies) != set(targets)
+            or any(x not in {"nelm_200", "nelm_200_slow_mixing"} for x in strategies.values())
+            or len(targets) != len(set(targets))
+            or not targets
+        ):
             raise ValueError("invalid_scf_diagnostic_scope")
         taskmap = {t.get("task_id"): t for t in original_state.get("tasks") or []}
-        if any(t not in taskmap or taskmap[t].get("stage") != "dft_single_point"
-               or taskmap[t].get("status") not in {"failed", "timeout"} for t in targets):
+        if any(
+            t not in taskmap
+            or taskmap[t].get("stage") != "dft_single_point"
+            or taskmap[t].get("status") not in {"failed", "timeout"}
+            for t in targets
+        ):
             raise ValueError("invalid_scf_diagnostic_target")
         state = deepcopy(original_state)
     if profile == "mc_threshold_recovery":
@@ -222,7 +241,11 @@ def _restart_failed_task(*, action, context):
             if profile == "vasp_symmetry_single_gpu"
             else None
         )
-        options = {"_owned": True} if profile in {"mc_threshold_recovery", "dft_scf_diagnostic", "dft_recalculation"} else {}
+        options = (
+            {"_owned": True}
+            if profile in {"mc_threshold_recovery", "dft_scf_diagnostic", "dft_recalculation"}
+            else {}
+        )
         result = restart_failed_task(
             state,
             target,

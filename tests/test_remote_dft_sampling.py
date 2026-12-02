@@ -380,3 +380,77 @@ def test_post_dft_assessment_splits_gs_and_round_sample_errors():
     text = post_dft_lines(state, assessment=assessment)
     assert "本轮 GS 帧（1 对）" in text
     assert "本轮采样数据（1 对）" in text
+
+
+def test_collect_trajectory_frames_handles_vasp_result_path_and_result_json_pool_summary(
+    tmp_path: Path,
+):
+    task_dir = tmp_path / "jobs" / "00000-MC-1"
+    task_dir.mkdir(parents=True)
+    frame_path = task_dir / "mc_relaxation_frame_000000.vasp"
+    best_path = task_dir / "rank_000_step_0000.vasp"
+    ase_write(frame_path, _make_atoms(1.05), format="vasp", direct=True)
+    ase_write(best_path, _make_atoms(1.05), format="vasp", direct=True)
+    (task_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "outputs": {
+                    "pool_summary": [
+                        {
+                            "structure_file": "mc_relaxation_frame_000000.vasp",
+                            "energy_std_per_atom": 0.015,
+                            "force_uncertainty_max": 0.12,
+                            "ehull": 0.01,
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = {
+        "phase_diagrams": {"mlip": {"status": "completed", "entries": []}},
+        "tasks": [
+            {
+                "task_id": "MC-1",
+                "stage": "deep_search",
+                "status": "completed",
+                "branch_id": "B1",
+                "result_path": "jobs/00000-MC-1/rank_000_step_0000.vasp",
+                "outputs": {},
+            }
+        ],
+    }
+    manifest = {"bundle_id": "b-vasp", "model_version": "mace-test", "dft_references": []}
+
+    def fake_extractor(atoms_list, **_kwargs):
+        return np.array([[float(a.cell[0, 0])] for a in atoms_list], dtype=float)
+
+    result = run_remote_dft_sampling(
+        tmp_path, state, manifest, target=5, seed=0, feature_extractor=fake_extractor
+    )
+    assert result["trajectory_pool_count"] == 1
+    assert result["kmeans_count"] == 1
+    assert result["selected"][0]["selection_mode"] == "weighted_kmeans_pp"
+
+
+def test_run_remote_dft_sampling_raises_when_completed_mc_yields_empty_pool(tmp_path: Path):
+    task_dir = tmp_path / "jobs" / "00000-MC-empty"
+    task_dir.mkdir(parents=True)
+    (task_dir / "rank_000_step_0000.vasp").write_text("", encoding="utf-8")
+    state = {
+        "phase_diagrams": {"mlip": {"status": "completed", "entries": []}},
+        "tasks": [
+            {
+                "task_id": "MC-empty",
+                "stage": "deep_search",
+                "status": "completed",
+                "branch_id": "B1",
+                "result_path": "jobs/00000-MC-empty/rank_000_step_0000.vasp",
+                "outputs": {},
+            }
+        ],
+    }
+    manifest = {"bundle_id": "b-empty", "model_version": "mace-test", "dft_references": []}
+    with pytest.raises(RuntimeError, match="remote_dft_sampling_empty_trajectory_pool"):
+        run_remote_dft_sampling(tmp_path, state, manifest, target=5, seed=0)

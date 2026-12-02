@@ -141,13 +141,21 @@ class UIOperations:
                 record = self.get(identity)
                 if record.get("request_fingerprint") != fingerprint:
                     raise ValueError("idempotency_key_reused_for_different_request")
-                return {**record, "idempotent_replay": True}
+                if not (
+                    record.get("status") == "blocked"
+                    and record.get("zero_execution_lock_busy") is True
+                ):
+                    return {**record, "idempotent_replay": True}
             recent = self.recent(limit=None)
             if any(
                 r["status"] in {"unavailable", "interrupted"}
                 or (
                     r["status"] == "blocked"
                     and (r.get("diagnostic") or {}).get("execution_effect") == "unknown"
+                    and not (
+                        r.get("route") == "phase_decide"
+                        and (r.get("diagnostic") or {}).get("code") == "invalid_data"
+                    )
                 )
                 for r in recent
             ):
@@ -214,6 +222,7 @@ class UIOperations:
                 {
                     **record,
                     "status": "blocked",
+                    "zero_execution_lock_busy": True,
                     "message": "项目正在处理另一条Studio请求，本次未执行；查看进度后再操作",
                 },
             )

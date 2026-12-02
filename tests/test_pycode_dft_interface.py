@@ -66,7 +66,7 @@ def test_legacy_atomate_incar_policy(tmp_path):
 def test_real_pycode_generator_supports_static(tmp_path):
     import json
     from pymatgen.core import Lattice, Structure
-    from Process_Vasp.generation import generate_atomate_input
+    from mat_core.vasp.inputs.generation import generate_atomate_input
     source = tmp_path / "test.vasp"
     Structure(Lattice.cubic(4), ["Na", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]]).to(filename=source, fmt="poscar")
     directory = tmp_path / "static"
@@ -76,12 +76,13 @@ def test_real_pycode_generator_supports_static(tmp_path):
     script = (directory / "workflow.py").read_text()
     compile(script, "workflow.py", "exec")
     assert ('from atomate_runner import main' in script
+            or 'from mat_core.vasp.workflows.atomate_runner import main' in script
             or 'from Process_Vasp.workflows.atomate_runner import main' in script)
     runner_path = directory / "atomate_runner.py"
     if not runner_path.is_file():
         import inspect
         from pathlib import Path
-        from Process_Vasp.workflows import atomate_runner
+        from mat_core.vasp.workflows import atomate_runner
         runner_path = Path(inspect.getfile(atomate_runner))
     runner = runner_path.read_text(encoding="utf-8")
     assert '"static": ["static"]' in runner

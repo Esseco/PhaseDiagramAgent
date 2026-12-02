@@ -36,10 +36,15 @@ def _upload_eligible(state, task):
     ):
         return False
     gate = state.get("dedup_gate") or {}
-    if gate and task.get("stage") != "offline_check_dedup":
+    if gate and task.get("stage") != "offline_check_dedup" and not task.get("retry_of"):
         valid = set(gate.get("valid_structure_ids") or [])
         if gate.get("status") != "ready" or (
-            valid and task.get("structure_id") and task["structure_id"] not in valid
+            valid
+            and not (
+                task.get("stage") in DFT_STAGES and gate.get("source") == "local_generation_dedup"
+            )
+            and task.get("structure_id")
+            and task["structure_id"] not in valid
         ):
             return False
     return True

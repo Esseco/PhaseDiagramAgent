@@ -65,6 +65,13 @@ def valid_parent_first_cycle(state):
         return False
 
 
+def _is_settled_dft_task(row):
+    status = row.get("status")
+    return status in {"completed", "failed", "timeout"} or (
+        status == "cancelled" and row.get("recovery_cancelled") is True
+    )
+
+
 def advance_parent_first_recovery(state):
     """After all DFT results return, set up the existing training cycle."""
     from phase_agent.agents.reliability.extrapolation_round import recovery_dft_failure_settled
@@ -84,7 +91,7 @@ def advance_parent_first_recovery(state):
         if existing_cycle.get("batch_id") == batch_id:
             if not valid_parent_first_cycle(current):
                 raise ValueError("parent_first_recovery_cycle_invalid")
-            if all(r.get("status") in {"completed", "failed", "timeout"} for r in rows) and (
+            if all(_is_settled_dft_task(r) for r in rows) and (
                 existing_cycle.get("policy_version") == "epoch_refresh_v1"
                 or (
                     sum(r.get("status") in {"failed", "timeout"} for r in rows) * 5 < len(rows)
@@ -101,6 +108,20 @@ def advance_parent_first_recovery(state):
                 "input_structure_sha256"
             ):
                 raise ValueError("parent_first_recovery_task_frame_changed")
+        if batch.get("scope_id") == "initial_direct":
+            current["initial_direct_sampling"] = {
+                "scope_id": "initial_direct",
+                "batch_id": batch_id,
+                "round_evidence_digest": batch.get("round_evidence_digest"),
+                "model_version": batch.get("model_version"),
+                "direct_source_digest": checked["result_sha256"],
+                "task_ids": [r["task_id"] for r in rows],
+                "completed_count": sum(r.get("status") == "completed" for r in rows),
+                "failed_count": sum(r.get("status") in {"failed", "timeout"} for r in rows),
+            }
+            if all(_is_settled_dft_task(r) for r in rows):
+                batch["status"] = "results_received"
+            continue
         previous = current.get("extrapolation_recovery_cycle") or {}
         lineage_previous = previous
         if (
@@ -195,7 +216,7 @@ def advance_parent_first_recovery(state):
         current.setdefault("model_refresh", {})["status"] = "abandoned_extrapolation"
         if not valid_parent_first_cycle(current):
             raise ValueError("parent_first_recovery_cycle_invalid")
-        if all(r.get("status") in {"completed", "failed", "timeout"} for r in rows) and (
+        if all(_is_settled_dft_task(r) for r in rows) and (
             current["extrapolation_recovery_cycle"].get("policy_version") == "epoch_refresh_v1"
             or (
                 sum(r.get("status") in {"failed", "timeout"} for r in rows) * 5 < len(rows)

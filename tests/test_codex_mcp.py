@@ -340,13 +340,14 @@ def test_stdio_keeps_library_logs_out_of_json_rpc(monkeypatch, capsys):
 def test_stdio_redirects_actual_electrostatic_library_message(monkeypatch, capsys):
     import io
     from phase_agent.runtime.codex import mcp
-    from Process_Vasp.structures import structure as vasp_structure
+    from mat_core.struct.core import enumeration as vasp_structure
 
     class FakeTransformation:
         def __init__(self, **kwargs):
             pass
 
         def apply_transformation(self, structure, count):
+            print("5 electrostatic ground statete structures found")
             return [{"structure": "candidate"}]
 
     class Server:
@@ -495,3 +496,19 @@ def test_mcp_minimal_delivery_dispatch_forwards_user_evidence():
                            "params": {"name": "phase_minimize_unsent_relax_mc_delivery", "arguments": args}})
     result = json.loads(reply["result"]["content"][0]["text"])
     assert result == {"status": "revised", "arguments": args, "submitted": False}
+
+
+def test_mcp_hot_reloads_changed_phase_agent_module(monkeypatch):
+    import sys
+    import phase_agent.runtime.codex.mcp as mcp_mod
+
+    server = CodexMcpServer()
+    target_name = "phase_agent.evidence.parent_first_recovery"
+    mod = sys.modules.get(target_name) or __import__(target_name, fromlist=["advance_parent_first_recovery"])
+    server._seed_module_mtimes()
+    server._module_mtimes[target_name] = server._module_mtimes[target_name] - 1000
+    reloaded = []
+    monkeypatch.setattr(mcp_mod.importlib, "reload", lambda m: reloaded.append(m.__name__) or m)
+    assert server._hot_reload_if_needed() == [target_name]
+    assert reloaded == [target_name]
+    assert server._hot_reload_if_needed() == []

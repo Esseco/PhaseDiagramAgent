@@ -156,6 +156,9 @@ def test_preflight_blocks_missing_cold_start_fields_in_draft_without_receipts(tm
     assert "missing_or_invalid_feature_model_path" in msg
     assert "missing_or_invalid_feature_model_sha256" in msg
     assert "missing_or_invalid_model_sha256" in msg
+    assert "initial_parents" in msg or "parent_selection" in msg
+    saved_state = json.loads(control.state_path.read_text(encoding="utf-8"))
+    assert not saved_state.get("execution_receipts")
 
 
 def test_human_directed_other_rounds_local_prep_skips_all_subagents(tmp_path, monkeypatch):
@@ -214,9 +217,90 @@ def test_human_directed_other_rounds_local_prep_skips_all_subagents(tmp_path, mo
     assert "state" not in compacted_ctx
     assert "team_state" not in compacted_ctx
     assert len(json.dumps(compacted_ctx, ensure_ascii=False).encode("utf-8")) < 4096
-    assert "initial_parents" in msg or "parent_selection" in msg
-    saved_state = json.loads(control.state_path.read_text(encoding="utf-8"))
-    assert not saved_state.get("execution_receipts")
+
+
+def test_target_tool_minimal_consult_compact_contract_auto_propose_and_decide_short_wait(tmp_path):
+    import threading
+    from types import SimpleNamespace
+    from phase_agent.runtime.codex.mcp import CodexMcpServer
+    from phase_agent.runtime.ui_operations import UIOperations
+
+    control, _ = make_control(tmp_path)
+    start_rel = call_team_tool(
+        control,
+        "phase_team_start",
+        {
+            "question": "Select DFT candidates",
+            "human_directed": True,
+            "target_tool": "select_dft_candidates",
+        },
+    )
+    assert start_rel["remaining_roles"] == ["reliability"]
+    assert set(start_rel["requests"]) == {"reliability"}
+    contract = start_rel["requests"]["reliability"]["output_contract"]
+    assert "$defs" not in contract and "fields" in contract and "required" in contract
+
+    tid = start_rel["team_id"]
+    call_team_tool(
+        control,
+        "phase_team_advise",
+        {"team_id": tid, "revision": 1, "advice": advice(start_rel, "reliability")},
+    )
+    call_team_tool(
+        control,
+        "phase_team_draft",
+        {"team_id": tid, "revision": 1, "action": {"tool": "pause_search"}, "rationale": "ok"},
+    )
+    control.propose_codex = lambda *a, **kw: {
+        "reply": {"status": "awaiting_approval", "plan_id": "plan-fast", "proposal_hash": "f" * 64}
+    }
+    control.pending = lambda: {
+        "count": 1,
+        "state_version": "sv-fast",
+        "pending": [{"plan_id": "plan-fast", "proposal_hash": "f" * 64}],
+    }
+    fb_and_prop = call_team_tool(
+        control,
+        "phase_team_feedback",
+        {
+            "team_id": tid,
+            "revision": 1,
+            "decision": "accept",
+            "feedback": "go",
+            "auto_propose": True,
+        },
+    )
+    assert fb_and_prop["status"] == "awaiting_approval"
+    assert fb_and_prop["plan_id"] == "plan-fast"
+    assert fb_and_prop["proposal_hash"] == "f" * 64
+
+    # Verify phase_decide short-wait returns completed result directly without operation_status polling
+    state_path = tmp_path / "decide_state.json"
+    state_path.write_text("{}", encoding="utf-8")
+    ops = UIOperations(state_path, threading.RLock())
+    fake_codex = SimpleNamespace(
+        control=SimpleNamespace(operations=ops),
+        decide=lambda *a, **kw: {
+            "status": "completed",
+            "plan_id": "plan-fast",
+            "proposal_hash": "f" * 64,
+            "state_version": "sv-fast",
+            "effective_config": {"blob": "x" * 10000},
+        },
+    )
+    server = CodexMcpServer(fake_codex)
+    dec_res = server._call_tool(
+        "phase_decide",
+        {
+            "decision": "approve",
+            "plan_id": "plan-fast",
+            "state_version": "sv-fast",
+            "proposal_hash": "f" * 64,
+        },
+    )
+    assert dec_res["status"] == "completed"
+    assert dec_res["plan_id"] == "plan-fast"
+    assert len(json.dumps(dec_res, ensure_ascii=False).encode("utf-8")) < 4096
 
 
 def test_deterministic_prep_revise_and_reconciled_no_effect_do_not_deadlock(tmp_path):
@@ -414,59 +498,310 @@ def test_extrapolation_round_parent_first_preflight_blocks_missing_fields(tmp_pa
     assert "missing_or_invalid_model_sha256" in msg
 
 
-def test_human_directed_other_rounds_local_prep_skips_all_subagents(tmp_path, monkeypatch):
-    control, context = make_control(tmp_path)
-    _, _, _, _, _, state, _ = _make_cold_start_project(tmp_path)
-    context["allowed_tools"] = [*context["allowed_tools"], "prepare_local_batch_files"]
-    from phase_agent.agents.strategic.codex_team import CodexTeam
+def test_compact_action_history_preserves_team_and_simulation_seals():
+    from phase_agent.tools.workflows.compact_action_history import compact_action_history
 
-    orig_ctx = CodexTeam._context
-    monkeypatch.setattr(
-        CodexTeam,
-        "_context",
-        lambda self, **kw: {
-            **orig_ctx(self, **kw),
-            "allowed_tools": context["allowed_tools"],
-            "team_state": state,
+    record = {
+        "status": "completed",
+        "state": {"huge": "x" * 50000},
+        "action": {
+            "tool": "prepare_local_batch_files",
+            "decision_context": {"giant": "y" * 50000},
+            "_simulation_intent": {"tool": "prepare_local_batch_files", "parameters": {}},
+            "_decision_team": {
+                "backend": "codex_native",
+                "revision": 1,
+                "human_review": [{"kind": "human_accept", "revision": 1}],
+            },
+            "parameters": {
+                "mode": "relax_mc_inputs",
+                "region_preview": {"task_count": 4, "blob": "z" * 10000},
+                "energy_repair_preview": {"mode": "repair", "blob": "w" * 10000},
+                "budget_preview": {"warnings": ["ok"], "blob": "q" * 10000},
+            },
         },
-    )
+        "final_action": {
+            "tool": "prepare_local_batch_files",
+            "_simulation_intent": {"tool": "prepare_local_batch_files", "parameters": {}},
+            "_decision_team": {"backend": "codex_native", "revision": 1},
+            "parameters": {"mode": "relax_mc_inputs", "relax_mc_preview": {"checksum": "seal"}},
+        },
+    }
+    compacted = compact_action_history(record)
+    assert "state" not in compacted
+    assert "decision_context" not in compacted["action"]
+    assert compacted["action"]["_simulation_intent"] == record["action"]["_simulation_intent"]
+    assert compacted["action"]["_decision_team"] == record["action"]["_decision_team"]
+    assert "region_preview" not in compacted["action"]["parameters"]
+    assert compacted["action"]["parameters"]["region_preview_summary"] == {"task_count": 4}
+    assert "energy_repair_preview" not in compacted["action"]["parameters"]
+    assert "budget_preview" not in compacted["action"]["parameters"]
+    # final_action must remain completely intact for validate_frozen_plan and _recorded_submission
+    assert compacted["final_action"] == record["final_action"]
+
+
+def test_start_target_tool_upgrades_to_both_roles_when_post_dft_review_required(tmp_path):
+    control, context = make_control(tmp_path)
+    context["decision_context"]["post_dft_assessment"] = {"ready": True}
     start_resp = call_team_tool(
         control,
         "phase_team_start",
-        {"question": "Pack relax_mc inputs", "human_directed": True, "consult": []},
+        {
+            "question": "Finetune MLIP after DFT return",
+            "human_directed": True,
+            "target_tool": "update_mlip",
+        },
     )
-    assert start_resp["requests"] == {}
-    draft_resp = call_team_tool(
+    assert set(start_resp["remaining_roles"]) == {"exploration", "reliability"}
+    assert set(start_resp["requests"]) == {"exploration", "reliability"}
+
+
+def test_ensure_codex_round_budget_review_gates_update_mlip_on_human_accept():
+    from phase_agent.runtime.codex.context import ensure_codex_round_budget_review
+
+    dc = {"round_budget_evidence": {"required": True}}
+    unapproved = {"tool": "update_mlip", "parameters": {}, "budget": 5.0}
+    assert "round_budget_review" not in ensure_codex_round_budget_review(unapproved, dc)
+    approved = {
+        **unapproved,
+        "_decision_team": {
+            "backend": "codex_native",
+            "revision": 2,
+            "human_review": [{"kind": "human_accept", "revision": 2}],
+        },
+    }
+    filled = ensure_codex_round_budget_review(approved, dc)
+    assert filled["round_budget_review"]["choice"] == "finetune"
+
+
+def test_anti_contradiction_and_program_validation_guards(tmp_path, monkeypatch):
+    from phase_agent.agents.simulation.agent import action_hash
+    from phase_agent.agents.simulation.program_checks import (
+        local_batch_input_record,
+        validate_program,
+    )
+    from phase_agent.agents.strategic.codex_team import CodexTeam
+
+    # 1. validate_program rejects stale config_version / model_version
+    state = {"confirmed_config_version": "cfg-1", "active_model_version": "m-1"}
+    act = {
+        "tool": "prepare_local_batch_files",
+        "parameters": {"mode": "training_handoff_inputs", "confirmed": True},
+    }
+    rec = local_batch_input_record(act, state)
+    assert rec is not None and rec["status"] == "passed"
+    assert validate_program(rec, act, state)["status"] == "passed"
+    with pytest.raises(ValueError, match="simulation_program_stale_or_blocked"):
+        validate_program(rec, act, {**state, "confirmed_config_version": "cfg-2"})
+    with pytest.raises(ValueError, match="simulation_program_stale_or_blocked"):
+        validate_program(rec, act, {**state, "active_model_version": "m-2"})
+
+    # 2. start(target_tool="generate_branches") upgrades to include reliability when direct_sampling_required
+    control, context = make_control(tmp_path)
+    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    context["allowed_tools"] = [*context["allowed_tools"], "generate_branches", "update_mlip"]
+    context["decision_context"]["reliability_extrapolation_rounds"] = {
+        "rounds": [{"round_id": "r1", "direct_sampling_required": True}]
+    }
+    start_resp = call_team_tool(
+        control,
+        "phase_team_start",
+        {
+            "question": "Generate branches",
+            "human_directed": True,
+            "target_tool": "generate_branches",
+        },
+    )
+    assert set(start_resp["remaining_roles"]) == {"exploration", "reliability"}
+
+    # 3. draft() rejects compute tool violating required_next_tool synchronously
+    tid = start_resp["team_id"]
+    for role in ("exploration", "reliability"):
+        call_team_tool(
+            control,
+            "phase_team_advise",
+            {"team_id": tid, "revision": 1, "advice": advice(start_resp, role)},
+        )
+    context["required_next_tool"] = "update_mlip"
+    context["required_next_reason"] = "must finetune first"
+    with pytest.raises(ValueError, match="codex_stage_requires_update_mlip"):
+        call_team_tool(
+            control,
+            "phase_team_draft",
+            {
+                "team_id": tid,
+                "revision": 1,
+                "action": {
+                    "tool": "generate_branches",
+                    "parameters": {"sampling_mode": "region_adaptive"},
+                },
+                "rationale": "Wrong stage tool",
+            },
+        )
+
+    # 4. draft() rejects generate_branches violating codex_rule_audit before Simulation
+    context.pop("required_next_tool", None)
+    with pytest.raises(ValueError, match="codex_rule_audit_preflight_failed"):
+        call_team_tool(
+            control,
+            "phase_team_draft",
+            {
+                "team_id": tid,
+                "revision": 1,
+                "action": {
+                    "tool": "generate_branches",
+                    "parameters": {"sampling_mode": "region_adaptive", "quota": 10},
+                },
+                "rationale": "Legacy quota key",
+            },
+        )
+
+    # 5. _recorded_submission passes state to validate_frozen_plan for _simulation_program actions
+    sub2 = tmp_path / "sub2"
+    sub2.mkdir()
+    control2, _ = make_control(sub2)
+    t2 = team(control2)
+    final_act = {
+        **act,
+        "_simulation_intent": {
+            "tool": "prepare_local_batch_files",
+            "parameters": {"mode": "training_handoff_inputs", "confirmed": True},
+        },
+        "_simulation_program": rec,
+        "_decision_team": {"backend": "codex_native", "team_id": "team-x", "revision": 1},
+    }
+    final_act["_simulation_execution_hash"] = action_hash(final_act)
+    control2.state_path.write_text(
+        json.dumps(
+            {
+                **state,
+                "action_records": [
+                    {
+                        "record_id": "rec-1",
+                        "status": "completed",
+                        "agent_proposal": {
+                            "raw_action": {
+                                **final_act,
+                                "parameters": {
+                                    "mode": "training_handoff_inputs",
+                                    "confirmed": True,
+                                    "extra": 1,
+                                },
+                            }
+                        },
+                        "final_action": final_act,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_session = {
+        "team_id": "team-x",
+        "revision": 1,
+        "draft": {"action": final_act, "simulation_program": rec},
+    }
+    monkeypatch.setattr(CodexTeam, "_action", lambda self, s: final_act)
+    recorded = t2._recorded_submission(fake_session)
+    assert recorded is not None and recorded["record_id"] == "rec-1"
+
+
+def test_revise_reuses_dft_and_bohb_advice_and_compact_propose_strips_heavy_reply(tmp_path):
+    from phase_agent.agents.strategic.codex_team import CodexTeam
+
+    assert CodexTeam._is_revise_reusable_action({"tool": "select_dft_candidates"}) is True
+    assert CodexTeam._is_revise_reusable_action({"tool": "allocate_mc_bohb"}) is True
+
+    state = {"confirmed_config_version": "cfg-1", "active_model_version": "m-1"}
+    control, context = make_control(tmp_path)
+    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    context["allowed_tools"] = [*context["allowed_tools"], "allocate_mc_bohb"]
+    start_resp = call_team_tool(
+        control,
+        "phase_team_start",
+        {
+            "question": "Allocate MC BOHB budget",
+            "human_directed": True,
+            "target_tool": "allocate_mc_bohb",
+        },
+    )
+    tid = start_resp["team_id"]
+    call_team_tool(
+        control,
+        "phase_team_advise",
+        {"team_id": tid, "revision": 1, "advice": advice(start_resp, "exploration")},
+    )
+    call_team_tool(
         control,
         "phase_team_draft",
         {
-            "team_id": start_resp["team_id"],
+            "team_id": tid,
             "revision": 1,
             "action": {
-                "tool": "prepare_local_batch_files",
-                "parameters": {"mode": "training_handoff_inputs", "confirmed": True},
+                "tool": "allocate_mc_bohb",
+                "parameters": {"mc_budget": 100, "exploration_fraction": 0.3},
             },
-            "rationale": "Deterministic training_handoff local packaging",
+            "rationale": "Initial MC allocation",
         },
     )
-    assert draft_resp["status"] == "awaiting_human_input"
-    assert draft_resp["draft"]["simulation_program_status"] == "passed"
-    assert "requests" not in draft_resp
-
-    heavy_ctx = {
-        "context_version": "cv-1",
-        "context_digest": "d" * 64,
-        "allowed_tools": ["prepare_local_batch_files"],
-        "effective_config": {"blob": "x" * 20000},
-        "scientific_operations": [{"op": i} for i in range(100)],
-        "calculation_cost_reference": {"cost": "y" * 10000},
-        "state": {"structures": [f"s{i}" for i in range(500)]},
-        "team_state": {"structures": [f"s{i}" for i in range(500)]},
+    rev = call_team_tool(
+        control,
+        "phase_team_feedback",
+        {
+            "team_id": tid,
+            "revision": 1,
+            "decision": "revise",
+            "feedback": "Increase MC budget to 200",
+        },
+    )
+    assert rev["revision"] == 2
+    assert rev["remaining_roles"] == []
+    assert rev["registered_roles"] == ["exploration"]
+    draft2 = call_team_tool(
+        control,
+        "phase_team_draft",
+        {
+            "team_id": tid,
+            "revision": 2,
+            "action": {
+                "tool": "allocate_mc_bohb",
+                "parameters": {"mc_budget": 200, "exploration_fraction": 0.3},
+            },
+            "rationale": "Revised MC allocation",
+        },
+    )
+    assert draft2["status"] == "awaiting_human_input"
+    call_team_tool(
+        control,
+        "phase_team_feedback",
+        {"team_id": tid, "revision": 2, "decision": "accept", "feedback": "go"},
+    )
+    control.propose_codex = lambda *a, **kw: {
+        "reply": {
+            "status": "awaiting_approval",
+            "plan_id": "plan-compact",
+            "proposal_hash": "a" * 64,
+            "decision_context": {"giant": "x" * 50000},
+            "agent_proposal": {"raw_action": {"blob": "y" * 50000}},
+            "final_action": {"blob": "z" * 50000},
+            "relax_mc_preview": {"blob": "w" * 50000},
+            "module_operations": [{"op": i} for i in range(100)],
+        }
     }
-    compacted_ctx = compact_context_response(heavy_ctx)
-    assert "effective_config" not in compacted_ctx
-    assert "scientific_operations" not in compacted_ctx
-    assert "calculation_cost_reference" not in compacted_ctx
-    assert "state" not in compacted_ctx
-    assert "team_state" not in compacted_ctx
-    assert len(json.dumps(compacted_ctx, ensure_ascii=False).encode("utf-8")) < 4096
+    control.pending = lambda: {
+        "count": 1,
+        "state_version": "sv-c",
+        "pending": [{"plan_id": "plan-compact", "proposal_hash": "a" * 64}],
+    }
+    prop = call_team_tool(control, "phase_team_propose", {"team_id": tid, "revision": 2})
+    assert prop["status"] == "awaiting_approval"
+    assert "decision_context" not in prop["reply"]
+    assert "agent_proposal" not in prop["reply"]
+    assert "final_action" not in prop["reply"]
+    assert "relax_mc_preview" not in prop["reply"]
+    assert "module_operations" not in prop["reply"]
+    assert len(json.dumps(prop, ensure_ascii=False).encode("utf-8")) < 4096
+
+    compacted_ctx = compact_context_response({"context_version": "v1", "module_operations": [1, 2]})
+    assert "module_operations" not in compacted_ctx
+    assert "module_operations" in compacted_ctx["details_omitted"]

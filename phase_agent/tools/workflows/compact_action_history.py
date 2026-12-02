@@ -8,6 +8,9 @@ _PREVIEW_KEYS = {
     "dft_selection_preview",
     "dft_input_preview",
     "refresh_preview",
+    "region_preview",
+    "energy_repair_preview",
+    "budget_preview",
 }
 _PREVIEW_SUMMARY_KEYS = {
     "task_count",
@@ -43,9 +46,22 @@ def _audit_without_state(record, *, owned):
         proposal = current.get(key)
         if isinstance(proposal, dict):
             current[key] = _compact_proposal(proposal, owned=owned)
+    act = current.get("action")
+    if isinstance(act, dict):
+        current["action"] = _compact_action(act, owned=owned)
     for key in ("result", "execution", "execution_result"):
         if isinstance(current.get(key), dict):
             current[key] = _audit_without_state(current[key], owned=owned)
+    return current
+
+
+def _compact_action(action, *, owned):
+    """Strip duplicate context/preview payloads while preserving team/simulation seals."""
+    current = action if owned else dict(action)
+    current.pop("decision_context", None)
+    parameters = current.get("parameters")
+    if isinstance(parameters, dict):
+        current["parameters"] = _compact_parameters(parameters, owned=owned)
     return current
 
 
@@ -59,12 +75,7 @@ def _compact_proposal(proposal, *, owned):
             current[key] = _compact_parameters(value, owned=owned)
     raw_action = current.get("raw_action")
     if isinstance(raw_action, dict):
-        raw_action = raw_action if owned else dict(raw_action)
-        raw_action.pop("decision_context", None)
-        parameters = raw_action.get("parameters")
-        if isinstance(parameters, dict):
-            raw_action["parameters"] = _compact_parameters(parameters, owned=owned)
-        current["raw_action"] = raw_action
+        current["raw_action"] = _compact_action(raw_action, owned=owned)
     return current
 
 
@@ -107,7 +118,7 @@ def compact_state_history(state, *, _owned=False):
     return state
 
 
-def compact_state_history_once(state, *, version=2):
+def compact_state_history_once(state, *, version=3):
     """Compact duplicate audit previews once without touching scientific facts."""
     if not isinstance(state, dict) or state.get("_history_compaction_version", 0) >= version:
         return False

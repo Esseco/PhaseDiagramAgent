@@ -90,8 +90,30 @@ def _partition_records(
     records: Any,
     keep_recent: int,
     protected_ids: set[str],
-) -> tuple[list[Any], list[Any]]:
-    """Split records into (archived, kept) while preserving relative order."""
+) -> tuple[Any, Any]:
+    """Split list or dict records into (archived, kept) while preserving container type."""
+    if isinstance(records, dict):
+        if not records:
+            return {}, {}
+        items = list(records.items())
+        protected_flags = [
+            (isinstance(key, str) and key in protected_ids)
+            or _is_protected_record(val, protected_ids)
+            for key, val in items
+        ]
+        settled_indices = [idx for idx, flag in enumerate(protected_flags) if not flag]
+        if keep_recent >= len(settled_indices):
+            return {}, dict(records)
+        keep_settled = set(settled_indices[-keep_recent:]) if keep_recent > 0 else set()
+        archived_dict: dict[Any, Any] = {}
+        kept_dict: dict[Any, Any] = {}
+        for idx, (key, val) in enumerate(items):
+            if protected_flags[idx] or idx in keep_settled:
+                kept_dict[key] = val
+            else:
+                archived_dict[key] = val
+        return archived_dict, kept_dict
+
     if not isinstance(records, list) or not records:
         return [], list(records) if isinstance(records, list) else []
 
@@ -207,10 +229,13 @@ def archive_state_history(
         if actual != count:
             raise ValueError(f"archive_verification_failed:{field}:{actual}!={count}")
 
+    from phase_agent.tools.workflows.compact_action_history import compact_state_history_once
+
     slimmed_state = deepcopy(state)
     for field, _ in _ARCHIVE_FIELDS:
         if field in slimmed_state or kept_records[field]:
             slimmed_state[field] = kept_records[field]
+    compact_state_history_once(slimmed_state)
     slimmed_state.setdefault("history_archives", []).append(
         {
             "archive_path": str(archive_path),

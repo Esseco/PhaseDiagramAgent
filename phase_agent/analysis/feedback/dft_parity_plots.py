@@ -103,7 +103,14 @@ def _export_parity_plots(energies, forces, directory, model_label):
     ]
     data, metrics = {}, {}
     for name, rows, xkey, ykey, unit, title in groups:
-        paired = [r for r in rows if r["comparison_status"] == "completed"]
+        paired = [
+            r
+            for r in rows
+            if isinstance(r, dict)
+            and r.get("comparison_status") == "completed"
+            and xkey in r
+            and ykey in r
+        ]
         if not paired:
             return {"status": "unavailable", "reason": "无完整同帧能量/受力配对，未绘图"}
         x, y = (np.asarray([r[key] for r in paired], dtype=float) for key in (xkey, ykey))

@@ -62,7 +62,7 @@ def review_saved_input_authorization(state, human_feedback, *, pending_key=None)
     return None
 
 
-def advance_refresh(state, user_message="", *, _owned=False):
+def advance_refresh(state, user_message="", *, _owned=False, manager=None):
     from phase_agent.analysis.convergence.mlip_relaxation import (
         reconcile_relaxation_quality,
         DISCARDED,
@@ -101,7 +101,10 @@ def advance_refresh(state, user_message="", *, _owned=False):
     plan = refresh.get("plan") or {}
     reused = plan.get("reused_results") or {}
     if "reopened_from_plan" in plan:
-        from phase_agent.tools.workflows.model_refresh_reuse import archived_refresh, matching_refresh_results
+        from phase_agent.tools.workflows.model_refresh_reuse import (
+            archived_refresh,
+            matching_refresh_results,
+        )
 
         prior = archived_refresh(current, plan["reopened_from_plan"])
         if prior is None or matching_refresh_results(current, plan, prior) != reused:
@@ -130,7 +133,8 @@ def advance_refresh(state, user_message="", *, _owned=False):
         )
 
     discarded = {
-        t.get("task_id") for t in rows
+        t.get("task_id")
+        for t in rows
         if t.get("result_disposition") == DISCARDED
         or (
             t.get("result_disposition") == "discarded_unknown_phase"
@@ -140,7 +144,8 @@ def advance_refresh(state, user_message="", *, _owned=False):
     if discarded or "discarded_task_ids" in refresh:
         refresh["discarded_task_ids"] = sorted(discarded)
     excluded = {
-        t.get("task_id") for t in rows
+        t.get("task_id")
+        for t in rows
         if t.get("status") == "completed"
         and t.get("model_version") == refresh["new_model_version"]
         and t.get("checks_passed") is False
@@ -150,17 +155,84 @@ def advance_refresh(state, user_message="", *, _owned=False):
         from phase_agent.agents.reliability.extrapolation_round import assess_current_rounds
 
         facts = next(
-            (row for row in assess_current_rounds(current).get("rounds", [])
-             if row.get("scope_id") == "epoch_refresh"),
+            (
+                row
+                for row in assess_current_rounds(current).get("rounds", [])
+                if row.get("scope_id") == "epoch_refresh"
+            ),
             {},
         )
         fraction = facts.get("failure_fraction")
-        if (facts.get("status") != "complete" or isinstance(fraction, bool)
-                or not isinstance(fraction, (int, float)) or not 0 <= fraction <= 1
-                or type(facts.get("direct_sampling_required")) is not bool):
+        if (
+            facts.get("status") != "complete"
+            or isinstance(fraction, bool)
+            or not isinstance(fraction, (int, float))
+            or not 0 <= fraction <= 1
+            or type(facts.get("direct_sampling_required")) is not bool
+        ):
             return current, "外推结果已回收，但本轮弛豫监测证据不完整；不能结束刷新。"
         if fraction >= 0.1 or facts["direct_sampling_required"]:
             return current, "外推失败率达到10%，须按项目规则进入恢复采样决策；不能结束刷新。"
+        if current.get("epoch_refresh_feature_threshold") == 3.0:
+            still_excluded = set()
+            reaccepted = []
+            for tid in excluded:
+                task = tasks.get(tid) or {}
+                outputs = task.get("outputs") or {}
+                monitor = outputs.get("extrapolation_monitor") or {}
+                score = monitor.get("final_feature_difference")
+                if isinstance(score, (int, float)) and not isinstance(score, bool) and score <= 3.0:
+                    updated_monitor = {
+                        **monitor,
+                        "feature_difference_threshold": 3.0,
+                        "extrapolation_failure": False,
+                        "failures": [],
+                    }
+                    task["checks_passed"] = True
+                    task.pop("result_disposition", None)
+                    task["relaxation_quality"] = {
+                        "status": "accepted",
+                        "reason": "epoch_refresh_feature_threshold_3.0",
+                    }
+                    outputs["extrapolation_monitor"] = updated_monitor
+                    reaccepted.append(
+                        {
+                            "task_id": tid,
+                            "structure_id": task.get("structure_id"),
+                            "branch_id": task.get("branch_id"),
+                            "stage": task.get("stage"),
+                            "model_version": task.get("model_version"),
+                            "status": "completed",
+                            "converged": task.get("converged", True),
+                            "checks_passed": True,
+                            "outputs": {
+                                **outputs,
+                                "extrapolation_monitor": updated_monitor,
+                            },
+                        }
+                    )
+                else:
+                    still_excluded.add(tid)
+            excluded = still_excluded
+            if reaccepted:
+                from phase_agent.tools.workflows.apply_scientific_feedback import (
+                    apply_scientific_feedback,
+                )
+
+                reaccepted_ids = {item["task_id"] for item in reaccepted}
+                current["feedback_processed_task_ids"] = [
+                    tid
+                    for tid in (current.get("feedback_processed_task_ids") or [])
+                    if tid not in reaccepted_ids
+                ]
+                current = apply_scientific_feedback(
+                    current,
+                    reaccepted,
+                    manager=manager,
+                    active_model_version=current["model_refresh"]["new_model_version"],
+                )["state"]
+                tasks = {t.get("task_id"): t for t in current.get("tasks", [])}
+                refresh = current["model_refresh"]
         refresh["extrapolation_excluded_task_ids"] = sorted(excluded)
     missing = [
         tid
@@ -197,6 +269,62 @@ def advance_refresh(state, user_message="", *, _owned=False):
             + "\n本次只检查回传，未新增任务、未追加弛豫。",
         )
     plan = refresh["plan"]
+    if current.get("epoch_refresh_feature_threshold") == 3.0:
+        recorded_ids = {
+            r.get("source_task_id")
+            for r in current.get("phase_records") or []
+            if r.get("source_version") == refresh["new_model_version"]
+        }
+        missing_feedback = []
+        for tid in task_ids:
+            task = tasks.get(tid) or {}
+            if (
+                tid not in recorded_ids
+                and accepted(task)
+                and (task.get("relaxation_quality") or {}).get("reason")
+                == "epoch_refresh_feature_threshold_3.0"
+            ):
+                outputs = task.get("outputs") or {}
+                monitor = outputs.get("extrapolation_monitor") or {}
+                updated_monitor = {
+                    **monitor,
+                    "feature_difference_threshold": 3.0,
+                    "extrapolation_failure": False,
+                    "failures": [],
+                }
+                outputs["extrapolation_monitor"] = updated_monitor
+                missing_feedback.append(
+                    {
+                        "task_id": tid,
+                        "structure_id": task.get("structure_id"),
+                        "branch_id": task.get("branch_id"),
+                        "stage": task.get("stage"),
+                        "model_version": task.get("model_version"),
+                        "status": "completed",
+                        "converged": task.get("converged", True),
+                        "checks_passed": True,
+                        "outputs": {**outputs, "extrapolation_monitor": updated_monitor},
+                    }
+                )
+        if missing_feedback:
+            from phase_agent.tools.workflows.apply_scientific_feedback import (
+                apply_scientific_feedback,
+            )
+
+            missing_ids = {item["task_id"] for item in missing_feedback}
+            current["feedback_processed_task_ids"] = [
+                tid
+                for tid in (current.get("feedback_processed_task_ids") or [])
+                if tid not in missing_ids
+            ]
+            current = apply_scientific_feedback(
+                current,
+                missing_feedback,
+                manager=manager,
+                active_model_version=refresh["new_model_version"],
+            )["state"]
+            tasks = {t.get("task_id"): t for t in current.get("tasks", [])}
+            refresh = current["model_refresh"]
     diagram = (current.get("phase_diagrams") or {}).get("mlip") or {}
     if (
         diagram.get("status") != "completed"
@@ -442,16 +570,32 @@ def advance_refresh(state, user_message="", *, _owned=False):
             )
             return current, None
     recovery = current.get("extrapolation_recovery_cycle") or {}
-    if (recovery.get("policy_version") == "epoch_refresh_v1"
+    if (
+        recovery.get("policy_version") == "epoch_refresh_v1"
         and recovery.get("status") == "awaiting_new_model_refresh"
-        and recovery.get("replacement_model_version") == refresh.get("new_model_version")):
+        and recovery.get("replacement_model_version") == refresh.get("new_model_version")
+    ):
         from phase_agent.agents.reliability.extrapolation_round import assess_current_rounds
-        facts = next((row for row in assess_current_rounds(current).get("rounds", [])
-                      if row.get("scope_id") == "epoch_refresh"), {})
+
+        facts = next(
+            (
+                row
+                for row in assess_current_rounds(current).get("rounds", [])
+                if row.get("scope_id") == "epoch_refresh"
+            ),
+            {},
+        )
         fraction = facts.get("failure_fraction")
-        if (facts.get("status") != "complete" or isinstance(fraction, bool)
-            or not isinstance(fraction, (int, float)) or not 0 <= fraction < 0.1):
-            return current, "外推轮次尚未结束：需完整核验刷新弛豫的外推失败比例低于10%；未重复提交。"
+        if (
+            facts.get("status") != "complete"
+            or isinstance(fraction, bool)
+            or not isinstance(fraction, (int, float))
+            or not 0 <= fraction < 0.1
+        ):
+            return (
+                current,
+                "外推轮次尚未结束：需完整核验刷新弛豫的外推失败比例低于10%；未重复提交。",
+            )
     refresh["supplemental_candidates"] = []
     refresh.pop("supplemental_available", None)
     key = refresh.get("supplemental_reservation_key")
@@ -519,7 +663,8 @@ def run_model_refresh_gate(
         return None
     try:
         current, waiting = advance_refresh(
-            state, str(context.get("user_message") or ""),
+            state,
+            str(context.get("user_message") or ""),
             _owned=bool(context.get("_event_state_owned")),
         )
     except (ValueError, OSError, KeyError) as error:
@@ -631,10 +776,20 @@ def run_model_refresh_gate(
             "submitted": False,
             "reason": "重开刷新方案已变化，须重新核验范围与版本；未创建输入。",
         }
+    base_task_key = f"refresh-plan:{plan['checksum']}:{refresh.get('wave', 0)}"
+    reconciled = current.get("execution_reconciliations") or {}
+    task_key = base_task_key
+    retry_index = 1
+    while (reconciled.get(task_key) or {}).get("resolution") in {
+        "verified_abandoned_staging",
+        "verified_no_effect",
+    }:
+        task_key = f"{base_task_key}:r{retry_index}"
+        retry_index += 1
     action = {
         "tool": "prepare_local_batch_files",
         "action_type": "prepare_local_batch_files",
-        "task_key": f"refresh-plan:{plan['checksum']}:{refresh.get('wave', 0)}",
+        "task_key": task_key,
         "config_version": session["confirmed_snapshot"]["config_version"],
         "stage": "relax_and_feature",
         "budget": (
@@ -815,7 +970,8 @@ def run_model_refresh_gate(
             current,
             {
                 "stage": "relax_and_feature",
-                "tasks": len(plan["candidates"]) - len(plan.get("reused_results") or {})
+                "tasks": len(plan["candidates"])
+                - len(plan.get("reused_results") or {})
                 + plan["maximum_supplemental_count"],
                 "relative_cost": plan["maximum_total_cost"],
             },
@@ -865,8 +1021,11 @@ def run_model_refresh_gate(
         except (MemoryError, OSError, ValueError) as error:
             # The action already returned and wrote task inputs. Preserve those
             # registered tasks and receipts; never re-dispatch the frozen action.
-            result = {**result, "status": "handoff_preparation_failed",
-                      "reason": f"handoff_preparation_failed:{type(error).__name__}: {error}"}
+            result = {
+                **result,
+                "status": "handoff_preparation_failed",
+                "reason": f"handoff_preparation_failed:{type(error).__name__}: {error}",
+            }
             updated["model_refresh"]["handoff_status"] = "incomplete"
         else:
             updated["model_refresh"]["handoff_status"] = "complete"
@@ -878,7 +1037,15 @@ def run_model_refresh_gate(
                 plan, session["confirmed_snapshot"]["config_version"]
             )
     if execution.get("status") in {"completed", "failed"}:
-        updated.setdefault("invocations", {})[action["task_key"]] = {
+        invocations = updated.get("invocations")
+        if not isinstance(invocations, dict):
+            invocations = {
+                row.get("invocation_id") or row.get("task_key"): row
+                for row in (invocations if isinstance(invocations, list) else [])
+                if isinstance(row, dict) and (row.get("invocation_id") or row.get("task_key"))
+            }
+            updated["invocations"] = invocations
+        invocations[action["task_key"]] = {
             "status": result.get("status", execution["status"]),
             "execution": {
                 "status": execution["status"],

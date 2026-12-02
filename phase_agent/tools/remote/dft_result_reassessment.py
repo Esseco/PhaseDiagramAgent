@@ -24,7 +24,7 @@ def _static_evidence(calculation):
 
 def reassessment_transform(work, options, *, validator=None, predictor=None):
     """Keep original task outputs immutable; reuse the existing prediction adapter."""
-    from Process_Vasp.workflows.atomate_runner import _same_structure, _validate
+    from mat_core.vasp.workflows.atomate_runner import _same_structure, _validate
     from pymatgen.core import Structure
 
     validate = validator or _validate

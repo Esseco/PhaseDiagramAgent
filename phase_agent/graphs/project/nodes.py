@@ -180,15 +180,17 @@ def create_lifecycle_nodes(
                         # nodes that did not change durable business facts.
                         update["business_frame"] = projected
                     if context.response is not None:
-                        import json
-
                         if (
                             context.response is context.frame.get("result")
                             and "result" in projected
                         ):
                             update["completed_response"] = projected["result"]
                         else:
-                            update["completed_response"] = json.loads(json.dumps(context.response))
+                            update["completed_response"] = checkpoint_frame(
+                                {"result": context.response},
+                                {"result": projected.get("result") or prev_frame.get("result")},
+                                seal_lists=context.stages.get("seal_checkpoint_lists", False),
+                            )["result"]
                 update["current_node"] = name
                 business_status = (context.response or {}).get("status", "")
                 from phase_agent.graphs.wait_contract import wait_boundary

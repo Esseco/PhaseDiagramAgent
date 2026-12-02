@@ -862,6 +862,48 @@ def test_sampling_rule_uses_actual_model_updates_not_epoch_name():
     }
     facts = {"scope_id": "epoch_refresh", "evidence_digest": "bound", "failure_fraction": 0.1}
     assert epoch_recovery_policy(state, facts)["route"] == "perturbation"
+
+
+def test_epoch_refresh_feature_threshold_override_to_3_accepts_scores_below_3():
+    from phase_agent.agents.reliability.extrapolation_round import assess_current_rounds
+
+    state = {
+        "active_model_version": "m1",
+        "epoch_refresh_feature_threshold": 3.0,
+        "model_refresh": {
+            "new_model_version": "m1",
+            "status": "waiting_results",
+            "handoff_status": "complete",
+            "task_ids": ["t1"],
+        },
+        "tasks": [
+            {
+                "task_id": "t1",
+                "stage": "relax_and_feature",
+                "status": "completed",
+                "model_version": "m1",
+                "structure_id": "s1",
+                "parameters": {"model_refresh_operation": "predict"},
+                "outputs": {
+                    "extrapolation_monitor": {
+                        "final_feature_difference": 2.3,
+                        "feature_difference_threshold": 1.0,
+                        "extrapolation_failure": True,
+                        "failures": [{"score": 2.3, "trigger": "final"}],
+                    },
+                    "relaxation_observation": {
+                        "identity_scheme": "periodic_input_v1",
+                        "structure_id": "s1",
+                        "monitor_complete": True,
+                        "extrapolation_failure": True,
+                    },
+                },
+            }
+        ],
+    }
+    rounds = assess_current_rounds(state)["rounds"]
+    assert rounds[0]["failure_count"] == 0
+    assert rounds[0]["direct_sampling_required"] is False
     state["active_model_version"] = "m1"
     assert epoch_recovery_policy(state, facts)["route"] == "perturbation"
 
@@ -1244,6 +1286,48 @@ def test_forced_perturbation_follows_actual_activation_history():
     }
     facts = {"scope_id": "epoch_refresh", "evidence_digest": "bound", "failure_fraction": 0.1}
     assert epoch_recovery_policy(state, facts)["route"] == "perturbation"
+
+
+def test_epoch_refresh_feature_threshold_override_to_3_accepts_scores_below_3():
+    from phase_agent.agents.reliability.extrapolation_round import assess_current_rounds
+
+    state = {
+        "active_model_version": "m1",
+        "epoch_refresh_feature_threshold": 3.0,
+        "model_refresh": {
+            "new_model_version": "m1",
+            "status": "waiting_results",
+            "handoff_status": "complete",
+            "task_ids": ["t1"],
+        },
+        "tasks": [
+            {
+                "task_id": "t1",
+                "stage": "relax_and_feature",
+                "status": "completed",
+                "model_version": "m1",
+                "structure_id": "s1",
+                "parameters": {"model_refresh_operation": "predict"},
+                "outputs": {
+                    "extrapolation_monitor": {
+                        "final_feature_difference": 2.3,
+                        "feature_difference_threshold": 1.0,
+                        "extrapolation_failure": True,
+                        "failures": [{"score": 2.3, "trigger": "final"}],
+                    },
+                    "relaxation_observation": {
+                        "identity_scheme": "periodic_input_v1",
+                        "structure_id": "s1",
+                        "monitor_complete": True,
+                        "extrapolation_failure": True,
+                    },
+                },
+            }
+        ],
+    }
+    rounds = assess_current_rounds(state)["rounds"]
+    assert rounds[0]["failure_count"] == 0
+    assert rounds[0]["direct_sampling_required"] is False
     state["active_model_version"] = "m2"
     assert epoch_recovery_policy(state, facts)["route"] == "perturbation"
 
@@ -1261,3 +1345,45 @@ def test_ambiguous_activation_history_does_not_guess_sampling_route():
     }
     facts = {"scope_id": "epoch_refresh", "evidence_digest": "bound", "failure_fraction": 0.1}
     assert epoch_recovery_policy(state, facts)["route"] == "perturbation"
+
+
+def test_epoch_refresh_feature_threshold_override_to_3_accepts_scores_below_3():
+    from phase_agent.agents.reliability.extrapolation_round import assess_current_rounds
+
+    state = {
+        "active_model_version": "m1",
+        "epoch_refresh_feature_threshold": 3.0,
+        "model_refresh": {
+            "new_model_version": "m1",
+            "status": "waiting_results",
+            "handoff_status": "complete",
+            "task_ids": ["t1"],
+        },
+        "tasks": [
+            {
+                "task_id": "t1",
+                "stage": "relax_and_feature",
+                "status": "completed",
+                "model_version": "m1",
+                "structure_id": "s1",
+                "parameters": {"model_refresh_operation": "predict"},
+                "outputs": {
+                    "extrapolation_monitor": {
+                        "final_feature_difference": 2.3,
+                        "feature_difference_threshold": 1.0,
+                        "extrapolation_failure": True,
+                        "failures": [{"score": 2.3, "trigger": "final"}],
+                    },
+                    "relaxation_observation": {
+                        "identity_scheme": "periodic_input_v1",
+                        "structure_id": "s1",
+                        "monitor_complete": True,
+                        "extrapolation_failure": True,
+                    },
+                },
+            }
+        ],
+    }
+    rounds = assess_current_rounds(state)["rounds"]
+    assert rounds[0]["failure_count"] == 0
+    assert rounds[0]["direct_sampling_required"] is False

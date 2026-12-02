@@ -141,6 +141,7 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
                 for entry in manifest
             )
             energy_repair = _needs_energy_repair_worker(directory, manifest)
+            pure_refresh = False
             if inline_refresh or energy_repair or _needs_scoped_mc_worker(directory, manifest):
                 executor = "_handoff_refresh_executor:execute_mlip_task"
                 from phase_agent.science.mlip import slurm_executor, mace_worker, refresh_inline
@@ -170,14 +171,23 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
                     )
                 # The in-process pure-prediction runner loads the executor once
                 # from the first task. Other paths still need per-task helpers.
-                refresh_tasks = [
-                    json.loads((directory / entry["input_path"]).read_text(encoding="utf8"))
-                    for entry in manifest
-                ] if inline_refresh else []
-                pure_refresh = bool(refresh_tasks) and not energy_repair and all(
-                    (task.get("worker_job") or {}).get("operation") == "predict"
-                    and (task.get("parameters") or {}).get("model_refresh_operation") == "predict"
-                    for task in refresh_tasks
+                refresh_tasks = (
+                    [
+                        json.loads((directory / entry["input_path"]).read_text(encoding="utf8"))
+                        for entry in manifest
+                    ]
+                    if inline_refresh
+                    else []
+                )
+                pure_refresh = (
+                    bool(refresh_tasks)
+                    and not energy_repair
+                    and all(
+                        (task.get("worker_job") or {}).get("operation") == "predict"
+                        and (task.get("parameters") or {}).get("model_refresh_operation")
+                        == "predict"
+                        for task in refresh_tasks
+                    )
                 )
                 helper_entries = manifest[:1] if pure_refresh else manifest
                 for entry in helper_entries:
@@ -208,10 +218,30 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
             if template.count(command) != 1:
                 raise ValueError("MLIP GPU 模板必须恰有一处单任务入口")
             job_name = _slurm_job_name(manifest[0]["stage"], batch["batch_id"])
-            write_unix_shell_script(
-                directory / "GPU.sh",
-                _render_job_name(template.replace(command, "python3 run_mlip_batch.py"), job_name),
+            from phase_agent.tools.remote.slurm_walltime import (
+                apply_slurm_time,
+                estimate_slurm_walltime,
             )
+
+            stage_kind = "mlip_predict" if (pure_refresh or energy_repair) else manifest[0]["stage"]
+            sample_params = (
+                json.loads((directory / manifest[0]["input_path"]).read_text(encoding="utf8")).get(
+                    "parameters"
+                )
+                or {}
+            )
+            walltime_info = estimate_slurm_walltime(
+                stage_kind,
+                count=len(manifest),
+                relax_steps=sample_params.get("relax_steps"),
+                mc_steps=sample_params.get("max_steps") or sample_params.get("segment_budget"),
+            )
+            rendered_gpu = apply_slurm_time(
+                _render_job_name(template.replace(command, "python3 run_mlip_batch.py"), job_name),
+                walltime_info["slurm_time"],
+            )
+            write_unix_shell_script(directory / "GPU.sh", rendered_gpu)
+            batch["estimated_walltime"] = walltime_info["slurm_time"]
         # The parent runner creates an array script; manual mode never exposes it.
         (directory / "submit.sbatch").unlink()
         checksums = []

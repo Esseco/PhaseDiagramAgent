@@ -27,13 +27,18 @@ def _atomic_restore(path, content):
         Path(temporary).unlink(missing_ok=True)
 
 
-def commit_result_recovery(state_path, desired_state, files, *, expected_hashes, evidence, config_transition=None):
+def commit_result_recovery(
+    state_path, desired_state, files, *, expected_hashes, evidence, config_transition=None
+):
     state_path = Path(state_path).resolve()
     base = state_path.parent
     if not evidence or state_path.name != "state.json":
         raise ValueError("recovery_commit_requires_evidence_and_canonical_state")
     payloads = {Path(k).resolve(): v for k, v in files.items()}
-    if state_path in payloads or any(not p.is_relative_to(base / "ledgers") for p in payloads):
+    if state_path in payloads or any(
+        not (p.is_relative_to(base / "ledgers") or (p.parent == base and p.suffix == ".json"))
+        for p in payloads
+    ):
         raise ValueError("recovery_commit_requires_project_ledgers")
     revision = uuid4().hex
     desired_state = {**desired_state, FIELD: revision}
@@ -53,10 +58,15 @@ def commit_result_recovery(state_path, desired_state, files, *, expected_hashes,
         if current.get("active_model_version") != desired_state.get("active_model_version"):
             raise ValueError("recovery_commit_binding_changed")
         if current.get("confirmed_config_version") != desired_state.get("confirmed_config_version"):
-            if (not isinstance(config_transition, dict)
-                or config_transition != {"from": current.get("confirmed_config_version"),
-                                          "to": desired_state.get("confirmed_config_version")}
-                or (evidence or {}).get("operation") != "user_approved_dft_nelm"):
+            if (
+                not isinstance(config_transition, dict)
+                or config_transition
+                != {
+                    "from": current.get("confirmed_config_version"),
+                    "to": desired_state.get("confirmed_config_version"),
+                }
+                or (evidence or {}).get("operation") != "user_approved_dft_nelm"
+            ):
                 raise ValueError("recovery_commit_binding_changed")
         previous = read_control(state_path)
         previous_bytes = control.read_bytes() if control.exists() else None

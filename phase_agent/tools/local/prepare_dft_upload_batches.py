@@ -43,10 +43,14 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
                 },
                 state,
             )
-            if evidence["status"] != "normal" and not (
-                authorized_unknown
-                and evidence["status"] == "unknown"
-                and task.get("stage") == "dft_single_point"
+            if (
+                evidence["status"] != "normal"
+                and not (task.get("retry_of") and evidence["status"] == "unknown")
+                and not (
+                    authorized_unknown
+                    and evidence["status"] == "unknown"
+                    and task.get("stage") == "dft_single_point"
+                )
             ):
                 return {
                     "status": "rejected",
@@ -98,15 +102,35 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
             succeeded = True
         finally:
             generation_samples.append((perf_counter() - started, succeeded))
+        from phase_agent.tools.remote.slurm_walltime import (
+            apply_slurm_time,
+            estimate_slurm_walltime,
+        )
+
+        dft_stage = "dft_relax" if task.get("stage") == "dft_relax" else "dft_single_point"
+        dft_walltime = estimate_slurm_walltime(
+            dft_stage,
+            count=1,
+            atom_count=task.get("atom_count") or (task.get("outputs") or {}).get("atom_count"),
+        )["slurm_time"]
         if task.get("reviewed_submit_script"):
             script = re.sub(
                 r"(?m)^#SBATCH --job-name=.*$",
                 "#SBATCH --job-name=DFT-" + task["task_id"],
                 task["reviewed_submit_script"],
             )
+            script = apply_slurm_time(script, dft_walltime, overwrite=False)
             Path(task["work_directory"]).joinpath("submit_gpu.sh").write_text(
                 script, encoding="utf-8", newline="\n"
             )
+        else:
+            for script_name in ("submit_gpu.sh", "GPU.sh"):
+                script_file = Path(task["work_directory"]) / script_name
+                if script_file.is_file():
+                    raw_text = script_file.read_text(encoding="utf-8")
+                    updated_text = apply_slurm_time(raw_text, dft_walltime, overwrite=False)
+                    if updated_text != raw_text:
+                        script_file.write_text(updated_text, encoding="utf-8", newline="\n")
         return result
 
     ids = {row["task_id"] for row in tasks}

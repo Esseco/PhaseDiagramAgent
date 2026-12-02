@@ -80,6 +80,11 @@ def default_layered_search_config(*, boundary=None, phase_references=None) -> di
                 "mace_default_dtype": "float64",
             },
             "mc_parameters": {"save_relax_traj": False},
+            "collapse_monitor": {
+                "backend": "mace_element_mean_l1_l2",
+                "initial_relax_threshold": 50.0,
+                "hull_refresh_threshold": 20.0,
+            },
         },
         "mlip_finetune": default_mace_committee_config(),
         "direct": {"feature_model_path": None, "feature_model_sha256": None},
