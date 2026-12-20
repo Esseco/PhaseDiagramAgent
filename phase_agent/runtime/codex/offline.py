@@ -49,7 +49,9 @@ class CodexOffline:
             confirmed_unsubmitted=confirmed_unsubmitted,
         )
 
-    def minimize_unsent_relax_mc_delivery(self, *, bundle_id, source_sha256, confirmed_unsubmitted):
+    def minimize_unsent_relax_mc_delivery(
+        self, *, bundle_id, source_sha256, confirmed_unsubmitted, gpu_partition=None
+    ):
         from phase_agent.tools.relax_mc_batch.revise_delivery import minimize_registered_delivery
 
         return minimize_registered_delivery(
@@ -57,6 +59,7 @@ class CodexOffline:
             bundle_id=bundle_id,
             source_sha256=source_sha256,
             confirmed_unsubmitted=confirmed_unsubmitted,
+            gpu_partition=gpu_partition,
         )
 
     def config(self):
@@ -105,11 +108,15 @@ class CodexOffline:
 
     def context(self):
         from phase_agent.models.transport_tables import compact_evidence_tables
+        from phase_agent.runtime.codex.relax_mc_trials import read_trials
         from phase_agent.runtime.project_remote_workspace import remote_workspace
 
         result = self.control.codex_context()
         result["remote_workspace"] = remote_workspace(self.runtime_config)
         result["remote_workspace_required"] = not bool(result["remote_workspace"])
+        trial_results = read_trials(self.runtime_config)
+        if trial_results:
+            result["relax_mc_trials"] = trial_results
         result = compact_evidence_tables(result)
         result["evidence_encoding"] = (
             "Inline lossless tables: common values apply to every row; columns match row "
@@ -142,6 +149,38 @@ class CodexOffline:
 
     def pending(self):
         return self.control.pending()
+
+    def advance_round(self):
+        """One interactive lifecycle pass, stopping at the first external boundary."""
+        from phase_agent.agents.strategic.codex_team import CodexTeam, team_lock
+        from phase_agent.graphs.invocation_context import new_invocation
+        from phase_agent.runtime.chat_execution import run_workflow_turn
+        from phase_agent.runtime.codex.mcp import compact_pending_response
+
+        with self.handler.lock, team_lock(self.control.state_path):
+            pending = self.control.pending()
+            if pending.get("pending"):
+                return {"status": "awaiting_approval", "pending": compact_pending_response(pending)}
+            team = CodexTeam(self.control)
+            if team.current_path.exists() and team._load()["status"] not in {"submitted", "paused"}:
+                return {"status": "team_review_required", "reason": "先完成当前团队讨论。"}
+            try:
+                result = run_workflow_turn(
+                    self.handler, new_invocation(), None, "继续", fixed_recovery=True
+                )
+            finally:
+                self.control._codex_context_cache = None
+            response = {key: result[key] for key in (
+                "status", "reason", "submitted", "steps_executed", "record_id",
+                "training_handoffs", "training_returns",
+                "execution_authorization", "validation", "manual_wait", "dft_recovery_question",
+                "recovered_count", "recovery_report", "dft_failure_reviews",
+            ) if key in result}
+            if index := (result.get("state") or {}).get("output_index_path"):
+                response["output_index_path"] = index
+            if result.get("status") == "awaiting_approval":
+                response["pending"] = compact_pending_response(self.control.pending())
+            return response
 
     def recover(
         self, *, force_metadata_rescan=False, refresh_wait_decision=None, return_delivery=None
@@ -206,26 +245,30 @@ class CodexOffline:
                 from phase_agent.configuration.runtime.build_effective_run_config import (
                     build_effective_run_config,
                 )
-                from phase_agent.tools.local.training_handoff import advance_training_handoffs
+                from phase_agent.tools.workflows.lifecycle_recovery import (
+                    _advance_training_workflow, _review_training_direction,
+                )
 
+                snapshot = {
+                    "config_version": training_state.get("confirmed_config_version"),
+                    "config": training_state["confirmed_config"],
+                }
                 config = build_effective_run_config(
-                    {
-                        "status": "confirmed",
-                        "confirmed_snapshot": {
-                            "config_version": training_state.get("confirmed_config_version"),
-                            "config": training_state["confirmed_config"],
-                        },
-                    },
+                    {"status": "confirmed", "confirmed_snapshot": snapshot},
                     dependencies.get("run_config"),
                 )
-                training_state, training_handoffs = advance_training_handoffs(
-                    training_state, config, state_path=self.handler.state_path
-                )
-                from phase_agent.tools.local.training_agent_review import review_training_choice
+                frame = _review_training_direction(_advance_training_workflow({
+                    "pre_reconciled": {"state": training_state},
+                    "effective_config": config,
+                    "manager": dependencies.get("manager"),
+                    "snapshot": snapshot,
+                    "state_path": self.handler.state_path,
+                }))
+                training_state = frame["loaded_state"]
+                from phase_agent.analysis.feedback.export_dft_products import ensure_output_catalog
 
-                training_state, training_handoffs = review_training_choice(
-                    training_state, training_handoffs, None, state_path=self.handler.state_path
-                )
+                ensure_output_catalog(training_state, config.get("phase_diagram_directory"))
+                training_handoffs = frame["training_handoffs"]
             refresh_waiting = None
             refresh = training_state.get("model_refresh") or {}
             if refresh.get("status") == "waiting_results" and refresh.get(
@@ -242,7 +285,7 @@ class CodexOffline:
                     refresh_wait_decision or "",
                     manager=mgr,
                 )
-            if training_state != updated:
+            if training_returns or training_state != updated:
                 _save_runner_state(training_state, self.handler.state_path)
             updated = training_state
             self.control._codex_context_cache = None
@@ -251,6 +294,7 @@ class CodexOffline:
                 "submitted": False,
                 "dataset_count": len(updated.get("dft_dataset_records") or []),
                 "comparison_count": len(updated.get("dft_mlip_comparisons") or []),
+                "output_index_path": updated.get("output_index_path"),
                 "dft_magnetic_analysis": [
                     {"round_scope": row["round_scope"], **row["magnetic_plots"]}
                     for key, row in (updated.get("dft_result_exports") or {}).items()

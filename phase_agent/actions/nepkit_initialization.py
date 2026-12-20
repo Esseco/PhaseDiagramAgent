@@ -44,7 +44,7 @@ def validate_nepkit_initialization(parameters: Mapping) -> dict:
         "max_det_H": 6, "frames_per_parent": 36,
         "direct_samples": int(parameters.get("direct_samples", 100)),
         "relax_fmax": float(parameters.get("relax_fmax", 0.1)),
-        "local_sampler": "Process_MLIP.perturb_layered_oxide_structure",
+        "local_sampler": "phase_agent.science.mlip.layered_perturbations.perturb_layered_oxide_structure",
         "coverage": "broad_small",
         "remote_stages": ["relax", "geometry_filter", "m3gnet_features", "direct_sampling", "dft", "finetune", "qbc"],
     }

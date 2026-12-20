@@ -35,7 +35,7 @@ def structure_conflicts(training, test):
 
 
 def group_equivalent_training_records(records, settings):
-    """Keep matching structures and all their source groups in the same fold."""
+    """Keep matching structures and all their source groups in the same split."""
     from phase_agent.science.training.prepare_mace_finetune import _group_key
     from pymatgen.analysis.structure_matcher import StructureMatcher
     from pymatgen.core import Structure
@@ -75,8 +75,8 @@ def group_equivalent_training_records(records, settings):
     for groups in components.values():
         identifier = hashlib.sha256('\n'.join(sorted(groups)).encode()).hexdigest()[:20]
         mapping.update({group: identifier for group in groups})
-    if len(components) < 5:
-        raise ValueError('independent_cv_insufficient_structure_groups')
+    if len(components) < 2:
+        raise ValueError('insufficient_training_validation_groups')
     output = []
     for row in records:
         copy = deepcopy(row)
@@ -164,11 +164,12 @@ def split_independent_holdout(records, base, settings, policy):
     protected = {x['task_id'] for x in policy.get('include_extrapolated_dft') or []}
     eligible = [key for key, values in groups.items()
                 if all(r['data_id'] not in prior_ids and geometry_key(r) not in prior_geometry
-                       and r.get('task_id') not in protected for r in values)]
+                       and r.get('task_id') not in protected
+                       and r.get('dft_data_role') != 'external_ft_train' for r in values)]
     fraction = policy.get('independent_test_fraction', 0.1)
     if type(fraction) not in (int, float) or not 0 < fraction < 0.5:
         raise ValueError('independent_holdout_fraction_invalid')
-    if len(eligible) < 2 or len(groups) - 1 < 5:
+    if not eligible or len(groups) < 3:
         raise ValueError('independent_holdout_insufficient_groups')
     random.Random(int(policy.get('seed', 2026))).shuffle(eligible)
     target = max(1, math.ceil(len(records) * fraction))
@@ -178,7 +179,7 @@ def split_independent_holdout(records, base, settings, policy):
         for key in eligible:
             if key in rejected:
                 continue
-            if len(groups) - len(chosen) <= 5:
+            if len(groups) - len(chosen) <= 2:
                 break
             chosen.append(key)
             count += len(groups[key])

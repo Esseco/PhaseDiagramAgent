@@ -1,4 +1,4 @@
-"""Export exactly the files consumed by Process_AL_MC ordering inspection."""
+"""Export exactly the files consumed by mlip_kit.layered_mc ordering inspection."""
 
 import json
 from pathlib import Path, PurePosixPath

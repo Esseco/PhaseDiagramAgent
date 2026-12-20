@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 import hashlib
 import json
@@ -87,6 +89,9 @@ def dft_audit_preflight_errors(action, decision_context):
         if isinstance(row, dict) and row.get("action") in {"DFT_SINGLE_POINT", "DFT_RELAX"}
     }
     audit_ids = set(decision_context.get("independent_audit_candidate_ids") or [])
+    verified_scope = decision_context.get("verified_post_mc_dft_candidate_ids")
+    if verified_scope is not None:
+        audit_ids.intersection_update(verified_scope)
     errors = independent_audit_errors(selected, audit_ids)
     authorization = decision_context.get("unknown_gs_dft_authorization") or {}
     frames = authorization.get("candidate_frame_sha256") or {}
@@ -257,12 +262,11 @@ def ensure_codex_round_budget_review(action, decision_context):
     )
     budget = action.get("budget")
     estimated = budget if type(budget) in (int, float) and budget >= 0 else None
-    selected_benefit = (
-        "补充当前候选的独立校准证据" if choice == "supplement_dft" else "扩展当前模型的结构探索覆盖"
-    )
-    alternative_benefit = (
-        "扩展当前模型的结构探索覆盖" if choice == "supplement_dft" else "补充当前候选的独立校准证据"
-    )
+    selected_benefit = {
+        "supplement_dft": "补充当前候选的独立校准证据",
+        "new_search": "扩展当前模型的结构探索覆盖",
+        "finetune": "依据本轮 DFT 证据审阅模型更新",
+    }[choice]
     action = deepcopy(action)
     action["round_budget_review"] = {
         "choice": choice,
@@ -476,9 +480,10 @@ def _build_codex_context(handler, state):
         "context_topics": list(_CONTEXT_TOPICS),
     }
     allowed = _allowed_tools(state, session)
-    from phase_agent.policies.model_generation import new_model_generation_facts
+    from phase_agent.evidence.parent_first_recovery import initial_perturbation_direct_ready
+    from phase_agent.policies.branch_conditions import decision_branch_facts
 
-    generation = new_model_generation_facts(state)
+    conditions, generation = decision_branch_facts(state)
     decision_context["new_model_generation"] = generation
     payload_state = {
         **summary,
@@ -498,12 +503,28 @@ def _build_codex_context(handler, state):
         prepared["decision_context"]["unknown_gs_dft_authorization"] = evidence[
             "unknown_gs_dft_authorization"
         ]
+    from phase_agent.tools.workflows.post_mc_dft_policy import (
+        SamplingConflict,
+        sampling_candidate_scope,
+    )
+
+    try:
+        sampled_ids = sampling_candidate_scope(state)
+    except SamplingConflict as error:
+        prepared["decision_context"]["post_mc_dft_sampling_conflict"] = str(error)
+        sampled_ids = None
+    if sampled_ids is not None:
+        prepared["decision_context"]["verified_post_mc_dft_candidate_ids"] = sorted(sampled_ids)
     if "independent_audit_candidate_ids" in evidence:
         prepared["decision_context"]["independent_audit_candidate_ids"] = evidence[
             "independent_audit_candidate_ids"
         ]
     from phase_agent.tools.dispatch.scientific_operations import with_operation_contracts
 
+    prepared["decision_context"]["initial_perturbation_direct_ready"] = initial_perturbation_direct_ready(
+        state, manager.data if manager is not None else {}, allowed=allowed
+    )
+    prepared["decision_context"]["branch_conditions"] = conditions
     prepared = with_operation_contracts(prepared)
     from phase_agent.evidence.decision_evidence_catalog import decision_evidence_catalog
 
@@ -536,15 +557,6 @@ def _build_codex_context(handler, state):
     }
     initial = contract(manager, handler.workflow_kwargs.get("phase_references") or {}, cfg)
     prepared["decision_context"]["initial_coverage"] = initial
-    from phase_agent.evidence.parent_first_recovery import initial_perturbation_direct_ready
-
-    prepared["decision_context"]["initial_perturbation_direct_ready"] = (
-        initial_perturbation_direct_ready(
-            state,
-            getattr(manager, "data", None) if manager is not None else None,
-            allowed=allowed,
-        )
-    )
     from phase_agent.policies.region_sampling import policy as region_sampling_policy
 
     prepared["decision_context"]["region_sampling_policy"] = region_sampling_policy()
@@ -624,9 +636,6 @@ def _build_codex_context(handler, state):
 
 # One operation may share already-read fields; only the owning outer boundary
 # performs final strong verification. Never shared across requests or writes.
-from contextvars import ContextVar
-from contextlib import contextmanager
-
 _shared_state = ContextVar("codex_verified_read_scope", default=None)
 _shared_identity = ContextVar("codex_verified_source_identity", default=None)
 

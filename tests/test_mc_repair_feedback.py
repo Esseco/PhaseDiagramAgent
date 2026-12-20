@@ -212,6 +212,51 @@ def test_model_hull_replaces_only_verified_same_frame_mean_energy(tmp_path, monk
     }
 
 
+@pytest.mark.parametrize("latest_only", [False, True])
+def test_latest_hull_replaces_verified_mean_before_lineage(tmp_path, latest_only):
+    from phase_agent.analysis.phase.update_phase_diagram import update_phase_diagram
+
+    manager, task, state = build_case(tmp_path)
+    new = collect_calculation_results(manager, task["structure_id"], task)["phase_record"]
+    old = state["phase_records"][0]
+    old.update(
+        energy=-19, energy_unit="eV", composition={"Na": 1, "Co": 1, "O": 2},
+        phase="O3", source_version="m1",
+    )
+    endpoint = {
+        **old,
+        "composition": {"Co": 1, "O": 2},
+        "structure_id": "end",
+        "record_id": "end",
+        "source_task_id": "end",
+        "structure_sha256": "b" * 64,
+        "energy": -15,
+    }
+    records = [old, new, endpoint]
+    before = deepcopy(records)
+    state.update(upload_layout={"model_rounds": {"m1": 1}})
+
+    def build():
+        return update_phase_diagram(
+            records, output_state=state, active_model_version="m1",
+            latest_per_structure=True, latest_only=latest_only,
+        )
+
+    result = build()
+    hull = result["diagrams"]["mlip"]
+    assert hull["status"] == "completed", hull.get("issues")
+    assert {r["record_id"]: r["original_energy"] for r in hull["entries"]} == {
+        new["record_id"]: -20, "end": -15,
+    }
+    if not latest_only:
+        assert result["mlip_by_version"]["m1"]["entries"] == hull["entries"]
+    assert records == before
+    task["outputs"]["verified_model_sha256"] = "wrong"
+    bad = build()["diagrams"]["mlip"]
+    assert bad["status"] == "unknown"
+    assert bad["issues"][0]["reason"] == "ambiguous_same_epoch_latest"
+
+
 def test_model_only_rebuild_excludes_other_models_and_does_not_replace_current_csv(
     tmp_path, monkeypatch
 ):

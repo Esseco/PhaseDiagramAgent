@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+
 FIELD = "workflow_control_revision"
 VALUE_FIELDS = {"branch_count_policy", "branch_region_review", "workflow_stage", "dedup_gate"}
 APPEND_FIELDS = {
@@ -69,7 +71,7 @@ def restore_control(state_path, state):
         state = relocate_workspace_paths(
             state,
             record["path_relocations"],
-            Path(state_path).resolve().parent.parent,
+            workspace_root_from_state(state_path),
             preserve_snapshots=True,
         )
         state["path_relocation_revision"] = record.get("path_relocation_revision")

@@ -88,7 +88,10 @@ def test_resume_revalidates_complete_decisions_without_model_or_mutation(tmp_pat
     state = rejected_selection()
     from tests.dft_plot_fixture import add_dft_plot_evidence
 
+    from tests.test_dft_input_preview import add_monitor_evidence
+
     add_dft_plot_evidence(state, tmp_path)
+    add_monitor_evidence(state, tmp_path)
     before = deepcopy(state)
     result = resume(state)
     assert "proposal" in result, result
@@ -118,7 +121,10 @@ def test_resumed_plan_requires_new_approval_even_if_old_feedback_is_approve(
     state = rejected_selection()
     from tests.dft_plot_fixture import add_dft_plot_evidence
 
+    from tests.test_dft_input_preview import add_monitor_evidence
+
     add_dft_plot_evidence(state, tmp_path)
+    add_monitor_evidence(state, tmp_path)
     state["pending_execution_policies"] = {}
     before = deepcopy(state)
     config = {
@@ -129,9 +135,13 @@ def test_resumed_plan_requires_new_approval_even_if_old_feedback_is_approve(
     monkeypatch.setattr(
         "phase_agent.tools.workflows.react_proposal.agent_state_summary", lambda s: {}
     )
+
+    def validate_new_proposal(*args, before_simulation):
+        assert before_simulation is True
+        return {"valid": True}
+
     monkeypatch.setattr(
-        "phase_agent.tools.workflows.react_proposal.validate_tool_action",
-        lambda *a: {"valid": True},
+        "phase_agent.tools.workflows.react_proposal.validate_tool_action", validate_new_proposal
     )
     monkeypatch.setattr(
         "phase_agent.tools.workflows.dft_template_review.gate_template",

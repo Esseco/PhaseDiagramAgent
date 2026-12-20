@@ -363,15 +363,14 @@ def prepare_direct_sampling(*, action, context):
     model_path = (
         Path(maml.__file__).parent / "describers/data/m3gnet_models/matbench_mp_e_form/0/m3gnet"
     )
-    files = sorted(p for p in model_path.rglob("*") if p.is_file())
-    if not files:
-        raise ValueError("direct_feature_model_missing")
-    model_digest = hashlib.sha256()
-    for file in files:
-        model_digest.update(file.relative_to(model_path).as_posix().encode() + b"\0")
-        model_digest.update(file.read_bytes())
+    from phase_agent.science.mlip.direct_sampling import checkpoint_sha256
+
+    try:
+        model_digest = checkpoint_sha256(model_path)
+    except ValueError as error:
+        raise ValueError("direct_feature_model_missing") from error
     snapshot = {
-        "feature_model_sha256": model_digest.hexdigest(),
+        "feature_model_sha256": model_digest,
         "recovery_route": route,
         "model_version": model,
         "scope_id": scope_id,
@@ -474,8 +473,8 @@ def prepare_direct_sampling(*, action, context):
     from ase.io import read, write
     from pymatgen.core import Structure
     from pymatgen.io.ase import AseAtomsAdaptor
-    from Process_MLIP.direct_sampling.features import M3GNetEmbedding
-    from Process_MLIP.direct_sampling.workflow import extract, run
+    from phase_agent.science.mlip.m3gnet_features import M3GNetEmbedding
+    from phase_agent.science.mlip.direct_sampling import extract, run
     from phase_agent.runtime.turn_process import process_event
     import h5py
 
@@ -512,7 +511,7 @@ def prepare_direct_sampling(*, action, context):
         model_started = time.perf_counter()
         encoder = M3GNetEmbedding(model_path)
         model_seconds = time.perf_counter() - model_started
-        if encoder.metadata.get("model_sha256") != model_digest.hexdigest():
+        if encoder.metadata.get("model_sha256") != model_digest:
             raise ValueError("direct_feature_model_changed")
         cache = stage / "features.h5"
         extraction_started = time.perf_counter()
@@ -540,7 +539,11 @@ def prepare_direct_sampling(*, action, context):
         selected = json.loads((stage / "selected/selected_indices.json").read_text(encoding="utf8"))
         from phase_agent.science.mlip.parent_first_sampling import extract_pca_coords_from_cache
 
-        pca_coords = extract_pca_coords_from_cache(cache, selected, reference_count=len(references))
+        try:
+            pca_coords = extract_pca_coords_from_cache(cache, selected, reference_count=len(references))
+        except Exception as error:
+            pca_coords = None
+            sampling = {**sampling, "projection_error": type(error).__name__}
         if pca_coords is not None:
             sampling = {**sampling, "pca_coords": pca_coords}
         bypath = {str(path): row for path, row in zip(paths[len(references) > 0 :], candidates)}
@@ -687,7 +690,10 @@ def _publish_direct_step(state, root, receipt):
     try:
         from phase_agent.analysis.feedback.analysis_events import direct_event
 
+        from phase_agent.analysis.feedback.folder_navigation import publish_folder_navigation
+
         direct_event(state, root, receipt)
+        publish_folder_navigation(root)
         (state.get("analysis_step_diagnostics") or {}).pop("direct", None)
     except (OSError, ValueError, KeyError, TypeError) as error:
         state.setdefault("analysis_step_diagnostics", {})["direct"] = str(error)

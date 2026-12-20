@@ -33,6 +33,8 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
             approved_action=context.get("_approved_unknown_gs_selection"),
         )
         for task in tasks:
+            if task.get("mp_reference_id") and task.get("parent_decision_id"):
+                continue
             evidence = candidate_extrapolation(
                 {
                     "structure_path": task.get("structure_path"),
@@ -61,7 +63,8 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
                 }
         from phase_agent.configuration.schema.python_environments import python_environment
 
-        python_environment(config, "remote", mlip=True)
+        if any(not task.get("mp_reference_id") for task in tasks):
+            python_environment(config, "remote", mlip=True)
 
     from phase_agent.persistence.shared_dft import reusable_results
     from phase_agent.tools.state.reconcile_task_results import reconcile_task_results
@@ -90,12 +93,14 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
         import re
         from phase_agent.tools.workflows.comparison_model_registry import original_round_model
 
-        model, digest, _ = original_round_model(state, config, task.get("model_version"))
         from phase_agent.configuration.schema.python_environments import remote_comparison_model
 
-        model = remote_comparison_model(model, config)
-        if digest:
-            model["model_sha256"] = digest
+        model = None
+        if not task.get("mp_reference_id"):
+            model, digest, _ = original_round_model(state, config, task.get("model_version"))
+            model = remote_comparison_model(model, config)
+            if digest:
+                model["model_sha256"] = digest
         started, succeeded = perf_counter(), False
         try:
             result = prepare_pycode_relax(task, manager=context["manager"], comparison_model=model)
@@ -110,7 +115,7 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
         dft_stage = "dft_relax" if task.get("stage") == "dft_relax" else "dft_single_point"
         dft_walltime = estimate_slurm_walltime(
             dft_stage,
-            count=1,
+            count=1 if task.get("retry_of") else 2,
             atom_count=task.get("atom_count") or (task.get("outputs") or {}).get("atom_count"),
         )["slurm_time"]
         if task.get("reviewed_submit_script"):

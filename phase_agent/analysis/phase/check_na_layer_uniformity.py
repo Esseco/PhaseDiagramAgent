@@ -1,4 +1,4 @@
-"""Use the installed Py-Code layer check for a final structure."""
+"""Check layer occupancy in the final structure with mat-core."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def check_na_layer_uniformity(structure_path, composition, *, target_layers=3, s
         from pymatgen.core import Structure
         from mat_core.vasp.structures import check_layer_equal
     except ImportError:
-        return {"uniform": None, "status": "py_code_unavailable", "rule": rule}
+        return {"uniform": None, "status": "mat_core_unavailable", "rule": rule}
     try:
         structure = (
             Structure.from_dict(structure_data)

@@ -173,6 +173,30 @@ def _phase_record(manager, structure_id, result_id, stage, result):
         stage != "deep_search" and result.get("converged") is not True and not evaluated_refresh
     ):
         return None
+    structure = manager.data["structures"][structure_id]
+    branch = manager.data["branches"][structure["branch_id"]]
+    if result.get("history_replacement_ids"):
+        from phase_agent.persistence.ledger.result_validation import history_refresh_composition
+
+        composition = history_refresh_composition(result)
+    else:
+        composition = (
+            outputs.get("composition") or structure.get("composition") or branch.get("composition")
+        )
+    if not composition:
+        return None
+    return phase_record_from_frame(
+        result, structure_id, result_id, outputs, stage=stage,
+        composition=composition, source_phase=branch.get("P"),
+    )
+
+
+def phase_record_from_frame(
+    result, structure_id, result_id, outputs, *, stage=None, composition=None, source_phase=None
+):
+    """Project one verified frame without registering another calculation or cost."""
+    stage = stage or result["stage"]
+    composition = composition or outputs["composition"]
     unit = outputs.get("energy_unit")
     if unit != "eV":
         raise ValueError(f"相图能量必须明确使用 eV，当前为 {unit!r}")
@@ -184,13 +208,6 @@ def _phase_record(manager, structure_id, result_id, stage, result):
         else None
     )
     if method is None:
-        return None
-    structure = manager.data["structures"][structure_id]
-    branch = manager.data["branches"][structure["branch_id"]]
-    composition = (
-        outputs.get("composition") or structure.get("composition") or branch.get("composition")
-    )
-    if not composition:
         return None
     source_version = (
         (
@@ -210,13 +227,13 @@ def _phase_record(manager, structure_id, result_id, stage, result):
         "structure": copy.deepcopy(outputs.get("structure")),
         "final_frame_valid": outputs.get("final_frame_valid"),
         "phase": outputs.get("actual_phase") if identified else None,
-        "source_phase": branch.get("P"),
+        "source_phase": source_phase,
         "phase_identification_status": "identified" if identified else "unknown",
         "phase_identification": copy.deepcopy(identification),
         "structure_sha256": identification.get("structure_sha256"),
         "composition": composition,
-        "energy": float(energy),
-        "energy_unit": unit,
+        "energy": float(outputs["energy"]),
+        "energy_unit": outputs["energy_unit"],
         "energy_method": method,
         "checks_passed": result.get("checks_passed", True),
         "spin_state_check": copy.deepcopy(outputs.get("spin_state_check")),

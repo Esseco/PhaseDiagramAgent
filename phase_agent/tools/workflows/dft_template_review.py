@@ -38,8 +38,13 @@ def selection_hash(action):
 def create_review(action, state, config, manager, *, revision=0, settings=None):
     if manager is None:
         raise ValueError("DFT 模板审核缺少结构台账，未生成模板或计算任务")
-    from phase_agent.science.dft.incar_policy import layered_oxide_incar
+    from phase_agent.science.dft.incar_policy import layered_oxide_incar, mp_sampling_parameters
+    from phase_agent.science.dft.prepare_pycode_relax import (
+        default_atomate_script,
+        prepare_pycode_relax,
+    )
     from mat_core.vasp.inputs.generation import GPU_SCRIPT
+    from mat_core.vasp.workflows.atomate_runner import kpoint_generator_options
 
     selected = next(
         row
@@ -64,10 +69,10 @@ def create_review(action, state, config, manager, *, revision=0, settings=None):
     folder = root / "dft_template_review" / identity / f"r{revision:03d}"
     folder.mkdir(parents=True, exist_ok=True)
     if settings is None:
-        parameters = deepcopy((config.get("dft") or {}).get("parameters") or {})
+        parameters = mp_sampling_parameters((config.get("dft") or {}).get("parameters"))
         settings = {
             "parameters": parameters,
-            "submit_script": GPU_SCRIPT.read_text(encoding="utf-8-sig").replace("\r\n", "\n"),
+            "submit_script": default_atomate_script(GPU_SCRIPT.read_text(encoding="utf-8-sig")),
         }
         settings["submit_script"] = re.sub(
             r"(?m)^python3 1\.py\s*$", "python3 workflow.py", settings["submit_script"]
@@ -96,7 +101,9 @@ def create_review(action, state, config, manager, *, revision=0, settings=None):
         json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     incar = layered_oxide_incar(
-        settings["parameters"].get("incar_settings", {}).get(stage), static=stage == "static"
+        settings["parameters"].get("incar_settings", {}).get(stage),
+        static=stage == "static",
+        structure_path=source,
     )
     incar["GGA"] = None
     if stage == "static":
@@ -107,9 +114,10 @@ def create_review(action, state, config, manager, *, revision=0, settings=None):
         "incar": incar,
         "kpoints": settings["parameters"].get("kpoints_settings", {}).get(stage, {}),
     }
+    request["generator_options"] = kpoint_generator_options(request["kpoints"])
     (folder / "render_request.json").write_text(json.dumps(request), encoding="utf-8")
     try:
-        from atomate2.vasp.sets.core import StaticSetGenerator
+        from atomate2.vasp.sets.core import StaticSetGenerator  # noqa: F401 - probe the preview interpreter
 
         interpreter = sys.executable
     except ImportError:
@@ -127,7 +135,6 @@ def create_review(action, state, config, manager, *, revision=0, settings=None):
         raise ValueError("DFT 模板预览子进程失败；未生成正式任务。" + detail) from error
     except subprocess.TimeoutExpired as error:
         raise ValueError("DFT 模板预览超过 120 秒；未生成正式任务，请核对输入环境。") from error
-    from phase_agent.science.dft.prepare_pycode_relax import prepare_pycode_relax
     from phase_agent.tools.remote.integrity import payload_checksum
 
     task = {
@@ -182,10 +189,10 @@ def create_review(action, state, config, manager, *, revision=0, settings=None):
 
 def gate_template(proposal, state, stored, feedback, config, manager, agent_client):
     action = proposal["raw_action"]
-    if (
-        action.get("tool") != "select_dft_candidates"
-        or (feedback or {}).get("decision") == "reject"
-    ):
+    if isinstance(feedback, str):
+        feedback = {"decision": feedback}
+    decision = (feedback or {}).get("decision")
+    if action.get("tool") != "select_dft_candidates" or decision == "reject":
         return proposal, False
     if (action.get("parameters") or {}).get("prepare_inputs_after_approval"):
         # The scientific DFT decision is the current approval boundary.  The
@@ -193,7 +200,6 @@ def gate_template(proposal, state, stored, feedback, config, manager, agent_clie
         # representative template remains an optional preview only.
         return proposal, False
     old = action.get("dft_template_review")
-    decision = (feedback or {}).get("decision")
     if old and feedback is None and digest(old) == old.get("digest"):
         proposal["dft_template_review"] = old
         return proposal, True
@@ -249,9 +255,10 @@ if __name__ == "__main__":
     folder = Path(sys.argv[1])
     request = json.loads((folder / "render_request.json").read_text(encoding="utf-8"))
     generator = StaticSetGenerator if request["stage"] == "static" else RelaxSetGenerator
-    inputs = generator(
-        user_incar_settings=request["incar"], user_kpoints_settings=request["kpoints"]
-    ).get_input_set(Structure.from_file(request["source"]), potcar_spec=True)
+    options = request.get("generator_options", {"user_kpoints_settings": request["kpoints"]})
+    inputs = generator(user_incar_settings=request["incar"], **options).get_input_set(
+        Structure.from_file(request["source"]), potcar_spec=True
+    )
     inputs["INCAR"].write_file(folder / "INCAR")
     from pymatgen.io.vasp.inputs import Poscar
 
@@ -259,9 +266,9 @@ if __name__ == "__main__":
     spec = inputs.get("POTCAR.spec") or ""
     (folder / "POTCAR.spec").write_text(str(spec), encoding="utf-8")
     try:
-        actual = generator(
-            user_incar_settings=request["incar"], user_kpoints_settings=request["kpoints"]
-        ).get_input_set(Structure.from_file(request["source"]), potcar_spec=False)
+        actual = generator(user_incar_settings=request["incar"], **options).get_input_set(
+            Structure.from_file(request["source"]), potcar_spec=False
+        )
         actual["POTCAR"].write_file(folder / "POTCAR")
         status = {"available": True}
     except Exception as error:

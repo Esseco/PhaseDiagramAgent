@@ -8,6 +8,7 @@ import tempfile
 import zipfile
 
 from filelock import FileLock
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.remote.transfer_bundle import checksum, validate_bundle, registered_return_locations
 from phase_agent.tools.step_runner.file_protocol import read_json
 
@@ -35,7 +36,7 @@ def deliver(control, *, return_directory, archives):
         if not isinstance(location, dict):
             raise ValueError("manual_return_directory_not_registered")
         directory = Path(return_directory).resolve()
-        if not directory.is_relative_to(state_path.parent.parent) or not directory.is_dir():
+        if not directory.is_relative_to(workspace_root_from_state(state_path)) or not directory.is_dir():
             raise ValueError("manual_return_directory_invalid")
         binding = {"batch": location["batch"], "input_sha256": checksum(location["input_archive"])}
         for _, _, manifest in sources:

@@ -23,6 +23,21 @@ from phase_agent.runtime.codex.team import TOOLS as TEAM_TOOLS, TOOL_NAMES, call
 
 _TOOLS = (
     {
+        "name": "phase_register_external_committee",
+        "description": "登记已训练的外部委员会，按预先冻结的分组划分只评估主模型测试集，不重训、不提交。旧五折方案仅可查询已登记记录。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ft_path", "evidence"],
+            "properties": {
+                "ft_path": {"type": "string"},
+                "split_plan_path": {"type": "string", "description": "预先冻结的训练、验证、测试 ID 及主模型种子。"},
+                "fold_plan_path": {"type": "string", "description": "仅用于查询旧登记。"},
+                "evidence": {"type": "object"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "phase_regenerate_training_preflight",
         "description": "按用户明确授权，仅纳入精确绑定的已成功DFT并保留独立测试集，备份旧输入后使用原流程重新准备；不训练、不提交、不激活。",
         "inputSchema": {
@@ -50,10 +65,15 @@ _TOOLS = (
     },
     {
         "name": "phase_recover",
-        "description": "回收和核验已登记结果。失败默认只返回步骤、批次、首错及续跑位置。",
+        "description": "回收和核验已登记结果。advance=true 时沿已有主链推进固定交接，遇到待审、等待回传或科学判断时停止。传入批准的 DFT 方案编号和任务数时，仅恢复该方案已准备且未提交的输入包交付。",
         "inputSchema": {
             "type": "object",
-            "properties": {"include_details": {"type": "boolean"}},
+            "properties": {
+                "include_details": {"type": "boolean"},
+                "advance": {"type": "boolean", "default": False},
+                "prepared_dft_plan_id": {"type": "string"},
+                "prepared_dft_task_count": {"type": "integer", "minimum": 1, "maximum": 1000},
+            },
             "additionalProperties": False,
         },
     },
@@ -135,7 +155,8 @@ _TOOLS = (
         "inputSchema": {
             "type": "object",
             "required": ["bundle_id"],
-            "properties": {"bundle_id": {"type": "string"}, "quarantine": {"type": "boolean"}},
+            "properties": {"bundle_id": {"type": "string"}, "quarantine": {"type": "boolean"},
+                           "external_execution": {"type": "object", "description": "分批外部执行证据及双包哈希，默认预演。accept_external=true 需用户明确接受。已验收批次可另用 inherit_ft_train=true 预演仅继承训练帧，得到明确授权后才可同时设置 accept_external=true。"}},
             "additionalProperties": False,
         },
     },
@@ -149,6 +170,7 @@ _TOOLS = (
                 "bundle_id": {"type": "string"},
                 "source_sha256": {"type": "string"},
                 "confirmed_unsubmitted": {"type": "boolean"},
+                "gpu_partition": {"type": "string", "enum": ["v100m3"]},
             },
             "additionalProperties": False,
         },
@@ -278,6 +300,22 @@ _TOOLS = (
         },
     },
     {
+        "name": "phase_bind_model_refresh_threshold",
+        "description": "按用户明确指令更新当前 MACE 模型尚未冻结的凸包刷新阈值，原子绑定配置，不生成输入或提交。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["expected_config", "expected_model", "value", "explicit"],
+            "properties": {
+                "expected_config": {"type": "string"},
+                "expected_model": {"type": "string"},
+                "value": {"type": "number", "enum": [1, 20, 30, 500, 1000]},
+                "dtype": {"type": "string", "enum": ["float32", "float64"]},
+                "explicit": {"const": True},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "phase_set_project_dft_nelm",
         "description": "按用户明确指令设置当前项目 DFT 单点电子步上限的配置草稿，不影响历史任务。",
         "inputSchema": {
@@ -332,6 +370,16 @@ _TOOLS = (
             "type": "object",
             "required": ["expected_round_digest"],
             "properties": {"expected_round_digest": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "phase_finalize_refresh_archive",
+        "description": "按已批准并登记的刷新任务补做本地归档，不生成新任务，不上传或提交。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["expected_plan", "task_count"],
+            "properties": {"expected_plan": {"type": "string"}, "task_count": {"type": "integer"}},
             "additionalProperties": False,
         },
     },
@@ -763,6 +811,7 @@ _TOOLS = (
                 "round_dft_parity": {"type": "boolean"},
                 "round_error_trend": {"type": "boolean"},
                 "organize_analysis": {"type": "boolean"},
+                "recovered_evidence": {"type": "object", "description": "Explicit, checksum-bound external review evidence. Use with organize_analysis only. Does not accept scientific results."},
                 "organize_dft": {
                     "type": "boolean",
                     "description": "Merge only the per-epoch DFT summary directories.",
@@ -816,7 +865,140 @@ _TOOLS = (
 )
 
 
-_TOOLS = (*_TOOLS, *TEAM_TOOLS)
+_TRIAL_IMPORT_FIELDS = (
+    "archive_path",
+    "model_path",
+    "refresh_report_path",
+    "remote_workdir",
+    "archive_sha256",
+    "tasks_sha256",
+    "model_sha256",
+)
+_FORMAL_TRIAL_FIELDS = (
+    "trial_id",
+    "expected_parent",
+    "refresh_inputs",
+    "refresh_archive",
+    "refresh_archive_sha256",
+    "ft_training_path",
+    "ft_training_sha256",
+    "training_receipt",
+)
+_TOOLS = (
+    *_TOOLS,
+    *TEAM_TOOLS,
+    {
+        "name": "phase_restore_unsubmitted_relax_mc",
+        "description": "预检或恢复当前已批准且未提交的 Relax 为项目联合 Relax-MC，保留原任务身份。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "decision_id": {"type": "string"},
+                "archive_sha256": {"type": "string"},
+                "preview_only": {"type": "boolean"},
+                "expected_plan_checksum": {"type": "string"},
+            },
+            "required": ["decision_id", "archive_sha256"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "phase_revise_prepared_branch_relax_dtype",
+        "description": "按已批准回执重建未上传或提交的新分支 Relax 输入，采用已绑定 MACE 精度。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "decision_id": {"type": "string"},
+                "archive_sha256": {"type": "string"},
+            },
+            "required": ["decision_id", "archive_sha256"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "phase_replay_formal_relax_mc_trial",
+        "description": "按两项项目审查和用户批准预检或接收新 epoch 的外部刷新和 Relax-MC 原件。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **{
+                    key: {"type": "string"}
+                    for key in (
+                        "team_id",
+                        "model_version",
+                        "trial_id",
+                        "refresh_inputs",
+                        "approval",
+                    )
+                },
+                "revision": {"type": "integer"},
+                "apply": {"type": "boolean"},
+            },
+            "required": [
+                "team_id",
+                "revision",
+                "model_version",
+                "trial_id",
+                "refresh_inputs",
+                "approval",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "phase_prepare_formal_relax_mc_trial",
+        "description": "核验外部FT训练和冻结刷新原件，可登记正式模型候选；激活仍由项目审批入口处理。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **{key: {"type": "string"} for key in _FORMAL_TRIAL_FIELDS},
+                "register": {"type": "boolean"},
+            },
+            "required": list(_FORMAL_TRIAL_FIELDS),
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "phase_import_relax_mc_trial",
+        "description": "核验外部已完成 Relax-MC 的模型、Slurm 回执和结构，登记为当前项目的测试轮证据。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **{key: {"type": "string"} for key in _TRIAL_IMPORT_FIELDS},
+                "scheduler_rows": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": [*_TRIAL_IMPORT_FIELDS, "scheduler_rows"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "phase_relax_mc_trials",
+        "description": "列出项目已登记的 Relax-MC 测试轮，或按 trial_id 读取候选和来源。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "trial_id": {"type": "string"},
+                "include_candidates": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+)
+
+
+# Discovery only. Legacy calls still pass through the same access and approval checks.
+_STANDARD_TOOLS = frozenset({
+    "phase_overview", "phase_status", "phase_context", "phase_pending", "phase_decide",
+    "phase_operation_status", "phase_confirm_project_config", "phase_recovery_diagnostic",
+    "phase_recover", "phase_plot", "phase_memory", "phase_memory_propose", "phase_memory_review",
+    "phase_team_start", "phase_team_read", "phase_team_evidence", "phase_team_advise",
+    "phase_team_clarify", "phase_team_draft", "phase_team_feedback", "phase_team_simulate",
+    "phase_team_plot_dft", "phase_team_propose",
+})
+_PROJECT_TOOLS = frozenset({
+    "phase_list_projects", "phase_select_project", "phase_current_project",
+    "phase_create_project",
+})
 
 
 _ANALYSIS_TOOLS = frozenset(
@@ -839,6 +1021,7 @@ _READ_ONLY_TOOLS = frozenset(
         "phase_overview",
         "phase_pending",
         "phase_memory",
+        "phase_relax_mc_trials",
         "phase_list_projects",
         "phase_select_project",
         "phase_current_project",
@@ -860,11 +1043,14 @@ class CodexMcpServer:
         repo_root: str | os.PathLike[str] | None = None,
         analysis_only: bool = False,
         read_only: bool = False,
+        tool_view: str = "all",
     ):
         self.codex = codex
         self._needs_runtime = False
         self.analysis_only = analysis_only
         self.read_only = read_only
+        if tool_view not in {"standard", "all"}:
+            raise ValueError("unknown tool view")
         if read_only and analysis_only:
             raise ValueError("read_only and analysis_only are separate access modes")
         if read_only:
@@ -876,6 +1062,7 @@ class CodexMcpServer:
 
             codex_factory = SavedAnalysisProject
         self._codex_factory = codex_factory
+        self._tool_view = tool_view
         self._project_creator = project_creator or self._default_project_creator
         self.repo_root = Path(repo_root).expanduser().resolve() if repo_root else None
         self.runtime_config: Path | None = None
@@ -979,17 +1166,18 @@ class CodexMcpServer:
         if method == "notifications/initialized":
             return None
         if method == "tools/list":
-            return self._result(
-                request_id,
-                {
-                    "tools": [
-                        t
-                        for t in _TOOLS
-                        if (not self.analysis_only or t["name"] in _ANALYSIS_TOOLS)
-                        and (not self.read_only or t["name"] in _READ_ONLY_TOOLS)
-                    ]
-                },
-            )
+            if self.read_only:
+                visible = _READ_ONLY_TOOLS
+            elif self.analysis_only:
+                visible = _ANALYSIS_TOOLS
+            elif self._tool_view == "standard":
+                visible = _STANDARD_TOOLS
+                if self.project_roots:
+                    visible = visible | _PROJECT_TOOLS
+            else:
+                visible = None
+            tools = [t for t in _TOOLS if visible is None or t["name"] in visible]
+            return self._result(request_id, {"tools": tools})
         if method == "tools/call":
             try:
                 params = message.get("params") or {}
@@ -1029,8 +1217,27 @@ class CodexMcpServer:
             return self._create_project(
                 args.get("workspace_root", ""), args.get("execution_mode", "debug")
             )
+        if name == "phase_restore_unsubmitted_relax_mc":
+            from phase_agent.runtime.codex.relax_mc_adoption import restore_unsubmitted_relax_mc
+
+            self._require_project()
+            return restore_unsubmitted_relax_mc(self.codex.control, **args)
+        if name == "phase_revise_prepared_branch_relax_dtype":
+            from phase_agent.runtime.codex.relax_dtype_revision import revise_prepared_branch_relax_dtype
+
+            self._require_project()
+            return revise_prepared_branch_relax_dtype(self.codex.control, **args)
         if name == "phase_takeover_repo":
             return self._takeover_repo(args.get("repo_root"))
+        if name in {"phase_import_relax_mc_trial", "phase_relax_mc_trials"}:
+            from phase_agent.runtime.codex.relax_mc_trials import import_trial, read_trials
+
+            self._require_project(scientific_runtime=False)
+            if self.runtime_config is None:
+                raise ValueError("project runtime configuration required")
+            if name == "phase_relax_mc_trials":
+                return read_trials(self.runtime_config, **args)
+            return import_trial(self.runtime_config, **args)
         self._require_project(
             scientific_runtime=name
             not in {
@@ -1039,11 +1246,20 @@ class CodexMcpServer:
                 "phase_pending",
                 "phase_memory",
                 "phase_dft_recalculation_review",
+                "phase_finalize_refresh_archive",
                 "phase_repair_refresh_handoff",
                 "phase_prepare_cpu_recovery",
                 "phase_recovery_diagnostic",
             }
         )
+        if name == "phase_replay_formal_relax_mc_trial":
+            from phase_agent.runtime.codex.formal_trial_replay import replay_trial
+
+            return replay_trial(self.codex.control, self.runtime_config, **args)
+        if name == "phase_prepare_formal_relax_mc_trial":
+            from phase_agent.runtime.codex.formal_trial_intake import prepare_candidate
+
+            return prepare_candidate(self.codex.control, self.runtime_config, **args)
         if name == "phase_dft_recalculation_review":
             if set(args) != {"target_ids"}:
                 raise ValueError("invalid_dft_recalculation_review_arguments")
@@ -1064,6 +1280,20 @@ class CodexMcpServer:
                     raise ValueError("batch_id is required")
                 return batch_recovery_diagnostic(
                     self.codex.control.state_path, batch_id, include_details=details
+                )
+            if type(args.get("advance", False)) is not bool:
+                raise ValueError("advance must be boolean")
+            if args.get("advance"):
+                if set(args) - {"advance", "include_details"}:
+                    raise ValueError("advance_requires_separate_repair")
+                return self.codex.advance_round()
+            if {"prepared_dft_plan_id", "prepared_dft_task_count"} & args.keys():
+                from phase_agent.runtime.dft_handoff_repair_control import finalize_registered
+
+                return finalize_registered(
+                    self.codex.control,
+                    args.get("prepared_dft_plan_id"),
+                    args.get("prepared_dft_task_count"),
                 )
             try:
                 result = self.codex.recover()
@@ -1095,6 +1325,12 @@ class CodexMcpServer:
         if name == "phase_hpc_recovery":
             return self.codex.control.hpc_startup_recovery()
         if name == "phase_review_relax_mc_return":
+            if "external_execution" in args:
+                from phase_agent.runtime.codex.external_execution import review
+
+                if set(args) != {"bundle_id", "external_execution"}:
+                    raise ValueError("external_review_requires_separate_request")
+                return review(self.codex.control, args["bundle_id"], **args["external_execution"])
             quarantine = args.get("quarantine", False)
             if not isinstance(quarantine, bool):
                 raise ValueError("quarantine must be boolean")
@@ -1125,6 +1361,13 @@ class CodexMcpServer:
             if set(args) != {"value"}:
                 raise ValueError("invalid_dft_nelm_arguments")
             return self.codex.control.set_project_dft_nelm(args["value"])
+        if name == "phase_bind_model_refresh_threshold":
+            from phase_agent.runtime.codex.refresh_threshold_config import migrate
+
+            result = migrate(self.codex.control, **args)
+            if result["status"] == "bound":
+                self._needs_runtime = True
+            return result
         if name == "phase_reconcile_recovery_refresh_epoch":
             if set(args) != {
                 "model_version",
@@ -1157,6 +1400,10 @@ class CodexMcpServer:
                     **args, runtime_config_path=str(self.runtime_config)
                 )
             return self.codex.control.repair_refresh_handoff(**args)
+        if name == "phase_finalize_refresh_archive":
+            from phase_agent.runtime.codex.finalize_refresh_archive import finalize
+
+            return finalize(self.codex.control, **args)
         if name == "phase_prepare_cpu_recovery":
             if set(args) != {"source_sha256", "spec_sha256", "task_count", "remote_root"}:
                 raise ValueError("invalid_phase_cpu_recovery_arguments")
@@ -1214,6 +1461,10 @@ class CodexMcpServer:
             if set(args) != {"observation"}:
                 raise ValueError("invalid_prepared_unsubmitted_evidence_arguments")
             return self.codex.control.register_prepared_unsubmitted_evidence(args["observation"])
+        if name == "phase_register_external_committee":
+            from phase_agent.runtime.codex.external_committee import register
+
+            return register(self.codex.control, **args)
         if name == "phase_register_same_frame_comparisons":
             if set(args) != {"input_archive", "result_archive"}:
                 raise ValueError("invalid_same_frame_comparison_arguments")
@@ -1384,6 +1635,12 @@ class CodexMcpServer:
         if name == "phase_report":
             return self.codex.control.codex_report(args["plan_id"])
         if name == "phase_plot":
+            if "recovered_evidence" in args:
+                if (set(args) != {"organize_analysis", "recovered_evidence"}
+                        or args["organize_analysis"] is not True
+                        or not isinstance(args["recovered_evidence"], dict)):
+                    raise ValueError("recovery_requires_separate_organization")
+                return self.codex.control.codex_plot(**args)
             organize_dft = args.get("organize_dft", False)
             if not isinstance(organize_dft, bool):
                 raise ValueError("organize_dft must be boolean")
@@ -1723,6 +1980,10 @@ def compact_decision_response(response, plan_id):
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="通过 stdio MCP 暴露项目 Codex 接管入口")
     parser.add_argument("--runtime-config")
+    parser.add_argument(
+        "--tool-view", choices=("standard", "all"), default="standard",
+        help="默认列出常规科研与审阅工具。all 同时列出维护和历史兼容工具，不改变权限。",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--analysis-only",
@@ -1768,6 +2029,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=args.repo_root,
             analysis_only=args.analysis_only,
             read_only=args.read_only,
+            tool_view=args.tool_view,
         )
     for line in sys.stdin:
         if not line.strip():

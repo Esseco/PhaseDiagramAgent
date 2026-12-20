@@ -41,8 +41,8 @@ def prepare_perturbation_inputs(state, ledger, parameters, output_dir):
         or not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
         raise ValueError("perturbation_mh1_binding_invalid")
     digest = digest.lower()
-    # These are passed through to Process_MLIP; the Agent does not implement
-    # perturbation or geometry filtering itself.
+    # Forward the project geometry policy to the layered perturbation adapter.
+
     from phase_agent.tools.workflows.direct_extrapolation_sampling import successful_dft_references
     references = successful_dft_references(state)
     frames_per_parent = parameters.get("frames_per_parent", 36)
@@ -86,7 +86,7 @@ def prepare_perturbation_inputs(state, ledger, parameters, output_dir):
         raise FileExistsError("perturbation_existing_inputs_require_recovery:" + str(target))
     target.parent.mkdir(parents=True, exist_ok=True)
     from ase.io import read, write
-    from Process_MLIP.nepkit_sampling import perturb_layered_oxide_structure
+    from phase_agent.science.mlip.layered_perturbations import perturb_layered_oxide_structure
 
     with tempfile.TemporaryDirectory(prefix=".perturbation-", dir=target.parent) as scratch:
         root = Path(scratch) / "batch"

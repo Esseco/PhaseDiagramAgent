@@ -63,7 +63,55 @@ def active_model_summary(state):
     diagram = active_model_diagram(state)
     if diagram.get("status") != "completed" or not diagram.get("version"):
         return None
-    return {key: diagram[key] for key in ("status", "version", "energy_basis_id") if key in diagram}
+    summary = {
+        key: diagram[key] for key in ("status", "version", "energy_basis_id") if key in diagram
+    }
+    latest = decision_diagram(state)
+    if latest.get("mixed_model_versions") is True and latest.get("version"):
+        summary["stability_comparison"] = _compare_stability(diagram, latest, model)
+    return summary
+
+
+def _compare_stability(active, mixed, model):
+    """Compare the same evaluated records on two hulls without combining energies."""
+
+    def index(diagram):
+        rows = {}
+        for row in diagram.get("entries") or []:
+            key = (row.get("record_id"), row.get("structure_sha256"))
+            if row.get("source_version") == model and all(key):
+                rows[key] = row if key not in rows else None
+        return rows
+
+    latest = index(mixed)
+    compared = changed = 0
+    examples = []
+    for key, row in index(active).items():
+        other = latest.get(key)
+        if not row or not other:
+            continue
+        left, right = row.get("is_stable"), other.get("is_stable")
+        if not isinstance(left, bool) or not isinstance(right, bool):
+            continue
+        compared += 1
+        if left != right:
+            changed += 1
+            if len(examples) < 5:
+                examples.append(
+                    {
+                        "record_id": key[0],
+                        "structure_id": row.get("structure_id"),
+                        "active_stable": left,
+                        "mixed_stable": right,
+                    }
+                )
+    return {
+        "status": "compared" if compared else "no_verified_overlap",
+        "mixed_version": mixed["version"],
+        "compared_records": compared,
+        "changed_records": changed,
+        "examples": examples,
+    }
 
 
 def decision_diagram(state, fallback=None):

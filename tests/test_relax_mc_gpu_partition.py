@@ -15,14 +15,16 @@ def test_two_partitions_balance_296_relax_and_105_mc():
                "task_id": f"m{i}"} for i in range(105)]
     sizes = mod._balanced_batch_sizes({"tasks": tasks, "budget_reservations": reservations},
                                      profiles, {"relax_and_feature": 100, "deep_search": 20})
-    assert sizes == {"relax_and_feature": 74, "deep_search": 18}
-    for stage, total, size in [("relax_and_feature", 296, 74), ("deep_search", 105, 18)]:
+    assert sizes == {"relax_and_feature": 74, "deep_search": 20}
+    for stage, total, size in [("relax_and_feature", 296, 74), ("deep_search", 105, 20)]:
         batches = []
         for start in range(0, total, size):
             profile = mod._wave_gpu_profile(profiles, stage, batches)
             part = profile["slurm_options"]["partition"]
             batches.append({"stage": stage, "gpu_partition": part,
                             "task_ids": list(range(start, min(start + size, total)))})
+        if stage == "deep_search":
+            assert [len(b["task_ids"]) for b in batches] == [20] * 5 + [5]
         counts = [sum(len(b["task_ids"]) for b in batches if b["gpu_partition"] == p)
                   for p in ("v100m3", "v100g32")]
         assert abs(counts[0] - counts[1]) <= size
@@ -54,9 +56,10 @@ def test_partition_choice_counts_unfinished_batches_but_not_previous_waves():
     assert mod._wave_gpu_profile(profiles, "deep_search", existing)["slurm_options"]["partition"] == "v100g32"
 
 
-def test_prepare_wave_writes_balanced_scripts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partitions", [["v100m3"], ["v100m3", "v100g32"]])
+def test_prepare_wave_writes_balanced_scripts(tmp_path, monkeypatch, partitions):
     profiles = {"gpu": {"stages": ["relax_and_feature", "deep_search"],
-                        "partition_pool": ["v100m3", "v100g32"],
+                        "partition_pool": partitions,
                         "slurm_options": {"partition": "v100m3", "gres": "gpu:1"}}}
     tasks = [{"stage": "relax_and_feature", "status": "pending", "task_key": "r",
               "task_id": f"r{i}"} for i in range(296)]
@@ -89,6 +92,6 @@ def test_prepare_wave_writes_balanced_scripts(tmp_path, monkeypatch):
     state, _ = mod.prepare_wave(tmp_path, state, None, manifest)
     batches = state["slurm_batches"]
     assert [len(b["task_ids"]) for b in batches] == [74] * 4
-    assert [b["gpu_partition"] for b in batches] == ["v100m3", "v100g32"] * 2
+    assert [b["gpu_partition"] for b in batches] == partitions * (4 // len(partitions))
     for batch in batches:
         assert f"#SBATCH --partition={batch['gpu_partition']}" in Path(batch["script_path"]).read_text()

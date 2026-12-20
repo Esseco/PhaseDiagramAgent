@@ -129,7 +129,7 @@ def _verified_legacy_refresh_observation(task):
             return None
         from ase.io import read
         from pymatgen.io.ase import AseAtomsAdaptor
-        from Process_AL_MC.MC_sample import _relaxation_input_identity
+        from mlip_kit.layered_mc.engine import _relaxation_input_identity
 
         atoms = read(io.StringIO(initial.decode("utf-8")), format="vasp")
         identity = _relaxation_input_identity(AseAtomsAdaptor.get_structure(atoms))

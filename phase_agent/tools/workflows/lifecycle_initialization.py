@@ -129,6 +129,14 @@ def _initialize_workflow(
             "message": _config_migration_block_message(migration),
         }
     loaded_state = migration["state"]
+    layout = (run_config or {}).get("workspace_layout")
+    if layout:
+        from pathlib import Path
+
+        selected_state = state_path or effective_config["state_path"]
+        if Path(layout["state_path"]).resolve() != Path(selected_state).resolve():
+            raise ValueError("isolated_run_state_path_mismatch")
+        loaded_state["workspace_layout"] = deepcopy(layout)
     if migration["status"] == "deferred_supercell_revision":
         snapshot = {
             "config": deepcopy(loaded_state["confirmed_config"]),

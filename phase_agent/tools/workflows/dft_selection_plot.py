@@ -9,7 +9,7 @@ from pathlib import Path
 def plot_dft_selection(state, record, path):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    from Process_Phasediagram import plot_phase_diagram
+    from mat_core.struct.phasediagram import plot_phase_diagram
     from phase_agent.analysis.phase.endpoint_reference import endpoint_relative_energies
 
     from phase_agent.evidence.model_diagram_scope import selection_diagram

@@ -5,11 +5,14 @@ import json
 import re
 import shlex
 from pathlib import Path
+from phase_agent.tools.remote.integrity import file_checksum
 from phase_agent.tools.remote.transfer_bundle import create_bundle, input_files
 from phase_agent.tools.remote.write_unix_shell_script import write_unix_shell_script
 
 DRIVER = (
-    Path(__file__).with_name("environment_preflight.py").read_text(encoding="utf-8")
+    Path(__file__).parents[1].joinpath("slurm/hpc_policy.py").read_text(encoding="utf-8")
+    + "\n"
+    + Path(__file__).with_name("environment_preflight.py").read_text(encoding="utf-8")
     + "\n"
     + Path(__file__).with_name("submission_dispatcher.py").read_text(encoding="utf-8")
 )
@@ -36,9 +39,13 @@ def dispatcher_gpu_directive(first_script):
                 kind = ":".join(parts[:-1])
                 return "#SBATCH --gres=gpu:" + (kind + ":" if kind else "") + "1"
     # This project's configured queue has an explicit minimum-one-GPU policy.
-    if re.search(r"--partition(?:=|\s+)v100m3(?:\s|$)", first_script):
+    if re.search(r"(?:--partition(?:=|\s+)|-p\s*)v100(?:m3|g32)(?:,|\s|$)", first_script):
         return "#SBATCH --gres=gpu:1"
     return ""
+
+
+def dft_dispatch_command(archive):
+    return "sbatch submit_all.sh confirm-dft-" + file_checksum(archive)[:24]
 
 
 def write_dispatch_entry(folder, first_script):
@@ -47,24 +54,33 @@ def write_dispatch_entry(folder, first_script):
     script = folder / "submit_all.sh"
     dispatcher = folder / "dispatch_tasks.py"
     dispatcher.write_text(DRIVER, encoding="utf-8", newline="\n")
-    partition = next(
-        (line for line in first_script.splitlines() if line.startswith("#SBATCH --partition")),
-        "",
+    queue = re.search(
+        r"(?m)^#SBATCH[ \t]+(?:--partition(?:=|[ \t]+)|-p[ \t]*)([A-Za-z0-9_,.-]+)",
+        first_script,
     )
+    partition = "#SBATCH --partition=" + queue[1] if queue else ""
     gpu = dispatcher_gpu_directive(first_script)
     activation = "\n".join(
         line
         for line in first_script.splitlines()
-        if (line.startswith("source ") and "activate" in line) or line.startswith("conda activate ")
+        if (line.startswith("source ") and ("activate" in line or "conda.sh" in line))
+        or line.startswith("conda activate ")
     )
+    # BJ's bare python3 is 3.6.8. The portable dispatcher requires Python >= 3.10.
+    if not activation and queue and set(queue[1].split(",")) <= {"v100m3", "v100g32", "p1"}:
+        activation = (
+            "source /data/app/anaconda3/2024.10-1/etc/profile.d/conda.sh\n"
+            "conda activate /data/home/lichaoyue/.conda/envs/mace"
+        )
     write_unix_shell_script(
         script,
         "#!/usr/bin/env bash\n#SBATCH --job-name=phase-dispatch\n#SBATCH -N 1\n#SBATCH -n 1\n#SBATCH --mem=2G\n#SBATCH --time=02:00:00\n#SBATCH --output=dispatch-%j.out\n#SBATCH --error=dispatch-%j.err\n"
         + (partition + "\n" if partition else "")
         + (gpu + "\n" if gpu else "")
         + 'set -euo pipefail\n: "${SLURM_JOB_ID:?Use sbatch submit_all.sh}"\ncd -- "${SLURM_SUBMIT_DIR:?Missing Slurm submit directory}"\n'
-        + (activation + "\n" if activation else "")
-        + 'python3 dispatch_tasks.py "$PWD"\n',
+        + 'confirmation="${1:-}"\nset --\n'
+        + ("set +u\n" + activation + "\n" if activation else "")
+        + 'python3 dispatch_tasks.py "$PWD" "$confirmation"\n',
     )
     return script, dispatcher
 
@@ -116,6 +132,7 @@ def prepare_handoff(
     afterany=None,
     extra_result_roots=None,
     publish_on_success=None,
+    requires_dft_confirmation=False,
 ):
     """Build a portable dispatch package without changing scientific inputs."""
     import tempfile
@@ -161,6 +178,14 @@ def prepare_handoff(
             source.relative_to(directory)
             if not source.is_file():
                 raise FileNotFoundError(source)
+    # Also cover direct packaging calls that have no project state.
+    if not requires_dft_confirmation:
+        from phase_agent.evidence.dft_round_status import DFT_STAGES
+        requires_dft_confirmation = any(
+            source.name == "task.json"
+            and json.loads(source.read_text(encoding="utf-8")).get("stage") in DFT_STAGES
+            for source in files
+        )
     with tempfile.TemporaryDirectory(prefix="phase-handoff-") as temp:
         portable = Path(temp)
         for source in files:
@@ -172,6 +197,8 @@ def prepare_handoff(
             portable / "_round_transfer.py",
         )
         plan = {"schema": 1, "scripts": scripts}
+        if requires_dft_confirmation:
+            plan["requires_dft_confirmation"] = True
         if afterany:
             plan["afterany"] = afterany
         (portable / "submission_plan.json").write_text(json.dumps(plan), encoding="utf-8")
@@ -230,8 +257,6 @@ def prepare_handoff(
         identity = hashlib.sha256()
         for source in sorted(portable_files):
             identity.update(source.relative_to(portable).as_posix().encode())
-            from phase_agent.tools.remote.integrity import file_checksum
-
             identity.update(bytes.fromhex(file_checksum(source)))
         key = identity.hexdigest()[:16]
         base = next((p for p in directory.parents if p.name == "submissions"), directory.parent)
@@ -259,6 +284,7 @@ def prepare_handoff(
     from phase_agent.tools.remote.input_validation import validate_handoff, verification_summary
 
     verification = verification_summary(validate_handoff(folder))
+    command = dft_dispatch_command(archive) if requires_dft_confirmation else "sbatch submit_all.sh"
     paired = folder.name.endswith("_input")
     destination = (
         folder.with_name(folder.name[:-6] + "_output") if paired else directory / "return-results"
@@ -268,7 +294,8 @@ def prepare_handoff(
         "folder": str(folder),
         "upload_archive": str(archive),
         "submit_script": str(script),
-        "command": "sbatch submit_all.sh",
+        "command": command,
+        "requires_dft_confirmation": requires_dft_confirmation,
         "dispatcher": str(dispatcher),
         "results_directory": str(directory / "results"),
         "return_directory": str(destination.resolve()),
@@ -353,6 +380,11 @@ def prepare_batch_handoff(state, batch):
     options = {"afterany": afterany, "extra_result_roots": extra_roots}
     if only_success:
         options["publish_on_success"] = only_success
+    from phase_agent.evidence.dft_round_status import is_dft_batch
+
+    if any(is_dft_batch(row, (tasks.get(tid, {}) for tid in row.get("task_ids", [])))
+           for row in selected):
+        options["requires_dft_confirmation"] = True
     handoff = prepare_handoff(directory, scripts, **options)
     if handoff:
         handoff["batch_ids"] = ids

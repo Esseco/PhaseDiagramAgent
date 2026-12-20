@@ -140,8 +140,19 @@ def test_explicit_training_transition_activates_then_waits_for_refresh(tmp_path)
             }
         )
     )
+    pending = {"task_id": "pending", "status": "running"}
+    paused, _ = advance_training_handoffs({**updated, "tasks": [pending]}, settings)
+    assert paused["active_model_version"] == "base" and paused["tasks"] == [pending]
+    candidate_version = next(iter(paused["candidate_models"]))
+    from phase_agent.tools.local.review_candidate_command import review_candidate_command
+
+    rejected = review_candidate_command(f"拒绝候选 {candidate_version} 原因：保留旧模型", paused)["state"]
+    rejected["tasks"] = []
+    replayed, waits = advance_training_handoffs(rejected, settings)
+    assert waits == [] and replayed["active_model_version"] == "base"
+    assert replayed["candidate_models"][candidate_version]["status"] == "user_rejected"
     updated, waits = advance_training_handoffs(updated, settings)
-    candidate_version = next(iter(updated["candidate_models"]))
+    assert next(iter(updated["candidate_models"])) == candidate_version
     assert waits == []
     assert updated["active_model_version"] == candidate_version
     assert updated["remote_finetune_jobs"]["j"]["activated"] is True

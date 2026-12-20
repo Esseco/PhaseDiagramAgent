@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import state_storage
+
 
 def save_codex_report(state_path, result):
     """Write the Agent's normal proposal artifacts and interaction Markdown."""
@@ -9,10 +11,7 @@ def save_codex_report(state_path, result):
     from phase_agent.runtime.workflow_reply_presentation import format_workflow_reply
 
     state = result.get("state") or {}
-    config = state.get("confirmed_config") or {}
-    root = (state.get("workspace_layout") or {}).get("workspace_root") or (
-        config.get("storage") or (config.get("config") or {}).get("storage") or {}
-    ).get("workspace_root")
+    root = state_storage(state).get("workspace_root")
     if not root:
         raise ValueError("report_requires_project_workspace_root")
     root = Path(root).resolve()

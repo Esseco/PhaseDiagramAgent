@@ -39,14 +39,10 @@ def build_proposal_graph():
         )
 
     def expert_route(state):
-        roles = state["consultation"]["consult"]
-        return (
-            "exploration"
-            if "exploration" in roles
-            else "reliability"
-            if "reliability" in roles
-            else "coordinated_proposal"
-        )
+        pending = set(state["consultation"]["consult"]) - {row["role"] for row in state["advice"]}
+        if "exploration" in pending:
+            return "exploration"
+        return "reliability" if "reliability" in pending else "coordinated_proposal"
 
     graph.add_edge(START, "prepare_evidence")
     graph.add_conditional_edges(
@@ -59,15 +55,11 @@ def build_proposal_graph():
         "consultation_plan", expert_route, ["exploration", "reliability", "coordinated_proposal"]
     )
     graph.add_conditional_edges(
-        "exploration",
-        lambda s: (
-            "reliability"
-            if "reliability" in s["consultation"]["consult"]
-            else "coordinated_proposal"
-        ),
-        ["reliability", "coordinated_proposal"],
+        "exploration", expert_route, ["reliability", "coordinated_proposal"]
     )
-    graph.add_edge("reliability", "coordinated_proposal")
+    graph.add_conditional_edges(
+        "reliability", expert_route, ["exploration", "coordinated_proposal"]
+    )
     graph.add_edge("coordinated_proposal", "validate_proposal")
     graph.add_edge("validate_proposal", END)
     return graph.compile(checkpointer=False, name="scientific_decision_team")

@@ -80,7 +80,16 @@ def test_saved_delivery_repair_unblocks_old_checkpoint_idempotently():
     assert settle_saved_training_inputs(updated) == updated
 
 
-@pytest.mark.parametrize("bad", ["unbound", "cost", "unknown", "reconciliation"])
+@pytest.mark.parametrize("status", ["reserved", "submitted", "running", "unknown"])
+def test_zero_cost_is_not_a_receipt_for_unverified_training(tmp_path, status):
+    from phase_agent.graphs.project.runner import _business_state_is_clean_for_stale_checkpoint
+
+    state, _, _ = delivered()
+    state["budget_reservations"]["prepare"]["status"] = status
+    assert not _business_state_is_clean_for_stale_checkpoint(tmp_path / "state.json", state=state)
+
+
+@pytest.mark.parametrize("bad", ["unbound", "no_fingerprint", "cost", "unknown", "reconciliation"])
 def test_input_settlement_keeps_unproven_or_scientific_reservations(bad):
     from phase_agent.tools.workflows.training_input_settlement import settle_saved_training_inputs
 
@@ -90,6 +99,9 @@ def test_input_settlement_keeps_unproven_or_scientific_reservations(bad):
     ]
     if bad == "unbound":
         execution["result"]["handoffs"] = [{"folder": "other", "import_directory": "job"}]
+    elif bad == "no_fingerprint":
+        # Both sides share this handoff. Two absent fingerprints prove nothing.
+        execution["result"]["handoffs"][0].pop("package_fingerprint")
     elif bad == "cost":
         state["budget_reservations"]["prepare"]["reserved_cost"] = 1
     elif bad == "unknown":

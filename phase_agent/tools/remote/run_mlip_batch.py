@@ -69,6 +69,7 @@ def run_mlip_batch(manifest_path="manifest.json", *, executor=None):
 def _reuse_calculators():
     import inspect
 
+    from mlip_kit.md import calculators
     from phase_agent.science.mlip import model_interface
 
     original = model_interface.create_calculator
@@ -80,34 +81,26 @@ def _reuse_calculators():
             cache[key] = original(model, model_path=model_path)
         return cache[key]
 
-    try:
-        from Process_MLIP import calculators
-    except ModuleNotFoundError as error:
-        if error.name != "Process_MLIP":
-            raise
-        calculators = None
-    if calculators is not None:
-        mace_factory = calculators.create_mace_calculator
-        signature = inspect.signature(mace_factory)
-        mace_cache = {}
+    mace_factory = calculators.create_mace_calculator
+    signature = inspect.signature(mace_factory)
+    mace_cache = {}
 
-        def cached_mace(*args, **kwargs):
-            bound = signature.bind(*args, **kwargs)
-            bound.apply_defaults()
-            bound.arguments["model_path"] = str(bound.arguments["model_path"])
-            key = json.dumps(bound.arguments, sort_keys=True, default=str)
-            if key not in mace_cache:
-                mace_cache[key] = mace_factory(*bound.args, **bound.kwargs)
-            return mace_cache[key]
+    def cached_mace(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        bound.arguments["model_path"] = str(Path(bound.arguments["model_path"]))
+        key = json.dumps(bound.arguments, sort_keys=True, default=str)
+        if key not in mace_cache:
+            mace_cache[key] = mace_factory(*bound.args, **bound.kwargs)
+        return mace_cache[key]
 
-        calculators.create_mace_calculator = cached_mace
+    calculators.create_mace_calculator = cached_mace
     model_interface.create_calculator = cached
     try:
         yield
     finally:
         model_interface.create_calculator = original
-        if calculators is not None:
-            calculators.create_mace_calculator = mace_factory
+        calculators.create_mace_calculator = mace_factory
 
 
 def run_slurm_predict_batch(manifest_path, executor):
@@ -124,7 +117,9 @@ def run_slurm_predict_batch(manifest_path, executor):
     return failures
 
 
-def _run_mlip_batch(manifest_path="manifest.json", *, executor=None, inprocess=None):
+def _run_mlip_batch(
+    manifest_path="manifest.json", *, executor=None, inprocess=None, archive_results=True
+):
     manifest = Path(manifest_path).resolve()
     entries = json.loads(manifest.read_text(encoding="utf-8"))
     batch = manifest.parent
@@ -225,7 +220,9 @@ def _run_mlip_batch(manifest_path="manifest.json", *, executor=None, inprocess=N
         print(f"批次统计未保存（计算结果保持不变）: {error}", file=sys.stderr)
     from phase_agent.tools.remote.transfer_bundle import result_bundle
 
-    result_bundle(results_directory, exported, batch_id)
+    # An in-allocation controller already owns the archive lock and publishes the whole wave.
+    if archive_results:
+        result_bundle(results_directory, exported, batch_id)
     return failures
 
 

@@ -10,8 +10,8 @@
 | 对话 | graphs/dialogue/graph.py | 读取项目、上下文、语义决策、配置、审阅、科研调用与展示 |
 | 科研主图 | graphs/project/graph.py | initialize → observe → wait → analyze → react → finalize |
 | 专家咨询 | graphs/decision_team/graph.py | 不可变证据、按需 Exploration/Reliability、Strategic 最终提案 |
-| 唯一动作 | graphs/actions/graph.py | 提案、Simulation 规划、授权、验证、一次工具调用、检查及审计 |
-| 恢复子图 | graphs/recovery/ | 已有批次、执行核对、方向审阅和训练交接 |
+| 单次动作 | graphs/actions/graph.py | 提案与预检、按需规划、审批、执行前复核、一次工具调用和审计 |
+| 恢复 | graphs/recovery/ | 连接批次等待、方向审阅和训练交接的检查点。结果核验与结算由业务函数完成 |
 
 [编译图](flow.md) 直接由 graph_overview.render_overview 生成，测试检查文档与实际拓扑一致。[四 Agent](four-agents.md) 定义角色与权限；具体函数仍在 tools/science/analysis，不为展示另建调度器。
 
@@ -25,17 +25,17 @@
 
 项目主图将分离后的大列表封装为只读检查点字段。在同一次持久化调用内，待处理写入与常规检查点可复用同一字段的内容引用。保存器只保留最多 16 个弱引用，并在 SQLite 写事务中核对此数据仍存在；回滚后缺失则重新编码。恢复解码仍检查内容摘要，业务节点取得独立可变副本。已有磁盘格式及子图启动通道的内联格式保持兼容。
 
-持久项目节点名及线程身份保留。旧 bounded_action_graph 追踪名称表示单次动作，不是多步执行循环。每次科学调用 max_steps=1；等待、拒绝与问答不创建科学任务。一次获批封装内部的计算范围仍受原模块契约限制，不批准额外科学路线。
+项目主图保留线程和持久节点身份。`bounded_action_graph` 每次只推进一个科学动作（`max_steps=1`）。问答、等待、预检退回均不创建计算任务。一项获批封装中的子任务仍受原计划约束。
 
 <a id="doc-execution_policy"></a>
 
 ## 提案、授权与唯一执行链
 
-Action 使用原 tool/action_type/operation/parameters 契约。scientific_operations 描述科学操作，create_tool_registry 注册工具；最终动作先归一化和验证，再通过 execute_tool_action 派发。专家只能输出建议，Simulation 是执行角色，Strategic 不能直接调用计算。
+`policies/branch_conditions.py` 提供阶段条件，供操作列表、草案预检和执行复核共用。`select_dft_candidates` 需要满足首次搜索及当前轮次的前置条件。`update_mlip` 以 `parameters.action` 区分训练、激活和拒绝候选。训练回传待审期间禁止重复训练，激活还需核对候选、回传来源、验证证据和在途任务。
 
-Simulation 计划在审批前冻结，包含前置检查、一次注册工具调用和结果验证；失败诊断只引用实际观察，不能自行重试或改变参数。批准复用冻结动作，不再次请求模型；非法修改不消耗原审批。旧未携带新计划的冻结方案保留历史契约。
+`review_blocker` 在排入审批前检查动作、方向、环境与训练授权。固定协议由程序预检，其余执行计划由 Simulation 在审批前冻结。批准后复用冻结动作，执行前按当前证据复核，经 `execute_tool_action` 派发。诊断不触发重试。旧冻结方案沿用原契约。
 
-普通人工动作走原执行审批；重大决策、严重冲突、敏感操作及配置高成本风险按需先审阅方向。接受方向不等于批准执行。自动授权仅来自已确认 workflow.auto_approved_operations（默认空列表），运行时覆盖、模型及记忆不能授予权限。dry-run 不执行工具；replay 仍检查身份、版本与回执，不重放副作用。
+用户已指定范围的固定输入及单一候选激活可直接进入执行审批。重大决策、严重冲突、新增范围和高成本风险仍须审阅方向。策略授权只来自已确认的 `workflow.auto_approved_operations`，默认列表为空。`dry-run` 不执行工具，`replay` 校验身份、版本和回执。
 
 <a id="doc-native_approval_recovery"></a>
 
@@ -43,9 +43,9 @@ Simulation 计划在审批前冻结，包含前置检查、一次注册工具调
 
 项目主图在 wait_for_project_input 使用原生 interrupt，reconcile 信号以新事实恢复。无检查点的动作图不直接 interrupt；其待审方案复用外层持久审批、身份和数据库。
 
-训练交接拥有独立 SQLite 检查点与线程；manifest、验证回传、缺配置及激活审核可暂停。恢复时重新读取当前状态和产物，不把旧检查点当作事实权威。参数、配置、模型或证据改变时旧方案需重新审阅，已有完成任务保留。
+`tools/local/training_handoff.py` 共用同一套回传校验与候选登记。没有持久化路径时直接执行 Python 函数。持久化路径在 `collect_training_results` 读取本轮证据，`persist_training_transition` 记录转换，沿用清单、验证、激活和配置修复四个等待节点。恢复时重新读取项目状态和产物。精简检查点中的大列表时，激活检查仍保留在途任务。
 
-审批与执行持久层记录原动作、配置/模型绑定、领取与返回证据。异常不能证明没有副作用；响应不确定时先核对回执和已登记任务，不重复执行、不删除收据解除保护。行政核对仍需精确身份与人工审核，不创建科学任务。并发写入共用项目生命周期锁。
+审批、派发和回传共用项目生命周期锁。只有请求、动作、最新终态检查点和唯一拒绝事件匹配且没有任何执行证据时，才允许按未执行处理。回执缺失或冲突时先核对原任务，禁止重放。旧记录的人工核对见 [Codex 协作指南](../guides/codex-team.md#提案校验失败的零执行核销)。
 
 <a id="doc-batch_recovery_and_trace"></a>
 
@@ -53,12 +53,12 @@ Simulation 计划在审批前冻结，包含前置检查、一次注册工具调
 
 observe 内依次 collect_and_reconcile、batch_recovery、training_lifecycle、edge_direction_review、scientific_feedback；这些阶段先核对已登记结果，再进入等待判断和本轮分析。准备成功、上传、提交、运行和科学结果验收是不同状态。
 
-回收验证批次/任务、来源模型、参数、校验和和结果完整性。失败或缺文件保持可解释等待，不重算已完成结果；行政结果接纳及输入恢复复用现有入口。node_trace、progress_events 只提供观测，不授予权限，也不替代结果校验。
+`batch_stage_reports` 直接汇总各阶段，`audit_execution` 核对中断回执。已校验的分批结果、外部计算与试算回放通过 `reconcile_verified_batch` 对账。控制器失败保留原状态，成功任务按各自的回执和质量入账。只有同一模型、配置、结构、分支和阶段的成功补跑才能解除原失败对首轮完成的阻塞。重复回收不再扣费。
 
-同消息完成答复可重送，但科学动作不得重放。未结清执行、预算预留或审批歧义仍阻止新动作。历史检查点的隔离和路由继续由唯一 project runner 负责，不建立平行恢复器。
+外部训练标签须单独预览与确认，只有验证通过的 FT 训练帧进入累计账本，不计作新增 DFT 或独立收敛证据。独立测试帧和外部验证、测试帧按编号或几何隔离。外部刷新需要原结构对应关系、模型和力证据，并通过 `advance_refresh`。追踪事件和检查点均不能替代科学验收。
 
 ## 维护与验证
 
 图连线在 graph.py，业务适配在 nodes.py，科学逻辑放原业务包。更改持久节点名、线程或副作用协议前须检查历史恢复测试。入口和操作见 [开发指南](development.md)、[恢复](../guides/recovery.md)、[训练](../guides/training.md)、[Codex](../guides/codex-team.md)。
 
-运行 py1 中 test_graph_overview、test_application_layout、单动作/原生审批、生命周期与训练跨进程测试；真实 API/HPC 需要独立验证。源码维护不自动重启服务。
+在 py1 下检查 `test_graph_overview`、`test_native_training_graph`、`test_codex_submission_rejection`、`test_external_execution`、`test_external_refresh` 及 `tests/integration/test_two_epoch_handoff.py`。两轮测试使用合成分支和模拟计算回传。真实 API 与 HPC 需要单独验证。

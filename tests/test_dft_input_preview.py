@@ -68,6 +68,56 @@ def test_concrete_plan_has_nonzero_cost(tmp_path):
     assert error is None and preview["task_count"] == 1 and preview["relative_cost"] > 0
 
 
+def test_validated_replacement_reduces_actual_dft_preview_to_zero(tmp_path):
+    config = {"qbc": default_dft_decision_config(), "dft": {"selection": {"max_relax_fraction": 1}}}
+    state = {"confirmed_config_version": "v", "qbc_candidates": [candidate("s")]}
+    add_monitor_evidence(state, tmp_path)
+    action = {"parameters": {"decisions": [{"candidate_id": "s", "action": "DFT_SINGLE_POINT"}],
+                              "history_replacements": {"matches": [{"candidate_id": "s", "history_record_id": "B"}]}}}
+    preview, error = preview_dft_inputs(action, state, config)
+    assert error is None and preview["task_count"] == 0 and preview["relative_cost"] == 0
+
+
+def test_mixed_selection_previews_only_unmatched_dft(tmp_path):
+    config = {
+        "qbc": default_dft_decision_config(),
+        "history_dft": {"enabled": True},
+    }
+    state = {"confirmed_config_version": "v", "qbc_candidates": [candidate("reuse"), candidate("new")]}
+    add_monitor_evidence(state, tmp_path)
+    action = {"parameters": {
+        "decisions": [{"candidate_id": cid, "action": "DFT_SINGLE_POINT"} for cid in ("reuse", "new")],
+        "history_replacements": {"matches": [{"candidate_id": "reuse", "history_record_id": "B"}]},
+    }}
+    preview, error = preview_dft_inputs(action, state, config)
+    assert error is None and preview["candidate_ids"] == ["new"]
+    assert preview["single_point_count"] == 1 and preview["relative_cost"] > 0
+
+
+def test_history_only_preview_records_unmatched_high_uncertainty_as_gap(tmp_path):
+    from phase_agent.tools.workflows.preview_dft_inputs import stale_dft_preview
+
+    config = {
+        "history_dft": {"enabled": True},
+        "qbc": {**default_dft_decision_config(), "extreme_uncertainty": {"energy_std": 0.01}},
+        "budgets": {"stage_limits": {
+            "dft_single_point": {"max_tasks": 0}, "dft_relax": {"max_tasks": 0},
+        }},
+    }
+    row = {**candidate("s"), "qbc": {"energy_std": 0.4}}
+    state = {"confirmed_config_version": "v", "qbc_candidates": [row]}
+    add_monitor_evidence(state, tmp_path)
+    action = {
+        "tool": "select_dft_candidates",
+        "parameters": {"decisions": [{"candidate_id": "s", "action": "DFT_SINGLE_POINT"}]},
+    }
+    preview, error = preview_dft_inputs(action, state, config)
+    assert error is None and preview["history_coverage_gaps"] == ["s"]
+    assert preview["total_input_task_count"] == preview["relative_cost"] == 0
+    action["parameters"].update(dft_selection_preview=preview, prepare_inputs_after_approval=True)
+    assert not stale_dft_preview({"raw_action": action})
+
+
 def test_chat_names_input_generation(tmp_path):
     state = {
         "workspace_layout": {"workspace_root": str(tmp_path)},

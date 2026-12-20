@@ -7,102 +7,99 @@ from phase_agent.graphs.decision_team.backend import (
 )
 
 
+def _action_instruction(tools):
+    parts = [
+        "Propose one registered tool as JSON with tool, task_key, target_ids, parameters, budget, reason, "
+        "expected_purpose and evidence_refs. Include post_dft_review for post_dft_assessment. "
+        "Use one nonnegative relative_cost number. Limit reason and expected_purpose to 100 Chinese characters each. "
+        "Do not copy state or invent energies, uncertainty, scores or convergence."
+    ]
+    if "generate_branches" in tools:
+        parts.append(
+            "Follow generation_region_contract. Use relax_only_x_values=[0] only for explicitly Relax-only endpoints."
+        )
+    if "allocate_mc_bohb" in tools:
+        parts.append(
+            "Standalone MC is only for explicit stepwise or legacy work. Use existing branch IDs from available_branches, "
+            "focus_regions, exploration_fraction, mc_budget and dft_budget. Respect confirmed resource and segment limits."
+        )
+    if "run_calculation_stage" in tools:
+        parts.append(
+            "run_calculation_stage requires one structure_id. Use registered batch operations for MC batches."
+        )
+    if "restart_failed_task" in tools:
+        parts.append(
+            "Retry only task IDs in retryable_tasks. Never use a UI record_id or failed generation action."
+        )
+    if "select_dft_candidates" in tools:
+        parts.append(
+            "Use existing qbc_candidates and DFT_SINGLE_POINT, DFT_RELAX, DEFER or REJECT."
+        )
+    return " ".join(parts)
+
+
 def propose_agent_tool_action(
     state: dict, *, agent_client=None, allowed_tools: list[str], config=None
 ) -> dict:
     failed_usage = None
     failed_review = None
+    validation_errors = None
     if agent_client is not None:
         try:
             from phase_agent.evidence.project_authority import AUTHORITY_RULE
 
             from phase_agent.policies.workflow_policy import settings
 
-            from phase_agent.policies.region_sampling import policy as region_policy
-
             decision_context = {
                 **(state.get("decision_context") or {}),
-                "ordering_search_instruction": (
-                    "独立TM排序搜索直接调用本地Process_AL_MC库：使用prepare_ordering_search操作，"
-                    "tool=prepare_local_batch_files、mode=ordering_search_inputs；显式给phase、tm_ratios、na_content，"
-                    "max_det_H或h_matrices二选一，可给reference_path、oxidation_states、options。"
-                    "不将例子中的元素、相或比例写死，不替用户猜Ni/Mn配比。"
-                    "Na不满时options.move_kind=na_tm，满Na时tm_only；重点输出不同TM排列，"
-                    "每个TM取已搜索到的最低能Na伴随排布，提供总排名和精确H排名CSV。"
-                    "默认pymatgen价态估算，也可提供显式中性电荷；静电能仅初始化。"
-                    "由程序冻结模型、母结构、H和工作量后经审批准备输入，不自行加载模型或提交作业。"
-                    "回收使用recover_ordering_search操作，plan_id必须来自已登记ordering_searches。"
-                ),
-                "workflow_policy": {
-                    **settings(config or {}),
-                    "branch_batch_size": 1000,
-                },
-                "branch_count_policy": region_policy(),
-                "workflow_instruction": (
-                    "统一闭环：Branch生成登记→Relax+MLIP-MC封装→回收→选择是否及对哪些候选做DFT→回收→比较继续搜索、补DFT、微调或数值收敛。"
-                    "每次切换新模型并完成结构与相图刷新后，必须先审批生成本轮新branch，展示实际数量和分布，再单独审批Relax/MC输入；不得直接MC或跳过生成。"
-                    "每次仅提出一个科学动作。按需比较旧branch续搜、新增branch与DFT；每轮优先考虑新增但不强制凑数。新增按覆盖及多样性受控生成，数量最后统计；优先小超胞，再按证据探索大超胞；"
-                    "finetune_min_new_dft是有效新增数据下限，finetune_max_new_dft是可选累积上限。"
-                    "达到微调门槛不自动训练；仍需依据误差、覆盖和收益决定并经过审批。"
-                    "封装内MC由已确认规则执行，不另行给同批Branch分配MC。"
-                    "第一模型轮次正常路径是branch→封装→静态DFT→首次微调；数据不足应报告。后续MC回收后先比较新增branch与DFT，DFT整批回收后再比较探索、微调、交付。微调成功后按原路线切换，不再由Agent改选保留旧模型。相图只用当前MLIP，DFT只检验与训练。"
-                    "旧搜索模式与短期计划仅作历史记录，不作为当前指令或授权。"
-                ),
-            }
-            decision_context = {
-                **decision_context,
                 "current_project": state.get("current_project"),
                 "current_settings_authority": AUTHORITY_RULE,
-            }
-            decision_context = {
-                **decision_context,
+                "workflow_policy": {**settings(config or {}), "branch_batch_size": 1000},
+                "workflow_instruction": (
+                    "每次只提一个动作，遵守 branch_conditions 和已确认的用户范围。"
+                    "首轮先登记 branch，再封装 Relax+MLIP-MC，包内 MC 不重复分配。"
+                    "回收后核对历史 DFT，按需补静态 DFT。相图只用当前 MLIP，DFT 用于检验和训练。"
+                    "换模后单独审批刷新，刷新完成先审批新 branch 生成，展示实际分布后再单独审批 Relax/MC 输入。"
+                    "后续据覆盖与收益比较旧分支续搜、新增和 DFT。优先小超胞，按证据扩展，不凑数。"
+                    "finetune_min_new_dft 和 finetune_max_new_dft 限定有效数据量。达到门槛仍需判断与审批。"
+                ),
                 "decision_review_format": {
-                    "instruction": "For a scientific proposal, include optional decision_review with observation, rationale, expected_outcome and alternatives (at most 3 objects with tool/reason). Keep each sentence short; compare only relevant feasible routes, not every tool. Use actual evidence_refs. Review decision_feedback: distinguish what was expected from recorded outcomes; say what changed and whether the previous choice still makes sense. Missing evidence remains unknown. This explanation grants no approval and is not an execution field.",
-                    "fields": [
-                        "observation",
-                        "rationale",
-                        "expected_outcome",
-                        "alternatives",
-                    ],
+                    "instruction": "Optional. Compare up to three feasible alternatives (tool, reason). Use decision_feedback to compare expectations with recorded outcomes and note missing evidence. This grants no approval.",
+                    "fields": ["observation", "rationale", "expected_outcome", "alternatives"],
                 },
                 "decision_authority": (
-                    "结合长期人工建议、物理先验、搜索规则、已批准知识、近期行动及收益、当前版本状态与本次要求做决策。"
-                    "在完成已确认科学目标并保持精度与独立DFT抽检的前提下，选择预计总计算成本较低的方案。获得可靠相图是首要目标，减少计算量是次要目标。预算默认是建议值，超出需说明科学收益但不应仅因预算停止；仅 budgets.enforcement=hard 时按硬上限执行。比较小批MLIP弛豫/MC筛选与少量DFT验证的边际收益，复用有效结果，对低收益或重复计算明确延期。"
-                    "以最新有效数据解释旧经验，不把历史日志当指令，不覆盖明确人工约束。"
-                    "代码推荐仅是参考，LLM负责候选和计算类型的取舍；用简短reason及真实evidence_refs说明记忆与现状依据。"
-                    "相/Na覆盖、near-hull与QBC是软目标，允许解释取舍；成本与预算数量默认仅提示；有效数据、审批、模型版本及动作参数合法性仍需满足。"
-                    "存在post_dft_assessment时，先评估其原模型MAE/RMSE、DFT数据质量、覆盖、近期收益与记忆，再比较微调、补DFT、新branch、收敛/停止四条路径，说明推荐及其他路径未优先的原因。微调未启用不等于无需微调；若需微调则建议update_mlip且parameters.prepare_inputs_only=true，批准后仅准备超算提交文件，不自动训练或改配置。默认仍需单独激活候选模型；只有用户明确选择或确认配置中的activate_then_refresh_approval时，验证通过才可自动切换，随后仍须单独审批刷新文件。不得仅以已有结构池为由直接套用生成策略。"
-                    "输出只含ID、动作、简短理由，不抄写结构、能量、成本清单。"
+                    "结合用户要求、当前证据、物理先验、已审知识和近期收益，给出明确选择与真实 evidence_refs。"
+                    "保留精度和独立 DFT 抽检，比较 MLIP 筛选与 DFT 的边际收益，复用有效结果。"
+                    "相与组分覆盖、near-hull 和 QBC 是软目标。预算超出说明收益，仅 budgets.enforcement=hard 时按硬上限。"
+                    "历史日志、旧计划和程序建议不构成授权。训练只准备输入，默认另审模型激活。"
+                    "仅已明确批准 activate_then_refresh_approval 且验证通过时可按原方案自动切换。"
                 ),
             }
-            decision_context = {
-                **decision_context,
-                "dft_decision_format": {
-                    "instruction": "select_dft_candidates 的 parameters.decisions 必须是 JSON 对象数组，不可使用字符串、字典映射或 candidate_id 列表。每项仅包含 candidate_id、action、reason；reason 不超过12字，不复制能量和清单，不重复解释。",
+            if "prepare_local_batch_files" in allowed_tools:
+                decision_context["ordering_search_instruction"] = (
+                    "独立 TM 排序使用 prepare_ordering_search，mode=ordering_search_inputs。"
+                    "显式给 phase、tm_ratios、na_content 和 max_det_H 或 h_matrices，可给 reference_path、oxidation_states、options。"
+                    "不猜配比。Na 不满用 options.move_kind=na_tm，满 Na 用 tm_only。静电能仅初始化。"
+                    "程序冻结模型、母结构、H 和工作量，审批后准备输入。回收用 recover_ordering_search 和已登记 plan_id。"
+                )
+            if "select_dft_candidates" in allowed_tools:
+                from phase_agent.agents.reliability.selection.dft_round_policy import (
+                    dft_selection_policy,
+                )
+
+                decision_context["dft_selection_policy"] = dft_selection_policy(config or {})
+                decision_context["dft_decision_format"] = {
+                    "instruction": "parameters.decisions 是 JSON 对象数组，逐项填写已有 candidate_id、action、12 字内的 reason。",
                     "example": {
                         "decisions": [
                             {
                                 "candidate_id": "实际候选ID",
                                 "action": "DFT_RELAX",
-                                "reason": "依据当前候选证据",
+                                "reason": "核查候选",
                             }
                         ]
                     },
-                },
-            }
-            from phase_agent.analysis.phase.phase_dft_sampling import dft_sampling_reference
-            from phase_agent.agents.reliability.selection.dft_round_policy import dft_task_limit
-
-            decision_context["dft_selection_policy"] = {
-                "reference_framework": dft_sampling_reference(),
-                **((config or {}).get("dft") or {}).get("selection", {}),
-                "max_tasks_per_round": dft_task_limit(config or {}),
-                "single_point_cost_per_round": None,
-                "round_task_scope": "single_point_and_relax_combined_including_registered_tasks",
-                "batch_size_instruction": "Choose the count from independent scientific evidence; do not fill the cap. Costs are estimates, not a round cost ceiling.",
-                "supported_input_types": ["DFT_SINGLE_POINT", "DFT_RELAX"],
-                "instruction": "遵守已确认的单点优先和 max_relax_fraction 优化数量上限；单点不先优化。不得把全部候选分为优化后依赖执行器自动改成单点。",
-            }
+                }
             decision_context["scientific_scope"] = {
                 "boundary": {
                     key: value
@@ -116,18 +113,15 @@ def propose_agent_tool_action(
                 ),
                 "instruction": "Respect fixed variables independently of element count. Fixed T preserves TM occupancy from phase references, not atomic positions. Single TM has no TM exchange freedom but still has physical interactions. Single phase has no inter-phase competition. Never use disabled strategies to fill quotas.",
             }
-            from phase_agent.agents.exploration.generation_plan import (
-                configured_generation_strategies,
-            )
-
-            decision_context["enabled_generation_strategies"] = configured_generation_strategies(
-                config or {}
-            )
             if decision_context.get("post_dft_assessment"):
                 from phase_agent.agents.common.post_dft_review import (
                     review_output_instruction,
                 )
 
+                decision_context["decision_authority"] += (
+                    "先评估原模型 MAE/RMSE、标签质量、覆盖与近期收益，再比较微调、补 DFT、新 branch、收敛或停止。"
+                    "说明取舍。若需要微调，即使尚未配置也应说明，使用 update_mlip 和 prepare_inputs_only=true。"
+                )
                 decision_context["post_dft_review_format"] = (
                     "Required exception to the compact action field list: "
                     + review_output_instruction()
@@ -163,13 +157,22 @@ def propose_agent_tool_action(
                 decision_context["decision_authority"] = refresh_search["instruction"]
             if training_review_active(decision_context):
                 decision_context["decision_authority"] = (
-                    "本轮微调已经完成并回收；当前是微调后的策略判断。不得重复update_mlip。"
-                    "比较换新模型、旧模型补DFT、接口核查或其他策略，沿用已记录的Agent模型审阅理由。"
-                    "只返回allowed_tools中的动作。核查或配置修改用adjust_strategy；补DFT用select_dft_candidates。"
-                    "用简短reason说明依据，不让用户做科学选择。"
+                    "本轮训练结果已回收，禁止重复 RETRAIN_MLIP。先核对原审阅理由和候选验证结果。"
+                    "仅对 activatable_candidate_versions 中的版本提出 ACTIVATE_CANDIDATE_MODEL，须明确审批。"
+                    "若依据不足，比较补 DFT、核查接口等可用方案并说明理由，只返回 allowed_tools 中的动作。"
                 )
             if "generate_branches" in allowed_tools:
-                from phase_agent.policies.region_sampling import INSTRUCTION
+                from phase_agent.policies.region_sampling import policy as region_policy
+                from phase_agent.agents.exploration.generation_plan import (
+                    configured_generation_strategies,
+                )
+
+                policy = region_policy()
+                decision_context["generation_region_contract"] = policy.pop("instruction")
+                decision_context["branch_count_policy"] = policy
+                decision_context["enabled_generation_strategies"] = (
+                    configured_generation_strategies(config or {})
+                )
 
                 for key in (
                     "branch_sampling_authority",
@@ -194,18 +197,16 @@ def propose_agent_tool_action(
                 ):
                     decision_context["branch_pool_review_required"] = True
                     decision_context["branch_pool_review_contract"] = POOL_INSTRUCTION
-                decision_context["generation_region_contract"] = INSTRUCTION
-                decision_context["workflow_instruction"] += " Branch数量为生成结果，不是预定配额。"
             action = request_validated_action(
                 agent_client,
                 {
                     "mode": "autonomous_search",
-                    "branch_count_policy": decision_context["branch_count_policy"],
+                    "branch_count_policy": decision_context.get("branch_count_policy"),
                     "unified_dialogue": bool(decision_context.get("unified_dialogue")),
                     "state": {**state, "decision_context": decision_context},
                     "decision_context": decision_context,
                     "allowed_tools": allowed_tools,
-                    "instruction": "For a scientific action only, choose exactly one registered tool. Return one compact JSON object with tool, task_key, target_ids, parameters, budget, reason, expected_purpose and evidence_refs; include required post_dft_review when post_dft_assessment exists. You may also include the optional decision_review explanation object described in decision_context.decision_review_format. budget must be one non-negative JSON number in relative_cost units, never an object. Keep reason and expected_purpose under 100 Chinese characters each; never copy the state into the answer. MC: allocate_mc_bohb with existing branch IDs, mc_budget, dft_budget, exploration_fraction and optional branch_count. Standalone MC decisions are reserved for explicit stepwise requests or legacy maintenance; use recorded evidence and confirmed MC policy, never invent resource settings. For generate_branches, follow generation_region_contract exclusively: sampling_mode=region_adaptive, regions with sample_count justified by reason; sum sample_count <= 1000; sample the requested counts then deduplicate without refilling; when using multiple strategies provide strategy_shares mapping used strategy names to positive fractions summing to 1, selected from evidence and legal project configuration; allowed additional parameters are strategy_shares, initial_states_per_branch, seed, max_det_H, defer_reason, relax_only_x_values; use relax_only_x_values=[0] only when x=0 groups are explicitly marked relax_only and must never receive MC.  restart_failed_task may target only a real task_id listed in decision_context.retryable_tasks. A webui record_id or failed generate_branches action is not a scientific task and cannot be restarted with that tool. For allocate_mc_bohb, select existing branch_id values from decision_context.available_branches in target_ids; put focus_regions, exploration_fraction, mc_budget and dft_budget in parameters. Hyperband controls fidelity and promotions after Relax screening. Batch MC planning and input generation use allocate_mc_bohb or prepare_local_batch_files, never run_calculation_stage. run_calculation_stage requires exactly one structure_id and is not a batch action. If all current MC tasks are complete and the confirmed policy disables a second segment, assess convergence or the next stage instead of proposing another MC batch. For select_dft_candidates, use existing qbc_candidates only and categorical decisions DFT_SINGLE_POINT, DFT_RELAX, DEFER or REJECT. Never invent energies, Ehull, scores, uncertainty or convergence.",
+                    "instruction": _action_instruction(allowed_tools),
                 },
             )
             from phase_agent.agents.common.dialogue_contract import is_dialogue
@@ -247,9 +248,11 @@ def propose_agent_tool_action(
                     row.get("task_id") for row in decision_context.get("retryable_tasks") or []
                 }
                 targets = action.get("target_ids") or []
-                retry_batch = (action.get("parameters") or {}).get(
-                    "repair_profile"
-                ) in {"mc_threshold_recovery", "dft_recalculation", "dft_scf_diagnostic"}
+                retry_batch = (action.get("parameters") or {}).get("repair_profile") in {
+                    "mc_threshold_recovery",
+                    "dft_recalculation",
+                    "dft_scf_diagnostic",
+                }
                 if retry_batch:
                     valid_targets = (
                         bool(targets)
@@ -299,7 +302,7 @@ def propose_agent_tool_action(
                     )
 
                     validate_generation_plan(action["parameters"])
-            action = _ensure_task_key(action, state)
+            action = ensure_task_key(action, state)
             from phase_agent.evidence.decision_evidence_catalog import (
                 check_decision_evidence_refs,
             )
@@ -322,6 +325,8 @@ def propose_agent_tool_action(
             )
         except Exception as error:
             failed_review = getattr(error, "post_dft_review", None)
+            if getattr(error, "operation_blocker", None):
+                validation_errors = error.validation_errors
             failed_usage = getattr(error, "llm_usage", None)
             returned_action = locals().get("action")
             if (
@@ -367,6 +372,7 @@ def propose_agent_tool_action(
             "fallback_reason": fallback_reason,
             "_llm_usage": failed_usage,
             "failed_post_dft_review": failed_review,
+            "validation_errors": validation_errors,
         }
     )
 
@@ -545,7 +551,7 @@ def _apply_generation_defaults(action: dict, state: dict, config: dict) -> dict:
     return result
 
 
-def _ensure_task_key(action: dict, state: dict) -> dict:
+def ensure_task_key(action: dict, state: dict) -> dict:
     """Program owns idempotency keys; an LLM omission must not reject a valid action."""
     updated = dict(action)
     tool = updated.get("tool") or updated.get("action_type")

@@ -17,3 +17,59 @@ def test_retry_drops_old_checksum_but_preserves_scientific_parameters():
     assert 'task_checksum' not in result['task']
     assert result['task']['parameters']==original['parameters']
     assert result['task']['stage']=='dft_single_point'
+
+
+def test_retry_visibility_validation_and_reservation_agree_on_legacy_receipts():
+    from phase_agent.evidence.workflow_blockers import execution_facts
+    from phase_agent.policies.validate_tool_action import validate_tool_action
+
+    session = {
+        "status": "confirmed",
+        "confirmed_snapshot": {
+            "config_version": "c",
+            "config": {
+                "agent": {"allowed_tools": ["restart_failed_task"]},
+                "budgets": default_budget_rules(),
+                "frozen_parameters": [],
+            },
+        },
+    }
+    registry = {"restart_failed_task": {"handler": lambda **_: None}}
+    action = {
+        "tool": "restart_failed_task",
+        "task_key": "retry-batch",
+        "target_ids": ["f"],
+        "parameters": {},
+        "budget": 0,
+    }
+    failed = {
+        "task_id": "f",
+        "task_key": "original",
+        "stage": "deep_search",
+        "status": "failed",
+        "model_version": "m",
+        "config_version": "c",
+        "planned_relative_cost": 1,
+    }
+    done = {**failed, "task_id": "r", "task_key": "legacy", "status": "completed"}
+    for eligible, tasks in (
+        (True, [failed]),
+        (False, [failed, {**done, "retry_of": "f"}]),
+        (False, [{**failed, "retry_task_id": "r"}, done]),
+        (False, [{**failed, "retry_task_id": "unknown"}]),
+        (False, [failed, {**done, "status": "pending", "retry_of": "f"}]),
+        (False, [failed, {**done, "task_key": "original:retry:1"}]),
+        (False, [failed, {"retry_of": "f", "status": "pending"}]),
+        (False, [{**failed, "recovery_cancelled": True}]),
+        (False, [failed, {**failed, "task_key": "duplicate"}]),
+        (False, [{**failed, "dft_discarded": True}]),
+    ):
+        state = {"tasks": tasks, "active_model_version": "m", "confirmed_config_version": "c"}
+        assert bool(execution_facts(state)["retryable_tasks"]) is eligible
+        assert validate_tool_action(action, state, session, registry)["valid"] is eligible
+        result = restart_failed_task(
+            state, "f", budget_limits=default_budget_rules(), config_version="c"
+        )
+        assert (result["status"] == "prepared") is eligible
+        assert len(result["state"].get("budget_reservations") or {}) == int(eligible)
+        assert "budget_reservations" not in state

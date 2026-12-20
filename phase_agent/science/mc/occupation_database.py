@@ -3,7 +3,7 @@
 import base64
 from pathlib import Path
 import sqlite3
-from Process_AL_MC.occupation_history import encode_snapshot, decode_snapshot
+from mlip_kit.layered_mc.occupation_history import encode_snapshot, decode_snapshot
 
 
 class OccupationHistory:

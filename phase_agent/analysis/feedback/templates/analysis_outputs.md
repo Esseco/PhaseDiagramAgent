@@ -1,6 +1,7 @@
 # Analysis outputs
 
 - `latest/`: current verified phase diagrams, voltage curve and DFT error, with explicit status. Missing or invalid results are never described as complete.
+- `summary/`: cross-epoch training and DFT reports, MAE trends and data. Existing flat reports keep their original paths.
 - `epochN/phase_diagram/`: numbered scientific analysis steps and the final complete publication of this epoch (`latest/`). Step order is never guessed or renumbered.
 - `epochN/dft/`: Search-group/DFT-round products, comparisons, training records, magnetic analysis and diagnostics.
 - `epochN/dft/summary/`: model-bound cumulative DFT error and status, alongside individual DFT rounds.

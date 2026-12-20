@@ -151,7 +151,7 @@ def test_inconsistent_or_excluded_unidentified_point_never_enters_hull(tmp_path,
 
 def test_unidentified_plot_does_not_draw_an_unidentified_phase_hull():
     from matplotlib import pyplot as plt
-    from Process_Phasediagram import plot_phase_diagram
+    from mat_core.struct.phasediagram import plot_phase_diagram
 
     figure, axes = plot_phase_diagram(
         [0, 0.25, 0.5, 1],

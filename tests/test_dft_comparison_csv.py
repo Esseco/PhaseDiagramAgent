@@ -13,9 +13,9 @@ from phase_agent.analysis.feedback.export_dft_products import dft_product_path
 
 
 def add_result(state, *, task_id="T1", version="m1", operation="abcdef", round_index=1,
-               group=1, atoms=2, energy_error=1., force_error=.2, evaluator=True, parent=None):
+               group=1, atoms=2, energy_error=1., force_error=.2, evaluator=True, parent=None, cell=5):
     species = ["Na", *(["Fe"] * (atoms-2)), "O"]
-    structure = Structure(Lattice.cubic(5), species, [[i/atoms, 0, 0] for i in range(atoms)])
+    structure = Structure(Lattice.cubic(cell), species, [[i/atoms, 0, 0] for i in range(atoms)])
     dft_forces = np.asarray([[.1, -.2, .3]] * atoms)
     task = {"task_id": task_id, "model_version": version, "stage": "dft_single_point",
             "upload_operation_id": operation, "search_group_index": group,
@@ -276,7 +276,7 @@ def test_round_parity_index_distinguishes_verified_and_missing_predictions(tmp_p
     add_result(state, task_id="paired", operation="abcdef", evaluator=True)
     add_result(state, task_id="missing", operation="fedcba", evaluator=False)
     export_dft_products(state, root)
-    index = (root / "round_dft_parity.md").read_text(encoding="utf8")
+    index = (root / "summary/round_dft_parity.md").read_text(encoding="utf8")
     assert "K 折" in index and "最终帧" in index
     assert "energy_parity.png" in index and "force_parity.png" in index
     assert "未生成" in index
@@ -297,7 +297,7 @@ def test_round_index_archives_previously_plotted_unavailable_round(tmp_path):
     _write_round_parity_index(state, root, {"a": item})
     assert not target.exists()
     assert [p.read_bytes() for p in (root / "history/epoch0/round_error_unavailable").rglob("energy_parity.png")] == [b"old"]
-    assert "未生成" in (root / "round_dft_parity.md").read_text(encoding="utf8")
+    assert "未生成" in (root / "summary/round_dft_parity.md").read_text(encoding="utf8")
 
 
 def test_round_plots_filter_proven_failure_but_keep_raw_dft_records(tmp_path):

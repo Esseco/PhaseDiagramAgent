@@ -181,7 +181,8 @@ def test_prepare_requires_unchanged_receipts_and_exact_structure(tmp_path):
         prepare_bound_proofs({"tasks": [task]}, spec, tmp_path, ["t"], classify=classify)
 
 
-def test_control_checks_frozen_archive_and_commits_bound_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ledger_location", ["ledgers/phase_data.json", "ledger.json"])
+def test_control_checks_frozen_archive_and_commits_bound_evidence(tmp_path, monkeypatch, ledger_location):
     import hashlib
     import json
     import threading
@@ -196,9 +197,8 @@ def test_control_checks_frozen_archive_and_commits_bound_evidence(tmp_path, monk
     state, ledger, proofs = fixture()
     state["phase_diagrams"] = {"mlip": {"version": "h0"}}
     state_dir = tmp_path / "workflow_state"
-    ledger_dir = state_dir / "ledgers"
-    ledger_dir.mkdir(parents=True)
-    state_path, ledger_path = state_dir / "state.json", ledger_dir / "phase_data.json"
+    state_path, ledger_path = state_dir / "state.json", state_dir / ledger_location
+    ledger_path.parent.mkdir(parents=True)
     state_path.write_text(json.dumps(state))
     ledger_path.write_text(json.dumps(ledger))
     epoch = tmp_path / "epoch"

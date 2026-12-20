@@ -6,11 +6,21 @@ from phase_agent.interface_compatibility import call_with_optimizations
 
 from copy import deepcopy
 import hashlib
+import math
 from pathlib import Path
 
 from phase_agent.science.qbc.build_candidate_metrics import build_qbc_candidate_metrics
 from phase_agent.tools.budget.reserve_dft_actions import reserve_dft_actions
 from phase_agent.tools.workflows.validate_dft_agent_decisions import validate_dft_agent_decisions
+
+
+def static_ediff_per_atom(parameters):
+    if "static_ediff_per_atom" not in parameters:
+        return None
+    rate = parameters["static_ediff_per_atom"]
+    if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
+        raise ValueError("invalid_static_ediff_per_atom")
+    return rate
 
 
 def registered_retry_input_ids(action, state):
@@ -41,10 +51,21 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
     """Return the default handler without introducing a second policy gate."""
 
     def handler(*, action, context):
+        from phase_agent.tools.budget.check_budget import history_only_dft
+        from phase_agent.tools.workflows.preview_dft_inputs import realized_dft_decisions
+
         state = _input_working_state(context)
         parameters = action.get("parameters") or {}
+        history_only = history_only_dft(context["effective_config"])
+        from phase_agent.tools.workflows.post_mc_dft_policy import current_sampling, require_sampled_frames
+
         try:
+            require_sampled_frames(action, state)
+            sampling = (current_sampling(state) or {}) if parameters.get("history_replacements") else {}
             retry_input_ids = registered_retry_input_ids(action, state)
+            if history_only and retry_input_ids:
+                raise ValueError("history_only_dft_retry_disabled")
+            ediff_rate = static_ediff_per_atom(parameters)
         except ValueError as error:
             return {"status": "rejected", "state": state, "tasks": [], "reason": str(error)}
         prepare_after_approval = bool(parameters.get("prepare_inputs_after_approval"))
@@ -68,6 +89,8 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
             (context["effective_config"].get("dft") or {}).get("selection") or {}
         )
         config["budget_limits"] = deepcopy(context["effective_config"]["budgets"])
+        if history_only:
+            config.pop("extreme_uncertainty", None)
         remaining = _remaining_dft_budget(state, config)
         parameters = deepcopy(parameters)
         proposal = {
@@ -77,21 +100,40 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
             "reason": action.get("reason"),
             "source": action.get("decision_source", "llm_agent"),
         }
+        history = parameters.get("history_replacements")
+        approved_preview = (
+            parameters.get("dft_selection_preview") or parameters.get("dft_input_preview") or {}
+        )
+        gaps = []
+        if history_only:
+            replacement_ids = {row["candidate_id"] for row in (history or {}).get("matches", [])}
+            proposal["decisions"], gaps = realized_dft_decisions(
+                proposal["decisions"], replacement_ids, history_only=True, keep_replaced=True
+            )
+            if approved_preview.get("history_coverage_gaps") != gaps:
+                return {"status": "rejected", "state": state, "tasks": [],
+                        "reason": "history_dft_coverage_scope_changed"}
+        scientific_config = deepcopy(config)
+        if history is not None:
+            scientific_config["budget_limits"]["enforcement"] = "advisory"
+            # Historical replacements consume no new DFT slots. Preview and
+            # dispatch enforce the approved cap on the realized new tasks.
+            policy = scientific_config["selection_policy"]
+            policy["max_tasks_per_round"] = policy.get("max_tasks_per_round", 100) + len(
+                {row["candidate_id"] for row in history.get("matches", [])}
+            )
+            for stage in ("dft_single_point", "dft_relax"):
+                limit = scientific_config["budget_limits"].get("stage_limits", {}).get(stage)
+                if limit is not None and limit.get("max_tasks") == 0 and history_only:
+                    limit["max_tasks"] = None
         validation = validate_dft_agent_decisions(
             proposal,
             metrics_result["metrics"],
             state,
-            config=config,
+            config=scientific_config,
             config_version=context["config_version"],
-            remaining_budget=remaining,
-            require_all_ground_states=(
-                (
-                    parameters.get("dft_selection_preview")
-                    or parameters.get("dft_input_preview")
-                    or {}
-                ).get("ground_state_policy")
-                == "all_eligible_gs_v1"
-            ),
+            remaining_budget=float("inf") if history is not None else remaining,
+            require_all_ground_states=approved_preview.get("ground_state_policy") == "all_eligible_gs_v1",
         )
         if not validation["valid"] or validation["rejected"]:
             return {
@@ -123,7 +165,7 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
             }
         reviewed_settings = None
         review = action.get("dft_template_review")
-        if context.get("execution_mode") == "interactive" and not prepare_after_approval:
+        if context.get("execution_mode") == "interactive" and not (prepare_after_approval or history_only):
             from phase_agent.tools.workflows.dft_template_review import validate_review
 
             try:
@@ -173,6 +215,66 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
                 "validation": validation,
                 "reason": str(error),
             }
+        if history is not None:
+            try:
+                from phase_agent.science.history_dft.online import replacement_preview
+
+                prior = [row for row in state.get("history_dft_replacements") or []
+                         if action.get("task_key") and row.get("action_task_key") == action.get("task_key")
+                         and row.get("binding_sha256") == history.get("binding_sha256")]
+                metrics_by_id = {row.get("candidate_id"): row for row in metrics_result["metrics"]}
+                checked_candidates = []
+                for candidate in candidates:
+                    metric = metrics_by_id.get(candidate.get("candidate_id")) or {}
+                    qbc = dict(candidate.get("qbc") or {})
+                    for field in ("f_std_max", "f_std_p95", "energy_std", "energy_per_atom_std"):
+                        if metric.get(field) is not None:
+                            qbc[field] = metric[field]
+                    checked_candidates.append({**candidate, "qbc": qbc})
+                recheck_state = {**state, "qbc_candidates": checked_candidates,
+                                 "history_dft_replacements": [
+                                     row for row in state.get("history_dft_replacements") or []
+                                     if row not in prior]}
+                checked = replacement_preview(action, recheck_state, context["effective_config"])
+                if checked != history:
+                    raise ValueError("history_replacement_evidence_changed")
+                replaced = {row["candidate_id"] for row in history["matches"]}
+                accepted_ids = {row["candidate_id"] for row in validation["accepted"]}
+                if not replaced or not replaced <= accepted_ids:
+                    raise ValueError("history_replacement_selection_changed")
+            except (ValueError, OSError, TypeError, KeyError, ImportError, RuntimeError) as error:
+                return {"status": "rejected", "state": state, "tasks": [],
+                        "reason": "历史 DFT 替换证据变化，请重新审阅：" + str(error)}
+            validation["scientific_accepted"] = deepcopy(validation["accepted"])
+            actual_proposal = {**proposal, "decisions": [row for row in proposal["decisions"]
+                                                       if row.get("candidate_id") not in replaced]}
+            actual = validate_dft_agent_decisions(
+                actual_proposal, metrics_result["metrics"], state, config=config,
+                config_version=context["config_version"], remaining_budget=remaining,
+                require_all_ground_states=approved_preview.get("ground_state_policy") == "all_eligible_gs_v1",
+            )
+            if not actual["valid"] or actual["rejected"]:
+                return {"status": "rejected", "state": state, "tasks": [],
+                        "reason": "替换后 DFT 预算或科学条件变化，请重新审阅。", "validation": actual}
+            validation["accepted"] = actual["accepted"]
+            ledger = state.setdefault("history_dft_replacements", [])
+            for match in history["matches"]:
+                if any(row.get("candidate_id") == match["candidate_id"] for row in prior):
+                    continue
+                selected_decision = next(row for row in validation["scientific_accepted"]
+                                         if row["candidate_id"] == match["candidate_id"])
+                ledger.append({**deepcopy(match), "pool_version": history["pool_version"],
+                               "feature_version": history["feature_version"],
+                               "model_version": history["model_version"],
+                               "sampling_bundle_id": sampling.get("bundle_id"),
+                               "candidate_structure_path": (candidates_by_id.get(match["candidate_id"]) or {}).get("structure_path"),
+                               "structure_id": (candidates_by_id.get(match["candidate_id"]) or {}).get("structure_id") or match["candidate_id"],
+                               "phase": (candidates_by_id.get(match["candidate_id"]) or {}).get("phase"),
+                               "structure_sha256": input_structure_sha256[selected_decision["task_key"]],
+                               "binding_sha256": history["binding_sha256"],
+                               "approval_record_id": context.get("approval_record_id"),
+                               "action_task_key": action.get("task_key"),
+                               "status": "awaiting_training_and_reevaluation"})
         state = call_with_optimizations(
             reserve_dft_actions, state, validation["accepted"], _optimizations={"_owned": True}
         )
@@ -182,6 +284,16 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
         )
         if reviewed_settings is not None:
             confirmed_parameters = deepcopy(reviewed_settings["parameters"])
+        elif any(row["action"] in {"DFT_SINGLE_POINT", "DFT_RELAX"} for row in validation["accepted"]):
+            from phase_agent.science.dft.incar_policy import mp_sampling_parameters
+
+            confirmed_parameters = mp_sampling_parameters(confirmed_parameters)
+        static_parameters = confirmed_parameters
+        if ediff_rate is not None:
+            static_parameters = deepcopy(confirmed_parameters)
+            static_incar = static_parameters.setdefault("incar_settings", {}).setdefault("static", {})
+            static_incar.pop("EDIFF", None)
+            static_incar["EDIFF_PER_ATOM"] = ediff_rate
         for decision in validation["accepted"]:
             if decision["action"] not in {"DFT_SINGLE_POINT", "DFT_RELAX"}:
                 continue
@@ -209,7 +321,7 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
                 "independent_audit": decision.get("independent_audit", False),
                 "status": "pending",
                 "planned_relative_cost": decision["relative_cost"],
-                "parameters": confirmed_parameters,
+                "parameters": static_parameters if stage == "dft_single_point" else confirmed_parameters,
                 "config_version": context["config_version"],
                 "selection_reason": decision.get("reason"),
                 "selection_source": proposal["source"],
@@ -271,9 +383,10 @@ def create_dft_selection_handler(*, candidates_provider=None, qbc_evaluator=None
                 "metrics": metrics_result,
                 "accepted": deepcopy(validation["accepted"]),
                 "rejected": deepcopy(validation["rejected"]),
+                **({"history_coverage_gaps": gaps} if history_only else {}),
             }
         )
-        if (parameters.get("dft_input_preview") or prepare_after_approval) and tasks:
+        if (parameters.get("dft_input_preview") or prepare_after_approval) and (tasks or retry_input_ids):
             from phase_agent.tools.local.prepare_dft_upload_batches import (
                 prepare_dft_upload_batches,
             )
@@ -367,6 +480,7 @@ def _input_working_state(context):
         "effective_decisions",
         "budget_reservations",
         "qbc_selection_history",
+        "history_dft_replacements",
         "slurm_batches",
         "upload_layout",
     ):

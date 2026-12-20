@@ -87,3 +87,73 @@ def direction_review(action, *, feedback=None):
         "execution_approved": False,
         "instruction": "先审阅研究方向，可提出修改意见；接受方向后仍需单独批准具体执行方案。",
     }
+
+
+def fixed_activation_version(action):
+    """Exactly one named model, without a bundled refresh, training or resource change."""
+    params = action.get("parameters") or {}
+    if (
+        action.get("tool") == "update_mlip"
+        and action.get("operation") == "activate_mlip_candidate"
+        and params.get("action") == "ACTIVATE_CANDIDATE_MODEL"
+        and set(params) == {"action", "candidate_model_version"}
+        and not action.get("target_ids")
+        and action.get("budget", 0) == 0
+        and not action.get("research_plan")
+        and not action.get("human_review_request")
+        and not action.get("_simulation_plan")
+    ):
+        return params.get("candidate_model_version")
+    return None
+
+
+def fixed_input_review(action, snapshot):
+    """Only fold the direction prompt into the existing execution review."""
+    from phase_agent.agents.simulation.program_checks import is_bound_branch_relax
+
+    program = action.get("_simulation_program") or {}
+    params = action.get("parameters") or {}
+    version = snapshot.get("config_version")
+    if (
+        not version
+        or version != program.get("config_version")
+        or not program.get("model_version")
+        or program.get("status") != "passed"
+        or action.get("_simulation_plan")
+        or action.get("research_plan")
+    ):
+        return False
+    if fixed_activation_version(action):
+        # Activation is always sensitive. Only the redundant direction question can be folded.
+        return program.get("protocol") == "human_directed_update_mlip/v1" and review_reasons(
+            action, snapshot["config"]
+        ) == ["sensitive_action_requires_human_approval"]
+    if action.get("tool") != "prepare_local_batch_files":
+        return False
+    cost = None
+    if action.get("operation") == "prepare_dft_inputs":
+        if program.get("protocol") not in {"registered_dft_inputs/v1", "dft_inputs/v1"}:
+            return False
+    elif action.get("operation") == "prepare_relax_mc_batch":
+        from phase_agent.tools.relax_mc_batch.plan import frozen_plan_matches
+
+        if (
+            program.get("protocol") != "relax_mc_inputs/v1"
+            or not action.get("target_ids")
+            or set(params) - {"mode", "relax_mc_preview", "bundle_post_mc_dft", "accepted_refresh"}
+            or params.get("bundle_post_mc_dft", False) is not False
+            or not frozen_plan_matches(
+                action,
+                {
+                    "confirmed_config_version": version,
+                    "active_model_version": program["model_version"],
+                },
+            )
+        ):
+            return False
+        cost = params["relax_mc_preview"].get("estimated_relative_cost_upper")
+        if type(cost) not in (int, float) or not 0 <= cost < float("inf"):
+            return False
+    elif not is_bound_branch_relax(action) or set(params) != {"mode", "selection_scope"}:
+        return False
+    return not review_reasons(action, snapshot["config"], estimated_cost=cost)

@@ -3,6 +3,23 @@
 
 def build_config_field_catalog(config):
     meanings = {
+        "mp_competing_phases.shared_repo_path": "全局 Ehull 使用的竞争相 DFT 库 JSON 路径",
+        "mp_competing_phases.reference_manifest": "可选的已核验竞争相 DFT 来源清单路径",
+        "mp_competing_phases.protocol_id": "竞争相 DFT 协议标识，包括赝势、U、色散、磁态及能量口径",
+        "mp_competing_phases.dft_parameters": "可选的竞争相专用 VASP 参数，缺省继承项目 DFT 参数",
+        "mp_competing_phases.max_arity": "MP 查询的组分元数上限；Na–Mn–O 全局分解检查设为 3",
+        "history_dft.enabled": "是否使用已有历史 DFT 数据，默认关闭",
+        "history_dft.startup_mode": "旧配置兼容字段；每轮按 Relax-MC 后的采点决定历史复用",
+        "history_dft.manifest": "历史 DFT 数据清单文件路径",
+        "history_dft.initial_batch": "旧配置兼容字段；正式流程由当前采点决定 FT 样本",
+        "history_dft.system_id": "历史 DFT 目标体系标识",
+        "history_dft.protocol_id": "历史 DFT 计算协议标识",
+        "history_dft.budget": "每轮历史 DFT 选点预算",
+        "history_dft.features.model_path": "本地固定特征模型权重路径",
+        "history_dft.features.family": "固定特征模型系列，MACE-OMAT 或 MACE-MH-1",
+        "history_dft.features.head": "固定特征模型的head",
+        "history_dft.features.elements": "特征向量使用的元素顺序",
+        "history_dft.features.cache_dir": "固定模型特征缓存目录",
         "run.initial_states_per_branch": "每个branch初态数量上限；静电能前10随机选，实际最多3个；不足时保留实际数量",
         "run.batch_size": "本轮入选branch数量上限",
         "run.total_quota": "本轮生成候选branch总配额",
@@ -11,7 +28,7 @@ def build_config_field_catalog(config):
         "mlip.model_path": "超算端MLIP模型路径",
         "mlip.framework": "MLIP框架（mace/sevennet/chgnet/orb/nep）",
         "mlip.model_name": "本地MLIP模型预设或名称",
-        "mlip.local_repo_path": "本地MLIP代码仓库路径（只读依赖）",
+        "mlip.local_repo_path": "旧配置兼容字段，已停用",
         "calculation.mlip_version": "科学计算MLIP版本，与对话模型不同",
     }
     meanings.update(

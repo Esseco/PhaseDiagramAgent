@@ -39,7 +39,7 @@ def test_proven_mean_hull_blocks_dft_and_mc_planning():
     from phase_agent.tools.relax_mc_batch.plan import attach_preview
 
     with pytest.raises(ValueError, match="口径不一致"):
-        attach_preview({"parameters": {"mode": "relax_mc_inputs"}}, state, {}, {})
+        attach_preview({"parameters": {"mode": "relax_mc_inputs"}}, state, {"manager": object()}, {})
 
 
 @pytest.mark.parametrize(

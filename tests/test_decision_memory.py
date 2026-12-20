@@ -1,6 +1,7 @@
 """长期人工建议、近期观测和离线审批恢复的跨层验证。"""
 
 import json
+from tests.test_decision_team import with_specialists
 
 from phase_agent.evidence.build_decision_context import build_decision_context
 from phase_agent.tools.workflows.run_action_turn import run_action_turn
@@ -19,6 +20,7 @@ def test_long_term_advice_revision_survives_restart_and_needs_new_approval(tmp_p
         {"check_convergence": lambda **kw: calls.append(kw) or {"status": "completed"}}
     )
 
+    @with_specialists
     def agent(payload):
         prompts.append(payload)
         return {"tool": "check_convergence", "budget": 0, "parameters": {}, "reason": "检查"}

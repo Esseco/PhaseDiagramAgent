@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+
 
 def commit_reopen(updated, state_path, expected_identity, *, epoch):
     from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
@@ -11,7 +13,7 @@ def commit_reopen(updated, state_path, expected_identity, *, epoch):
 
     state_path = Path(state_path).resolve()
     root = Path(updated["analysis_output_directory"]).resolve()
-    if root.name != "analysis_outputs" or root.parent != state_path.parent.parent:
+    if root.name != "analysis_outputs" or root.parent != workspace_root_from_state(state_path):
         raise ValueError("reopen_publication_root_invalid")
     if not isinstance(epoch, str) or not epoch.startswith("epoch") or not epoch[5:].isdigit():
         raise ValueError("reopen_epoch_invalid")

@@ -9,7 +9,7 @@ from pymatgen.core import Element
 
 from phase_agent.science.structures.boundary_utils import (
     allowed_phases,
-    allowed_phases_at_x,
+    source_phases_at_x,
     allowed_supercells,
     det_H,
     load_structure,
@@ -53,7 +53,7 @@ def enumerate_legal_frameworks(
                 if oxygen
                 and (count == 0 or count >= layer_count)
                 and Fraction(2 * count, oxygen) <= 1
-                and phase in allowed_phases_at_x(boundary["P"], Fraction(2 * count, oxygen))
+                and phase in source_phases_at_x(boundary["P"], Fraction(2 * count, oxygen))
             }
             if not x_values:
                 continue

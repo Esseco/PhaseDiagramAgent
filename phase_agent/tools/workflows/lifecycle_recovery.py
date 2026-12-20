@@ -163,6 +163,9 @@ def _review_training_direction(frame):
         frame.get("agent_client"),
         state_path=frame.get("state_path") or frame.get("runtime_state_path"),
         user_message=message,
+        manager=frame.get("manager"),
+        snapshot=frame.get("snapshot"),
+        config=frame.get("effective_config"),
     )
     frame["pre_reconciled"]["state"] = current
     return {**frame, "loaded_state": current, "training_handoffs": waits}
@@ -354,7 +357,7 @@ def _workflow_wait_gate(frame):
             "threshold": 0.2,
             "batches": [deepcopy(r["batch"]) for r in reports],
             "reports": deepcopy(reports),
-            "instruction": "DFT失败达到20%：先核查原因和风险；保留成功结果，不自动重试或创建后续计算。"
+            "instruction": "DFT 批量失败或关键结构异常：先核查原因和风险；保留成功结果，不自动重试或创建后续计算。"
             "分析后由 Strategic 提出具体方案并沿用既有审批；未回收任务不视为失败。",
         }
         if changed or pending:
@@ -423,17 +426,6 @@ def _workflow_wait_gate(frame):
             "state": feedback["state"],
             "training_handoffs": frame["training_handoffs"],
             "reason": "\n".join(row["reason"] for row in frame["training_handoffs"]),
-            "steps_executed": 0,
-            "submitted": False,
-        }
-    if frame.get("training_returns") and "training_handoffs" not in frame:
-        from phase_agent.tools.local.recover_remote_training import training_result_message
-
-        _save_runner_state(feedback["state"], runtime_path)
-        return {
-            "status": "training_results_received",
-            "state": feedback["state"],
-            "reason": "\n".join(training_result_message(r) for r in frame["training_returns"]),
             "steps_executed": 0,
             "submitted": False,
         }

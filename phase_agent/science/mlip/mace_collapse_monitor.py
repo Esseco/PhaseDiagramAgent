@@ -119,6 +119,23 @@ class MaceCollapseMonitor:
         return value
 
 
+class RefreshFeatureRecorder(MaceCollapseMonitor):
+    """Use the relaxation calculator only at the two endpoints, without classification."""
+
+    def __init__(self, initial_atoms):
+        self.initial_atoms = initial_atoms.copy()
+        self.failures = []
+        self._calculator = None
+        self.calculator_loader = None
+        self._initial = {}
+
+    def __call__(self, atoms):
+        return None
+
+    def check_final(self, atoms):
+        return self.score(atoms)
+
+
 def compact_monitor_failures(failures):
     """Return (bounded_failures, total_count) keeping first, peak-score, and final entries."""
     items = list(failures or [])

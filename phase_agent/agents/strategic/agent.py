@@ -60,6 +60,31 @@ def _consultation_snapshot(evidence_snapshot):
 def plan_consultation(client, snapshot, draft=None):
     from phase_agent.evidence.snapshot import role_context
 
+    # With both routes available, their trade-off already defines the two reviews.
+    context = (snapshot.get("facts") or {}).get("decision_context") or {}
+    post_mc = context.get("post_mc_hull_decision_facts") or {}
+    if (
+        post_mc.get("qbc_candidate_count")
+        and not post_mc.get("continuation_limit_reached")
+        and {"generate_branches", "select_dft_candidates"}
+        <= set(snapshot.get("allowed_tools") or [])
+    ):
+        return ConsultationPlan(
+            snapshot_id=snapshot["snapshot_id"],
+            consult=["exploration", "reliability"],
+            question="本轮继续探索或先做 DFT 核验，各自的依据、预期收益和风险是什么？",
+        ).model_dump()
+
+    if draft and draft.get("tool") in (snapshot.get("allowed_tools") or []):
+        from phase_agent.agents.permissions import necessary_roles
+
+        roles = necessary_roles(draft, state=snapshot["facts"].get("state"), context=context)
+        return ConsultationPlan(
+            snapshot_id=snapshot["snapshot_id"],
+            consult=list(roles),
+            question=f"核对 {draft['tool']} 的科学依据、范围和风险，并指出需要调整的地方。",
+        ).model_dump()
+
     ctx = role_context(snapshot, "strategic")
     ctx["evidence_snapshot"] = _consultation_snapshot(ctx["evidence_snapshot"])
     request = {

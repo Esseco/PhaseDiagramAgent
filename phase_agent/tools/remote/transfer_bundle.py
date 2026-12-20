@@ -36,6 +36,7 @@ RESULT_NAMES = {
     "training.finished.json",
     "models.json",
     "kfold_metrics.csv",
+    "test_metrics.csv",
     "energy_comparison.csv",
     "force_comparison.csv",
     "cv_baseline_review.json",
@@ -93,13 +94,14 @@ def create_bundle(root, files, destination, *, kind, prefix="", payloads=None, b
     payloads = payloads or {}
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    resolved_destination = destination.resolve()
     sources, names = [], []
     expected_size = 0
     for source in sorted({Path(p).resolve() for p in files}):
         relative = source.relative_to(root).as_posix()
         name = f"{prefix}/{relative}" if prefix else relative
         _safe_name(name)
-        if source == destination.resolve():
+        if source == resolved_destination:
             raise ValueError("Archive cannot include itself")
         sources.append(source)
         names.append(name)

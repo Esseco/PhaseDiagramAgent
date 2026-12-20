@@ -22,7 +22,7 @@ def publish_quality_comparison(state, report, *, directory, formats=("png",)):
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.lines import Line2D
-    from Process_Phasediagram import plot_phase_diagram
+    from mat_core.struct.phasediagram import plot_phase_diagram
 
     snapshot = state["phase_diagrams"]["mlip"]
     excluded = set(report["preview_excluded_geometry_keys"])

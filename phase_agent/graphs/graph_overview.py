@@ -98,32 +98,32 @@ def render_overview():
     tools = sorted(name.removeprefix("tool__") for name in all_names if name.startswith("tool__"))
     sections = [
         "# 科学流程总览",
-        "本文件由 `python -m phase_agent.graphs.graph_overview` 从真实编译图生成；仅用于阅读，不是第二套执行流程。实线为固定连线，虚线为条件路由，并非所有路径都会执行。",
+        "本文件由 `python -m phase_agent.graphs.graph_overview` 从编译图生成。实线为固定连线，虚线为条件路由。",
         "## 顶层请求流程",
         mermaid_overview(build_studio_graph()),
-        "展开 agent 查看真实对话分支；Chat 是交互界面，不是自动回跳节点。",
+        "展开 agent 可查看对话分支。每次聊天请求只推进一个动作。",
         mermaid_overview(build_project_turn_graph(lifecycle)),
         "## 1. 本轮生命周期",
         mermaid_overview(lifecycle),
         "## 计算阶段回收子图",
         mermaid_overview(children["observe|batch_recovery"]),
-        "各阶段并行检查已登记任务状态并汇合；部分回传暂停保存检查点，失败由现有审批重试入口处理。",
+        "一次遍历按阶段汇总已登记任务。部分回传保留检查点，失败项沿用原审批重试入口。",
         "## 训练回收与验证子图",
         mermaid_overview(children["observe|training_lifecycle"]),
-        "等待节点使用原生interrupt，检查点保存在项目workflow_state/langgraph_training.sqlite；继续时携带最新业务状态重新核对。",
+        "Python 负责核对清单、准备验证和登记候选。持久化运行用原生 interrupt 等待回传、修复或审批，恢复时重新核对当前文件及状态。检查点保存在项目 `workflow_state/langgraph_training.sqlite`。",
         "## 科学策略决策与专家咨询",
         mermaid_overview(build_proposal_graph()),
-        "Strategic 按需咨询 Exploration、Reliability；Simulation 在动作图中规划和检查执行。专家意见不授予权限。",
+        "Strategic 按需咨询 Exploration 和 Reliability。Simulation 负责执行方案与诊断。专家意见不授予权限。",
         "## 2. 单次决策、审批与动作执行",
         mermaid_overview(actions, group_tools=True),
-        "工具叶节点只在本说明图中合并。真实工具如下（每次只选一个，不是顺序流水线）：",
+        "图中合并显示可选工具，每次只调用其中一个。",
         "\n".join(f"- `{name}`" for name in tools),
         "## Studio 阅读方式",
-        "聊天入口为 `phase_chat`。查看子图时按以下路径逐层定位；不同 Studio 版本的展开控件可能不同：",
+        "聊天入口为 `phase_chat`。可沿以下路径查看子图。",
         "1. `agent` → `scientific_workflow` → `project_react_workflow`：回收、分析、等待和评估。\n"
-        "训练交接：`training_lifecycle` → `training_lifecycle`，展开检查、准备、验证与等待节点。\n"
-        "2. `react` → `approved_scientific_action`：直接进入提案、审批、校验和具体工具；执行后保存事实并结束本轮。",
-        "本总览不会替换 Studio 画布。实际审批与执行规则未修改；交互模式批准后通常只准备超算输入，由用户提交，再回传结果。等待、拒绝和失败均可能提前返回。",
+        "展开 `training_lifecycle` 查看回收、记录和等待节点。\n"
+        "2. `react` → `approved_scientific_action` 展示提案、审批、校验和具体工具。执行后保存事实并结束本轮。",
+        "交互模式批准后通常只准备超算输入。提交和回传各有独立步骤，DFT 每批提交均须确认。等待、拒绝和失败都可能提前结束本轮。",
     ]
     return "\n\n".join(sections) + "\n"
 

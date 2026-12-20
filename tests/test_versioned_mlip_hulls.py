@@ -79,6 +79,10 @@ def test_formal_diagrams_keep_versions_separate_and_support_electrode_endpoints(
                for version, scale in (("m1", 1), ("m2", 10))
                for name, composition, energy in (("empty", {"Fe": 1, "O": 2}, -3 * scale),
                    ("full", {"Na": 1, "Fe": 1, "O": 2}, -4 * scale))]
+    unidentified = update_phase_diagram(records, active_model_version="m1")["diagrams"]["mlip"]
+    assert unidentified["status"] == "unknown" and not unidentified["entries"]
+    assert [r["reason"] for r in unidentified["rejected"]] == ["phase_identification_failed"] * 2
+    records = [{**row, "phase": "O3"} for row in records]
     result = update_phase_diagram(records, active_model_version="m1", output_directory=tmp_path)
     assert set(result["mlip_by_version"]) == {"m1", "m2"}
     first = result["diagrams"]["mlip"]

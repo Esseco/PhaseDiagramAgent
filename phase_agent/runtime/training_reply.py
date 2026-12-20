@@ -9,6 +9,15 @@ def training_delivery_lines(job):
         return []
     status = job.get("status")
     delivery = handoff_lines([transfer], submission=status == "inputs_prepared")
+    replay = (job.get("report") or {}).get("replay")
+    if replay:
+        method = "DIRECT" if replay["method"] == "direct" else "KMeans++ FPS"
+        delivery.insert(
+            0,
+            f"训练数据：FT 为 {replay['ft_frames']} 帧 DFT，PT 目标 {replay['pt_target']} 帧。"
+            f"逐帧权重分别为 {replay['ft_weight']:g} 和 {replay['pt_weight']:g}。"
+            f"先用 1 个 GPU 作业执行 {method} 并由原始模型标注 PT，各成员共享。",
+        )
     if transfer.get("training_job_count") and transfer.get("max_parallel_training_jobs"):
         delivery.insert(
             0,
@@ -43,6 +52,8 @@ def concise_training_reply(handoff, state):
     ) or {}
     review = candidate.get("agent_review") or {}
     if review.get("choice") == "activate":
+        if (handoff.get("direction_proposal") or {}).get("first_refresh"):
+            return handoff["reason"]
         return (
             "结果：本轮微调分析已完成。\n"
             + (

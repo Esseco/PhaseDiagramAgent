@@ -4,7 +4,7 @@ import pytest
 from pymatgen.core import Lattice, Structure
 
 from phase_agent.science.structures.build_mc_full_na_template import build_mc_full_na_template
-from Process_AL_MC.MC_sample import LayeredOxide_MCOrderingClass
+from mlip_kit.layered_mc.engine import LayeredOxide_MCOrderingClass
 
 
 H = [[2, 0, 0], [0, 1, 0], [0, 0, 1]]

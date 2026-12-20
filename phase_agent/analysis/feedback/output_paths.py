@@ -5,9 +5,16 @@ from pathlib import Path
 from phase_agent.evidence.model_epoch import model_epoch
 
 
+def clean_output_root(root):
+    root = Path(root)
+    return root.name == "outputs" and (root.parent / ".phase/config_session.json").is_file()
+
+
 def analysis_metadata_directory(root):
     """Keep project-wide indexes and locks outside the MLIP-only latest view."""
     root = Path(root)
+    if clean_output_root(root) and not (root.parent / "workflow_state/analysis_outputs").exists():
+        return root.parent / ".phase/analysis"
     name = "analysis" if root.name == "analysis_outputs" else "analysis_" + root.name
     return root.parent / "workflow_state" / name
 
@@ -42,3 +49,23 @@ def epoch_product_directory(root, epoch, kind):
             return current
         return legacy
     return current
+
+
+def summary_paths(root):
+    """Report and trend folders. Keep pre-existing flat publications in place."""
+    root = Path(root)
+    summary = root / "summary"
+    latest = root / "latest"
+    if summary.is_symlink() or summary.is_junction():
+        raise ValueError("analysis_summary_must_not_be_link")
+    if summary.is_dir():
+        return summary, summary
+    if (
+        summary.is_file()
+        or any((root / name).is_file() for name in (
+            "round_dft_parity.md", "training_parity.md", "training_parity_index.json"
+        ))
+        or any(latest.glob("*_MAE_by_epoch.*"))
+    ):
+        return root, latest
+    return summary, summary

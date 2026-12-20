@@ -1,5 +1,6 @@
 """Portable single-model Slurm array worker; uses the already activated environment."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,9 @@ def train(root, index):
         raise ValueError("Invalid SLURM_ARRAY_TASK_ID")
     name = names[index]
     directory = (root / name).resolve()
-    if directory.parent != root or not (directory / "mace_train.yaml").is_file():
+    external_cv = bool(plan.get("external_committee"))
+    required_file = "train.xyz" if external_cv else "mace_train.yaml"
+    if directory.parent != root or not (directory / required_file).is_file():
         raise ValueError("Invalid training model directory")
     marker = directory / "training_task_status.json"
     record = {
@@ -33,8 +36,22 @@ def train(root, index):
 
     save()
     try:
+        hashes = (plan.get("main_model") or {}).get("split_sha256")
+        if hashes:
+            for split in ("train", "valid"):
+                content = (root / "_shared_data" / f"{split}.xyz").read_bytes()
+                if hashlib.sha256(content).hexdigest() != hashes[split]:
+                    raise ValueError(f"Changed {split} partition")
+        command = (
+            [
+                sys.executable,
+                str(root / ("train_external_cv_fold.py" if external_cv else "train_multihead.py")),
+            ]
+            if external_cv or plan.get("replay")
+            else [sys.executable, "-m", "mace.cli.run_train", "--config", "mace_train.yaml"]
+        )
         completed = subprocess.run(
-            [sys.executable, "-m", "mace.cli.run_train", "--config", "mace_train.yaml"],
+            command,
             cwd=directory,
         )
         record.update(

@@ -1,11 +1,12 @@
 from copy import deepcopy
 
 
-def effective_relax_result(raw_result, review):
+def effective_relax_result(raw_result, review, *, thresholds=(1.0, 3.0)):
     """Derive a provenance-bound transient view; leave the signed result unchanged."""
-    from phase_agent.tools.relax_mc_batch.threshold_transition import reassess_verified_task
+    from phase_agent.tools.relax_mc_batch.threshold_transition import review_relax_task
 
-    derived_review = reassess_verified_task(raw_result, raw_result)
+    old, new = thresholds
+    derived_review = review_relax_task(raw_result, raw_result, old, new)
     for key in (
         "task_id",
         "structure_id",
@@ -23,7 +24,8 @@ def effective_relax_result(raw_result, review):
     monitor = outputs["extrapolation_monitor"]
     outputs["extrapolation_monitor"] = {
         **monitor,
-        "feature_difference_threshold": 3.0,
+        "feature_difference_threshold": new,
+        "failure_count": len(review["effective_failure_events"]),
         "extrapolation_failure": review["effective_failure"],
         "failures": deepcopy(review["effective_failure_events"]),
     }
@@ -43,8 +45,8 @@ def effective_relax_result(raw_result, review):
         result.pop("checks_passed")
         result.pop("relaxation_quality")
     result["threshold_transition"] = {
-        "old_threshold": 1.0,
-        "new_threshold": 3.0,
+        "old_threshold": old,
+        "new_threshold": new,
         "source_result_sha256": review["result_sha256"],
     }
     return result

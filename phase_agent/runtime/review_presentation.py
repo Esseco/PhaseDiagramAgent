@@ -53,6 +53,8 @@ def proposal_changes(record):
 
 
 def review_card(plan_id, record):
+    from phase_agent.runtime.decision_visibility import team_review
+
     proposal = record.get("agent_proposal") or {}
     action = proposal.get("raw_action") or {}
     tool = action.get("tool") or proposal.get("recommended_action")
@@ -143,6 +145,7 @@ def review_card(plan_id, record):
         else LABELS.get(tool, tool or "待审阅动作"),
         "purpose": proposal.get("expected_purpose") or proposal.get("reason") or "未记录",
         "reason": proposal.get("reason") or "未记录",
+        "team_review": team_review(action),
         "scope": scope,
         "target_count": None if region_mode else len(targets),
         "region_count": len(params.get("regions") or []) if region_mode else None,

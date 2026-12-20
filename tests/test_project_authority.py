@@ -2,6 +2,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from tests.test_decision_team import with_specialists
 
 from phase_agent.evidence.project_authority import (
     confirmed_configuration,
@@ -35,6 +36,11 @@ def facts(root=None):
             "newer": {"status": "validated_candidate"},
         },
     }
+
+
+def test_clean_project_uses_workspace_root_before_first_state(tmp_path):
+    state_path = tmp_path / ".phase" / "state.json"
+    assert current_project({}, state_path=state_path)["project_path"] == str(tmp_path)
 
 
 def test_active_initial_candidate_and_effective_settings_are_separated(tmp_path):
@@ -159,6 +165,7 @@ def test_outer_question_uses_current_model_even_when_previous_reply_is_old(tmp_p
 def test_approval_rejects_changed_content_without_replanning_or_execution(tmp_path, change):
     calls, executed = [], []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
         return {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "检查"}
@@ -178,7 +185,7 @@ def test_approval_rejects_changed_content_without_replanning_or_execution(tmp_pa
     write_json(handler.state_path, state)
     reply = handler([{"role": "user", "content": "同意"}], conversation_id="t")
     assert "变化" in reply
-    assert not executed and len(calls) == 1
+    assert not executed and [p.get("agent_role") for p in calls] == [None, "strategic"]
     assert read_json(handler.state_path, {})["pending_execution_policies"] == saved
 
 
@@ -351,7 +358,7 @@ def test_low_level_workflow_also_rejects_approval_after_model_file_change(tmp_pa
     executed = []
     handler = make_handler(
         tmp_path,
-        lambda p: {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "检查"},
+        with_specialists(lambda p: {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "检查"}),
         {"check_convergence": lambda **kw: executed.append(kw)},
     )
     initial = handler.workflow_kwargs["config_session"]["confirmed_snapshot"]["config"][
@@ -398,12 +405,12 @@ def test_status_read_does_not_silently_rebind_stale_saved_plan(tmp_path):
 
     handler = make_handler(
         tmp_path,
-        lambda payload: {
+        with_specialists(lambda payload: {
             "tool": "check_convergence",
             "parameters": {},
             "budget": 0,
             "reason": "检查",
-        },
+        }),
     )
     handler([{"role": "user", "content": "提出方案"}], conversation_id="t")
     state = read_json(handler.state_path, {})

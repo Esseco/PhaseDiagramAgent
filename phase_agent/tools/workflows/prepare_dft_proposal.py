@@ -53,12 +53,15 @@ def _preview_with_complete_feedback(action, state, config):
 def prepare_dft_proposal(action, state, decision_state, config, *, agent_client=None, revise):
     from phase_agent.configuration.schema.python_environments import dft_environment_error
 
-    environment_error = dft_environment_error(action, config)
-    if environment_error:
-        return DFTProposalPreparation(deepcopy(action), state, environment_error)
+    if (config.get("history_dft") or {}).get("enabled") is not True:
+        environment_error = dft_environment_error(action, config)
+        if environment_error:
+            return DFTProposalPreparation(deepcopy(action), state, environment_error)
     prepared, error = _preview_with_complete_feedback(action, state, config)
     if not error or agent_client is None:
         if not error and prepared is not None:
+            if environment_error := dft_environment_error(prepared, config):
+                return DFTProposalPreparation(deepcopy(action), state, environment_error)
             # The first approval is for the scientific DFT decision.  Keep the
             # selection preview for the decision record, but defer batch input
             # generation until that decision is approved.
@@ -114,6 +117,8 @@ def prepare_dft_proposal(action, state, decision_state, config, *, agent_client=
     if error:
         return DFTProposalPreparation(deepcopy(action), state, error)
     if prepared:
+        if environment_error := dft_environment_error(prepared, config):
+            return DFTProposalPreparation(deepcopy(revised_action), state, environment_error)
         parameters = prepared.setdefault("parameters", {})
         preview = parameters.pop("dft_input_preview", None)
         if preview is not None:

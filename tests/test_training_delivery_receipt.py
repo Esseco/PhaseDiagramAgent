@@ -88,6 +88,7 @@ def test_actual_approval_prepares_training_files_and_repeat_does_not_rebuild(tmp
     from phase_agent.configuration.session.create_config_draft import create_config_draft
     from phase_agent.tools.step_runner.file_protocol import read_json, write_json
     from tests.test_dft_comparison_csv import add_result
+    from tests.test_role_permissions_and_research_plan import TeamAction
     from tests.test_three_scientific_decisions import review as scientific_review
     from tests.test_unified_react_dialogue import make_handler
 
@@ -108,6 +109,8 @@ def test_actual_approval_prepares_training_files_and_repeat_does_not_rebuild(tmp
         search_assessment="Defer search until this model has been improved",
     )
 
+    team = TeamAction(action)
+
     def model(request):
         calls.append(
             {
@@ -119,7 +122,10 @@ def test_actual_approval_prepares_training_files_and_repeat_does_not_rebuild(tmp
                 ),
             }
         )
-        return deepcopy(action)
+        return team(request)
+
+    model.supports_expert_advice = True
+    model.supports_simulation = True
 
     def forbidden(*args, **kwargs):
         pytest.fail("Preparing approved inputs must not run training or submit jobs")
@@ -157,8 +163,9 @@ def test_actual_approval_prepares_training_files_and_repeat_does_not_rebuild(tmp
         "post_recovery_next_step_pending": True,
         "recovery_acknowledgement": {"source_stages": ["dft_single_point"]},
     }
-    for index in range(12):
-        add_result(state, task_id=f"dft-{index}")
+    # Meet the confirmed project's 50-frame trigger with independent geometries.
+    for index in range(50):
+        add_result(state, task_id=f"dft-{index}", cell=5 + index / 50)
     for index in range(2):
         task = deepcopy(state["tasks"][0])
         task.update(task_id=f"failed-{index}", status="failed")
@@ -188,7 +195,9 @@ def test_actual_approval_prepares_training_files_and_repeat_does_not_rebuild(tmp
     assert "结果：微调输入已生成" in approved
     assert str(folder) in approved and transfer["return_directory"] in approved
     assert "上传" in approved and "提交" in approved and "sbatch submit_all.sh" in approved
-    assert "9 个独立单 GPU 训练" in approved and "最多 4 个同时运行" in approved
+    assert "4 个独立单 GPU 训练" in approved and "最多 4 个同时运行" in approved
+    assert "DIRECT" in approved and "PT 目标 200 帧" in approved
+    assert job["report"]["split_counts"] == {"train": 40, "valid": 5, "test": 5}
     assert "DFT 本轮已回收" not in approved
     assert len(calls) == count_before_approval, calls
     original = (archive.stat().st_mtime_ns, hashlib.sha256(archive.read_bytes()).hexdigest())

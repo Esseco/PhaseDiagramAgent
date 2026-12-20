@@ -9,7 +9,7 @@ from phase_agent.science.mlip import mace_worker
     "case", ["four", "four_index1", "single", "missing", "bad_mean", "bad_index"]
 )
 def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatch, case):
-    import Process_AL_MC
+    import mlip_kit.layered_mc
 
     atoms = Atoms(
         "NaCoO2", positions=[[0, 0, 0], [1, 1, 1], [1, 0, 0], [0, 1, 0]], cell=[5, 5, 5], pbc=True
@@ -57,7 +57,7 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
             )
             return atoms
 
-    monkeypatch.setattr(Process_AL_MC, "LayeredOxide_MCOrderingClass", Runner)
+    monkeypatch.setattr(mlip_kit.layered_mc, "LayeredOxide_MCOrderingClass", Runner)
     monkeypatch.setattr(mace_worker, "_threshold_monitor_factory", lambda _: object())
     job = {
         "operation": "mc",
@@ -89,13 +89,13 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
 
 
 def test_mc_rejects_backend_that_cannot_prove_main_model_ranking(tmp_path, monkeypatch):
-    import Process_AL_MC
+    import mlip_kit.layered_mc
 
     class LegacyRunner:
         def __init__(self, **kwargs):
             raise AssertionError("must reject before model initialization")
 
-    monkeypatch.setattr(Process_AL_MC, "LayeredOxide_MCOrderingClass", LegacyRunner)
+    monkeypatch.setattr(mlip_kit.layered_mc, "LayeredOxide_MCOrderingClass", LegacyRunner)
     monkeypatch.setattr(mace_worker, "_threshold_monitor_factory", lambda _: object())
     with pytest.raises(RuntimeError, match="mc_backend_main_model_energy_required"):
         mace_worker.run_mace_worker(

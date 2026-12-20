@@ -6,7 +6,45 @@ from phase_agent.tools.step_runner.check_node_role import check_node_role
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
 
 
-def submit_prepared_jobs(state_path, *, scheduler, node_role=None, limit=None):
+def dft_submission_check(state, batch, confirmation):
+    """Require a fresh, content-bound acknowledgement at the scheduler boundary."""
+    import hashlib
+    import json
+    import secrets
+    from pathlib import Path
+    from phase_agent.evidence.dft_round_status import is_dft_batch
+
+    ids = set(batch.get("task_ids") or [])
+    members = [t for t in state.get("tasks") or [] if t.get("task_id") in ids
+               or t.get("slurm_batch_id") == batch["batch_id"]]
+    if not is_dft_batch(batch, members):
+        return None
+    scope = {k: batch.get(k) for k in ("batch_id", "checksum", "remote_path", "script_path",
+                                       "task_ids", "planned_cost", "manifest_path")}
+    scope["tasks"] = [
+        {k: t.get(k) for k in ("task_id", "task_checksum", "stage", "model_version",
+                              "structure_id", "input_structure_sha256", "parameters", "resource_profile")}
+        for t in members
+    ]
+    digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode())
+    for key in ("manifest_path", "script_path"):
+        if batch.get(key) and Path(batch[key]).is_file():
+            digest.update(Path(batch[key]).read_bytes())
+    fingerprint = digest.hexdigest()
+    pending = batch.get("dft_confirmation") or {}
+    if pending.get("fingerprint") != fingerprint:
+        pending = {"fingerprint": fingerprint, "code": secrets.token_hex(12)}
+        batch["dft_confirmation"] = pending
+    if confirmation and confirmation == pending.get("code"):
+        batch.pop("dft_confirmation")
+        return None
+    return {"status": "dft_confirmation_required", "batch_id": batch["batch_id"],
+            "task_ids": sorted(ids | {t["task_id"] for t in members}),
+            "planned_cost": batch.get("planned_cost"), "confirmation_code": pending["code"],
+            "instruction": "本批 DFT 尚未提交。请先向用户核对批次和预算，明确同意后才可使用本次确认码。"}
+
+
+def submit_prepared_jobs(state_path, *, scheduler, node_role=None, limit=None, confirm_dft=None):
     check_node_role("login", role=node_role)
     state = read_json(state_path, {}) or {}
     submitted = []
@@ -25,6 +63,10 @@ def submit_prepared_jobs(state_path, *, scheduler, node_role=None, limit=None):
             continue
         if limit is not None and len(submitted) >= int(limit):
             break
+        check = dft_submission_check(state, batch, confirm_dft)
+        if check:
+            write_json(state_path, state)
+            return {**check, "state": state, "submitted": submitted}
         # Persist intent before contacting the scheduler.  A disconnect after
         # scheduler acceptance therefore becomes an explicit uncertain state,
         # never an automatic duplicate submission.

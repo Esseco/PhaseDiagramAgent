@@ -69,9 +69,16 @@ def test_batch_retry_is_atomic_and_preserves_original_tasks():
     assert all(x["status"] == "pending" for x in result["tasks"])
 
 
-def test_batch_rejects_existing_retry_without_partial_state():
+@pytest.mark.parametrize(
+    "prior",
+    [
+        {"task_id": "old", "task_key": "k1:retry:1"},
+        {"task_id": "old", "task_key": "other", "retry_of": "m1", "status": "completed"},
+    ],
+)
+def test_batch_rejects_existing_retry_without_partial_state(prior):
     s = data()
-    s["tasks"].append({"task_id": "old", "task_key": "k1:retry:1"})
+    s["tasks"].append(prior)
     before = deepcopy(s)
     result = _restart_failed_task(
         action={
@@ -155,6 +162,7 @@ def test_advisory_repair_ignores_cumulative_old_task_count():
 
 def test_proposer_admits_only_listed_batch_mc_retry_targets():
     from phase_agent.agents.strategic.propose_tool_action import propose_agent_tool_action
+    from tests.test_decision_team import with_specialists
 
     state = {
         "config_version": "c",
@@ -168,11 +176,14 @@ def test_proposer_admits_only_listed_batch_mc_retry_targets():
         "budget": 0,
     }
     result = propose_agent_tool_action(
-        state, agent_client=lambda _: action, allowed_tools=["restart_failed_task"]
+        state,
+        agent_client=with_specialists(lambda _: action),
+        allowed_tools=["restart_failed_task"],
     )
     assert result["tool"] == "restart_failed_task" and result["target_ids"] == ["m0", "m1"]
     bad = {**action, "target_ids": ["m0", "other"]}
     result = propose_agent_tool_action(
-        state, agent_client=lambda _: bad, allowed_tools=["restart_failed_task"]
+        state, agent_client=with_specialists(lambda _: bad), allowed_tools=["restart_failed_task"]
     )
     assert result["tool"] != "restart_failed_task"
+    assert "retryable scientific task_id" in result["fallback_reason"]

@@ -23,7 +23,7 @@ def call_review(handler, state, digest, decision="approve", operator="agent"):
     with (
         patch("phase_agent.runtime.chat_review.read_json", return_value=state) as read_state,
         patch(
-            "phase_agent.runtime.chat_review.build_status_summary", return_value={"summary_id": "v"}
+            "phase_agent.runtime.chat_review.approval_state_version", return_value="v"
         ),
         patch(
             "phase_agent.evidence.project_authority.project_identity",

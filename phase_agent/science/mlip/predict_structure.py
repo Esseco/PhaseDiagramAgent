@@ -31,7 +31,6 @@ def predict_structure(job):
             {
                 **parameters,
                 "framework": parameters.get("framework", "mace"),
-                "local_repo_path": parameters.get("local_repo_path"),
                 "model_name": parameters.get("model_name") or parameters.get("mlip_version"),
             },
             model_path=path,

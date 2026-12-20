@@ -2,6 +2,20 @@ import pytest
 from phase_agent.agents.reliability.extrapolation_round import assess_recovered_round
 
 
+def test_mh1_initial_threshold_is_not_refresh_evidence():
+    from phase_agent.agents.reliability.extrapolation_round import _monitor_observation
+
+    row = task(1)
+    row["outputs"]["mlip_name"] = "MACE"
+    row["outputs"]["extrapolation_monitor"].update(
+        final_feature_difference=472.55, feature_difference_threshold=500.0
+    )
+    assert _monitor_observation(row, round_kind="relax_mc")["monitor_complete"]
+    assert not _monitor_observation(row, round_kind="epoch_refresh")["monitor_complete"]
+    row["parameters"] = {"feature_difference_threshold": 50.0}
+    assert not _monitor_observation(row, round_kind="relax_mc")["monitor_complete"]
+
+
 def task(i, failure=False):
     return {
         "task_id": str(i),
@@ -64,6 +78,32 @@ def test_missing_monitor_mc_scope_and_bad_model_are_not_safe():
         assess_recovered_round(
             data, model_version="other", scope_complete=True, round_kind="epoch_refresh"
         )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "threshold", "expected_fraction"),
+    [("MACE", 20.0, 0.5), ("MACE", 30.0, 0.5), ("MACE", 50.0, None), ("M3GNet", 20.0, None)],
+)
+def test_epoch_refresh_uses_recovered_mace_monitor(model_name, threshold, expected_fraction):
+    rows = [task(0, True), task(1)]
+    for row, score in zip(rows, (threshold + 1, 10.0), strict=True):
+        row["parameters"] = {"model_refresh_operation": "relax", "feature_difference_threshold": threshold}
+        outputs = row["outputs"]
+        outputs["mlip_name"] = model_name
+        monitor = outputs["extrapolation_monitor"]
+        monitor["feature_difference_threshold"] = threshold
+        monitor["final_feature_difference"] = score
+        if monitor["extrapolation_failure"]:
+            monitor["failures"] = [{"score": score}]
+    result = assess_recovered_round(
+        rows,
+        model_version="m",
+        scope_complete=True,
+        round_kind="epoch_refresh",
+        refresh_threshold=3.0,
+    )
+    assert result["failure_fraction"] == expected_fraction
+    assert result["direct_sampling_required"] is (True if expected_fraction is not None else None)
 
 
 def test_single_point_not_relaxed_is_not_denominator():
@@ -224,53 +264,15 @@ def test_refresh_gate_yields_to_mandatory_direct():
     assert run_model_refresh_gate(state, {}, registry={}, context={}) is None
 
 
-@pytest.mark.parametrize("kind", ["epoch_refresh"])
-def test_trigger_proposes_direct_through_existing_action_graph(kind):
+def test_trigger_proposes_parent_first_through_existing_action_graph():
     from phase_agent.tools.workflows.initial_tool_proposal import select_initial_proposal
 
     tasks = [task(i, i == 0) for i in range(10)]
-    if kind == "epoch_refresh":
-        state = {
-            "active_model_version": "m",
-            "tasks": tasks,
-            "model_refresh": {"new_model_version": "m", "task_ids": [str(i) for i in range(10)]},
-        }
-    else:
-        observations = [
-            {
-                "structure_id": str(i),
-                "identity_scheme": "periodic_input_v1",
-                "monitor_complete": True,
-                "extrapolation_failure": i == 0,
-            }
-            for i in range(10)
-        ]
-        state = {
-            "active_model_version": "m",
-            "tasks": [
-                {
-                    "task_id": "mc",
-                    "model_version": "m",
-                    "stage": "deep_search",
-                    "status": "completed",
-                    "relax_mc_bundle_id": "b",
-                    "outputs": {
-                        "relaxation_observations": observations,
-                        "relaxation_observations_complete": True,
-                        "actual_mc_steps": 9,
-                    },
-                }
-            ],
-            "relax_mc_batches": {
-                "b": {
-                    "model_version": "m",
-                    "status": "completed",
-                    "formal_recovery_status": "accepted",
-                    "import_checksum": "sha",
-                    "result_summary": {"task_count": 1},
-                }
-            },
-        }
+    state = {
+        "active_model_version": "m",
+        "tasks": tasks,
+        "model_refresh": {"new_model_version": "m", "task_ids": [str(i) for i in range(10)]},
+    }
     state["upload_layout"] = {"model_rounds": {"m": 3}}
     state["pending_execution_policies"] = {}
     called = []
@@ -280,16 +282,25 @@ def test_trigger_proposes_direct_through_existing_action_graph(kind):
         config={"agent": {"allowed_tools": ["prepare_local_batch_files"]}},
         context={},
         decision_state={},
-        registry={"prepare_local_batch_files": {"handler": lambda **kw: None}},
+        registry={"prepare_local_batch_files": {"handler": lambda **kw: called.append(kw)}},
         agent_client=lambda payload: None,
         invocation_id="test",
         propose=lambda decision, **kwargs: {
-            "operation": "sample_direct_extrapolation", "tool": "prepare_local_batch_files",
-            "parameters": {"mode": "direct_extrapolation", "target": 100,
-                           "scope_id": decision["decision_context"]["mandatory_direct_round"]["scope_id"],
-                           "round_evidence_digest": decision["decision_context"]["mandatory_direct_round"]["evidence_digest"]},
-            "task_key": "direct-test", "budget": 0.0,
-            "reason": "Strategic accepted", "expected_purpose": "DIRECT review"},
+            "operation": "prepare_parent_first_recovery",
+            "tool": "prepare_local_batch_files",
+            "parameters": {
+                "mode": "parent_first_recovery_inputs",
+                "direct_target": 100,
+                "scope_id": decision["decision_context"]["mandatory_direct_round"]["scope_id"],
+                "round_evidence_digest": decision["decision_context"]["mandatory_direct_round"][
+                    "evidence_digest"
+                ],
+            },
+            "task_key": "parent-first-test",
+            "budget": 0.0,
+            "reason": "Strategic accepted",
+            "expected_purpose": "Parent-first recovery review",
+        },
         revise=None,
         prepare_debug=None,
         is_verified_second=None,
@@ -298,11 +309,10 @@ def test_trigger_proposes_direct_through_existing_action_graph(kind):
         record_id_factory=lambda current, invocation: "record",
     )
     action = result["proposal"]["raw_action"]
-    assert (
-        action["operation"] == "sample_direct_extrapolation"
-        and action["parameters"]["target"] == 100
-    )
-    assert action["parameters"]["scope_id"] == ("epoch_refresh" if kind == "epoch_refresh" else "b")
+    assert action["operation"] == "prepare_parent_first_recovery"
+    assert action["parameters"]["direct_target"] == 100
+    assert action["parameters"]["scope_id"] == "epoch_refresh"
+    assert action["parameters"]["round_evidence_digest"]
     assert result["_proposal_selected"] and not called
 
 
@@ -378,7 +388,7 @@ def test_completed_direct_requires_quarantine_before_followup(monkeypatch):
     assert unquarantined_direct_round(state) is None
 
 
-def test_strategic_can_propose_perturbation_route_bound_to_round(monkeypatch):
+def test_strategic_cannot_start_legacy_perturbation_even_when_bound_to_round(monkeypatch):
     from phase_agent.agents.reliability import extrapolation_round
     from phase_agent.tools.workflows.initial_tool_proposal import select_initial_proposal
     monkeypatch.setattr(extrapolation_round, 'required_direct_round', lambda state: {'scope_id':'epoch_refresh', 'evidence_digest':'bound', 'failure_fraction':0.1})
@@ -391,7 +401,9 @@ def test_strategic_can_propose_perturbation_route_bound_to_round(monkeypatch):
         agent_client=lambda payload:None, invocation_id='i', propose=lambda *a, **k: action, revise=None,
         prepare_debug=None, is_verified_second=None, mc_block=None, model_failed=None,
         record_id_factory=lambda *a:'record')
-    assert result['_proposal_selected'] and result['proposal']['raw_action']['operation'] == 'prepare_perturbation_recovery'
+    assert result["status"] == "not_configured" and not result["submitted"]
+    assert "new_recovery_requires_parent_first_perturbation" in result["reason"]
+    assert "proposal" not in result
 
 
 def test_perturbation_waits_for_all_mh1_results(monkeypatch):

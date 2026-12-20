@@ -195,6 +195,7 @@ def test_semantic_evidence_uses_same_registration_facts_as_scientific_entry(tmp_
 @pytest.mark.parametrize("message", ["继续", "接着往下做，先把下一步方案给我看"])
 def test_real_chat_entry_revises_conflict_and_waits_for_approval(tmp_path, monkeypatch, message):
     import json
+    from tests.test_simulation_agent import SimulationModel
     from phase_agent.runtime.chat_application import RunWorkflowChatHandler
     from phase_agent.runtime import studio_runtime
     from phase_agent.configuration.session.create_config_draft import create_config_draft
@@ -210,9 +211,14 @@ def test_real_chat_entry_revises_conflict_and_waits_for_approval(tmp_path, monke
     other = next(b for b in manager.data["branches"] if b not in action["target_ids"])
     calls = []
     proposals = []
+    team = SimulationModel()
 
     def model(payload):
         calls.append(payload)
+        if payload.get("mode") in {
+            "team_consultation", "expert_assessment", "simulation_plan", "simulation_diagnosis"
+        }:
+            return team(payload)
         if payload.get("semantic_dialogue"):
             return {"kind": "advance"}
         context = payload.get("decision_context") or {}
@@ -237,6 +243,8 @@ def test_real_chat_entry_revises_conflict_and_waits_for_approval(tmp_path, monke
             else action["target_ids"],
         }
 
+    model.supports_expert_advice = True
+    model.supports_simulation = True
     forbidden = Mock(side_effect=AssertionError("unapproved task must not execute"))
     handler = RunWorkflowChatHandler(
         {
@@ -266,6 +274,7 @@ def test_real_chat_entry_revises_conflict_and_waits_for_approval(tmp_path, monke
     ]
     saved = next(iter(after["pending_execution_policies"].values()))["agent_proposal"]["raw_action"]
     assert saved["target_ids"] == [other]
+    assert "exploration" in {row["role"] for row in saved["_decision_team"]["advice"]}
     assert after["tasks"] == state["tasks"]
     assert "同意" in text or "审批" in text
     assert "already have Relax tasks" not in text

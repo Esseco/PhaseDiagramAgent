@@ -52,6 +52,8 @@ def parse_vasp_result(directory, *, exit_code=0, parser=None):
             "energy_unit": "eV",
             "converged": converged,
             "xml_complete": xml_complete,
+            "electronic_converged": bool(parsed.converged_electronic)
+            if xml_complete and hasattr(parsed, "converged_electronic") else None,
             "dft_code": "VASP",
             "dft_version": getattr(parsed, "vasp_version", None),
             "ionic_steps": len(getattr(parsed, "ionic_steps", []) or []),

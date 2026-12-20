@@ -9,6 +9,7 @@ from phase_agent.science.mc.schedule_tiered_mc import (
     _hb_improvement_class,
 )
 from phase_agent.science.mc.second_round_state import first_round_source
+from tests.test_decision_team import with_specialists
 
 
 def candidate(i, gap=0.015):
@@ -334,6 +335,8 @@ def test_mc_dry_run_calls_no_handlers_and_creates_no_tasks(mode, tmp_path, monke
     monkeypatch.setattr(subprocess, "run", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     manager, state, config = _completed_relax_fixture(tmp_path)
+    # Standalone MC allocation is available after the unified initial search.
+    state["initial_direct_sampling"] = {"status": "completed"}
     state["search_mode"] = mode
     before = deepcopy(state)
     action = choose_debug_next_action(
@@ -353,8 +356,8 @@ def test_mc_dry_run_calls_no_handlers_and_creates_no_tasks(mode, tmp_path, monke
         context={"manager": manager},
         execution_mode="dry_run",
         max_steps=1,
-        agent_client=lambda request: deepcopy(
-            plan if request.get("mode") == "adaptive_plan" else action
+        agent_client=with_specialists(
+            lambda request: deepcopy(plan if request.get("mode") == "adaptive_plan" else action)
         ),
         state_path=tmp_path / "dry-state.json",
     )
@@ -407,11 +410,11 @@ def test_mc_worker_leaves_library_default_stopping_threshold_untouched(
             return None
 
     monkeypatch.setitem(
-        sys.modules, "Process_AL_MC", SimpleNamespace(LayeredOxide_MCOrderingClass=FakeMC)
+        sys.modules, "mlip_kit.layered_mc", SimpleNamespace(LayeredOxide_MCOrderingClass=FakeMC)
     )
     monkeypatch.setitem(
         sys.modules,
-        "Process_AL_MC.MC_sample",
+        "mlip_kit.layered_mc.engine",
         SimpleNamespace(
             InitialExtrapolationFailure=type("InitialExtrapolationFailure", (Exception,), {})
         ),

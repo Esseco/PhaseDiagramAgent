@@ -49,3 +49,25 @@ def test_current_only_hull_rejects_missing_model_round():
         mc_model_snapshot(state, "m1")
     with pytest.raises(ValueError):
         _latest_diagram_history(state, diagram, "m1")
+
+
+def test_accepted_refresh_keeps_only_receipted_records():
+    from phase_agent.tools.relax_mc_batch.plan import _accepted_refresh_history, payload_checksum
+
+    state, diagram = current_sample()
+    state["active_model_version"] = "m1"
+    state["phase_records"][0]["phase"] = "O3"
+    state["phase_diagrams_by_model"] = {"m1": diagram}
+    state["model_refresh"].update(status="completed", refresh_hull_version="v",
+                                  external_receipt=dict(version="v", entries=1))
+    diagram["entries"].append(dict(diagram["entries"][0], record_id="reclassified"))
+    scope = dict(version="v", exclude_record_ids=["reclassified"],
+                 digest=payload_checksum([("new", "b" * 64, "O3", -3.0)]))
+    assert _accepted_refresh_history(state, "m1", scope) == state["phase_records"]
+    assert len(diagram["entries"]) == 2
+    for change in [dict(version="old"), dict(exclude_record_ids=[]), dict(digest="bad")]:
+        with pytest.raises(ValueError):
+            _accepted_refresh_history(state, "m1", scope | change)
+    diagram["entries"][0]["source_version"] = "m0"
+    with pytest.raises(ValueError):
+        _accepted_refresh_history(state, "m1", scope)

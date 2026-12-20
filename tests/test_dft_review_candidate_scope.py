@@ -206,6 +206,33 @@ def geometry_handler_case(tmp_path, monkeypatch):
     return state, action, context, path, digest, reservations
 
 
+def test_frozen_static_ediff_override_is_limited_to_the_selected_tasks(geometry_handler_case):
+    _, action, context, _, _, _ = geometry_handler_case
+    defaults = {"incar_settings": {"static": {"EDIFF": 1e-5, "IVDW": 0}}}
+    context["effective_config"]["dft"]["parameters"] = defaults
+    action["parameters"]["static_ediff_per_atom"] = 5e-5
+
+    result = create_dft_selection_handler()(action=action, context=context)
+
+    assert len(result["tasks"]) == 1
+    assert result["tasks"][0]["parameters"]["incar_settings"]["static"] == {
+        "EDIFF_PER_ATOM": 5e-5,
+        "IVDW": 0,
+    }
+    assert defaults["incar_settings"]["static"] == {"EDIFF": 1e-5, "IVDW": 0}
+
+
+def test_invalid_static_ediff_is_rejected_before_reservation(geometry_handler_case):
+    _, action, context, _, _, reservations = geometry_handler_case
+    action["parameters"]["static_ediff_per_atom"] = False
+
+    result = create_dft_selection_handler()(action=action, context=context)
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "invalid_static_ediff_per_atom"
+    assert not reservations
+
+
 @pytest.mark.parametrize("dft_action", ["DFT_SINGLE_POINT", "DFT_RELAX"])
 @pytest.mark.parametrize(
     "failure",

@@ -13,9 +13,11 @@ from phase_agent.analysis.phase.refresh_identified_phases import refresh_identif
 from phase_agent.analysis.phase.ensure_phase_identification import ensure_phase_identification
 from phase_agent.persistence.ledger.collect_calculation_results import collect_calculation_results
 from phase_agent.persistence.ledger.coverage_report import coverage
-
-
-TERMINAL = {"completed", "failed", "timeout", "cancelled"}
+from phase_agent.tools.state.reconcile_task_results import (
+    TERMINAL_STATUSES as TERMINAL,
+    merge_task_result,
+    task_positions_by_id,
+)
 
 
 def phase_records_checksum(records):
@@ -46,6 +48,7 @@ def apply_scientific_feedback(
     active_model_version=None,
     phase_references=None,
     phase_identification_cache_path=None,
+    _revalidated_task_ids=(),
     _owned=False,
 ):
     """Persist each terminal result once, then rebuild hull/reward summaries."""
@@ -81,13 +84,10 @@ def apply_scientific_feedback(
     candidates = {}
     from phase_agent.persistence.ledger.mc_energy_repair import missing_verified_repair_tasks
 
-    repair_replay_ids = {t["task_id"] for t in missing_verified_repair_tasks(current)}
-    # Preserve the first matching task, as the previous linear lookup did.
-    task_positions = {}
-    for position, task in enumerate(current.get("tasks") or []):
-        identifier = task.get("task_id")
-        if isinstance(identifier, str):
-            task_positions.setdefault(identifier, position)
+    replay_ids = {t["task_id"] for t in missing_verified_repair_tasks(current)}
+    replay_ids.update(_revalidated_task_ids)
+    task_positions = task_positions_by_id(current.get("tasks") or [])
+    settled_ids = set(current.get("processed_task_ids") or [])
     processed_ids = {identifier for identifier in processed if isinstance(identifier, str)}
 
     def was_processed(identifier):
@@ -133,8 +133,14 @@ def apply_scientific_feedback(
                 }
             )
             continue
+        # Recovery passes the raw batch again. Never let a later report replace
+        # the receipt already used for settlement, even on the first feedback pass.
+        if incoming.get("status") not in TERMINAL and (
+            was_processed(task_id) or (prior or {}).get("status") in TERMINAL
+        ):
+            continue
         if was_processed(task_id):
-            if task_id in repair_replay_ids and prior is not None:
+            if task_id in replay_ids and prior is not None:
                 result = deepcopy(prior)
             else:
                 if incoming.get("stage") not in DFT_STAGES or prior is None:
@@ -144,8 +150,15 @@ def apply_scientific_feedback(
                     rejected.append({"task_id": task_id, "reason": checked["reason"]})
                     continue
                 result = checked.get("result", deepcopy(prior))
+        elif (
+            prior
+            and prior.get("status") in TERMINAL
+            and (task_id in settled_ids or task_id in candidates)
+        ):
+            candidates[task_id] = prior
+            continue
         else:
-            result = {**deepcopy(prior or {}), **deepcopy(incoming)}
+            result = deepcopy(merge_task_result(prior or {}, incoming))
         if prior is not None:
             current["tasks"][position] = result
         else:
@@ -199,17 +212,29 @@ def apply_scientific_feedback(
     )
     processed = current.setdefault("feedback_processed_task_ids", [])
     processed_ids = {identifier for identifier in processed if isinstance(identifier, str)}
-    for task in current.get("tasks", []):
-        if task.get("task_id") in invalid:
+    for position, task in enumerate(current.get("tasks", [])):
+        task_id = task.get("task_id")
+        if task_id in invalid or task_positions.get(task_id, position) != position:
             continue
-        if task.get("task_id") in candidates or (
-            was_processed(task.get("task_id")) and task.get("stage") in DFT_STAGES
-        ):
-            candidates[task.get("task_id")] = task
+        if task_id in candidates or (was_processed(task_id) and task.get("stage") in DFT_STAGES):
+            candidates[task_id] = task
+    phase_record_ids = {row.get("record_id") for row in current["phase_records"]}
     for incoming in candidates.values():
         result = deepcopy(incoming)
         task_id = result.get("task_id")
         if not task_id or result.get("status") not in TERMINAL:
+            continue
+        if result.get("mp_reference_id"):
+            if not was_processed(task_id) and result["status"] == "completed":
+                from phase_agent.tools.workflows.mp_competing_workflow import recover
+
+                try:
+                    recover(result)
+                except (ValueError, TypeError, KeyError, OSError) as error:
+                    rejected.append({"task_id": task_id, "reason": str(error)})
+                    continue
+                processed.append(task_id)
+                processed_ids.add(task_id)
             continue
         structure_id = result.get("structure_id") or result.get("object_id")
         if structure_id not in manager.data.get("structures", {}):
@@ -229,7 +254,7 @@ def apply_scientific_feedback(
         is_refresh = was_processed(task_id)
         if (
             is_refresh
-            and task_id not in repair_replay_ids
+            and task_id not in replay_ids
             and (result.get("stage") not in DFT_STAGES or not assessment_changed(current, result))
         ):
             continue
@@ -249,7 +274,7 @@ def apply_scientific_feedback(
             manager, structure_id, result, ledger_path=None, refresh_existing=is_refresh
         )
         if not is_refresh:
-            _record_cost_observation(current, result, manager, structure_id, task=prior)
+            _record_cost_observation(current, result, manager, structure_id)
         from phase_agent.analysis.feedback.dft_result_products import record_dft_products
 
         record_dft_products(
@@ -269,14 +294,13 @@ def apply_scientific_feedback(
         # Recovery perturbations are a training pool, not phase-diagram samples.
         if result.get("perturbation_batch_id") and result.get("stage") == "relax_and_feature":
             phase_record = None
-        if phase_record and phase_record["record_id"] not in {
-            row.get("record_id") for row in current["phase_records"]
-        }:
+        if phase_record and phase_record["record_id"] not in phase_record_ids:
+            phase_record_ids.add(phase_record["record_id"])
             current["phase_records"].append(phase_record)
             if not is_refresh:
                 feedback_rows.append({**result, "phase_record": phase_record})
 
-    _restore_revalidated_phase_records(current, manager)
+    _restore_revalidated_phase_records(current, manager, _revalidated_task_ids)
     refresh_identified_phases(current)
     # Preserve the existing cached classification for dataset/phase consumers.
     phases = {r.get("source_task_id"): r for r in current.get("phase_records", [])}
@@ -285,17 +309,6 @@ def apply_scientific_feedback(
         if phase:
             record["actual_phase"] = phase.get("phase")
             record["phase_identification"] = deepcopy(phase.get("phase_identification"))
-    from pathlib import Path
-    from phase_agent.analysis.feedback.dft_result_products import export_dft_products
-
-    dft_export_reused = (
-        not accepted
-        and not refreshed
-        and not rejected
-        and bool(export_dft_products(current, phase_diagram_directory, check_reuse_only=True))
-    )
-    if not dft_export_reused:
-        export_dft_products(current, phase_diagram_directory)
     selected_model = active_model_version or current.get("active_model_version")
     if selected_model is not None:
         current["active_model_version"] = selected_model
@@ -340,18 +353,16 @@ def apply_scientific_feedback(
             _record_rewards(current, previous, diagrams, feedback_rows)
     current["coverage"] = coverage(manager.data, manager.stages, manager.stage_labels)
     current["agent_state_summary"] = summarize_agent_state(current)
-    from phase_agent.analysis.feedback.export_dft_products import publish_output_catalog
+    from phase_agent.analysis.feedback.dft_result_products import export_dft_products
+    from phase_agent.analysis.feedback.export_dft_products import ensure_output_catalog
 
-    catalog_ready = (
-        dft_export_reused
-        and not diagram_updated
-        and (
-            phase_diagram_directory is None
-            or (Path(phase_diagram_directory) / "README.md").is_file()
-        )
-    )
-    if not catalog_ready:
-        publish_output_catalog(current, phase_diagram_directory)
+    # Publish once, with the new hull and the matching DFT statistics already in state.
+    if accepted or refreshed or rejected or not export_dft_products(
+        current, phase_diagram_directory, check_reuse_only=True
+    ):
+        export_dft_products(current, phase_diagram_directory)
+    else:
+        ensure_output_catalog(current, phase_diagram_directory, changed=diagram_updated)
     if ledger_path is not None and (accepted or refreshed):
         manager.save(ledger_path)
     publish(current, manager, current.get("confirmed_config") or {})
@@ -364,7 +375,7 @@ def apply_scientific_feedback(
     }
 
 
-def _restore_revalidated_phase_records(state, manager):
+def _restore_revalidated_phase_records(state, manager, revalidated=()):
     """Re-admit saved evidence only; never replay ledger writes or cost settlement."""
     from phase_agent.persistence.ledger.collect_calculation_results import _phase_record
 
@@ -375,7 +386,8 @@ def _restore_revalidated_phase_records(state, manager):
         task_id = record.get("source_task_id")
         task = tasks.get(task_id)
         if (
-            record.get("status") != "excluded_invalid_result"
+            (record.get("status") != "excluded_invalid_result"
+             and not (task_id in revalidated and record.get("status") == "excluded_extrapolation_failure"))
             or task_id in invalid
             or task_id not in processed
             or not task
@@ -462,16 +474,11 @@ def _cost(value):
     return float(value or 0)
 
 
-def _record_cost_observation(state, result, manager, structure_id, *, task=None):
+def _record_cost_observation(state, result, manager, structure_id):
     raw_actual = result.get("actual_cost")
     actual = _cost(raw_actual) if raw_actual is not None else None
     estimated = result.get("estimated_cost")
-    if task is None:
-        task = next(
-            (row for row in state.get("tasks", []) if row.get("task_id") == result.get("task_id")),
-            {},
-        )
-    planned = float(task.get("planned_relative_cost", 0) or 0)
+    planned = float(result.get("planned_relative_cost", 0) or 0)
     record = manager.data["structures"].get(structure_id) or {}
     atoms = (record.get("metadata") or {}).get("atom_count") or result.get("outputs", {}).get(
         "atom_count"
@@ -487,9 +494,7 @@ def _record_cost_observation(state, result, manager, structure_id, *, task=None)
             "actual_cost_known": actual is not None,
             "actual_gpu_core_hours": result.get("actual_gpu_core_hours"),
             "status": result.get("status"),
-            "runtime_observation": deepcopy(
-                result.get("runtime_observation") or task.get("runtime_observation") or {}
-            ),
+            "runtime_observation": deepcopy(result.get("runtime_observation") or {}),
             "actual_mc_steps": result.get("actual_mc_steps"),
         }
     )
@@ -541,8 +546,41 @@ def _record_convergence_round(state, previous, current):
         return
     if not before.get("entries") or not after.get("entries"):
         return
-    old = {row.get("structure_id"): row for row in before["entries"]}
-    new = {row.get("structure_id"): row for row in after["entries"]}
+    from collections import Counter
+
+    counts_before = Counter(row.get("structure_id") for row in before["entries"])
+    counts_after = Counter(row.get("structure_id") for row in after["entries"])
+    duplicated = {key for counts in (counts_before, counts_after) for key, n in counts.items() if n > 1}
+
+    def frame_map(entries):
+        result = {}
+        for row in entries:
+            identity = row.get("structure_id")
+            if not isinstance(identity, str) or not identity:
+                return None
+            if identity in duplicated:
+                sha = row.get("structure_sha256")
+                if not isinstance(sha, str) or not sha:
+                    return None
+                identity = identity + ":frame:" + sha
+            if identity in result:
+                return None
+            result[identity] = row
+        return result
+
+    old, new = frame_map(before["entries"]), frame_map(after["entries"])
+    if old is None or new is None:
+        evidence = {"method": method, "previous_version": before.get("version"),
+                    "current_version": after.get("version"), "hull_change": None,
+                    "ground_state_ids": [], "ground_state_unchanged": None,
+                    "reason": "ambiguous_structure_frame_identity"}
+        state.setdefault("convergence_history", []).append(evidence)
+        epoch = next((row for row in reversed(state.get("model_update_epochs") or [])
+                      if row.get("model_version") == version), None)
+        if epoch is not None:
+            epoch.update(hull_change=None, ground_state_unchanged=None,
+                         convergence_evidence_method=method, hull_version=after.get("version"))
+        return
     common = set(old) & set(new)
     hull_change = max(
         (abs(float(old[key]["ehull"]) - float(new[key]["ehull"])) for key in common), default=None

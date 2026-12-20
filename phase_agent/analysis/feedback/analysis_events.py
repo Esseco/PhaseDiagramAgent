@@ -4,6 +4,8 @@ from contextvars import ContextVar
 from hashlib import sha256
 import json
 from pathlib import Path
+import logging
+from tempfile import TemporaryDirectory
 
 from phase_agent.analysis.feedback.analysis_steps import (
     publish_step,
@@ -15,6 +17,7 @@ from phase_agent.analysis.feedback.versioned_products import validate_bundle
 from phase_agent.evidence.model_epoch import model_epoch
 
 
+DERIVED_FILES = ("ehull.png", "voltage_curve.png", "voltage_curve.csv", "voltage_curve_status.json")
 ACTIVE_RELAX = ContextVar("analysis_active_relax", default=None)
 
 
@@ -61,13 +64,9 @@ def phase_event(state, root, publication=None):
     ):
         raise ValueError("analysis_step_hull_binding_invalid")
     event_id = "phase:" + str(model) + ":" + str(hull)
+    derived = {name: directory / name for name in DERIVED_FILES if (directory / name).is_file()}
     existing = _existing(root, epoch, event_id)
     if existing:
-        derived = {
-            name: directory / name
-            for name in ("voltage_curve.png", "voltage_curve.csv", "voltage_curve_status.json")
-            if (directory / name).is_file()
-        }
         if derived:
             try:
                 return refresh_derived_files(root, epoch, existing, derived)
@@ -87,16 +86,14 @@ def phase_event(state, root, publication=None):
                 and info.get("hull_version") == hull
             ):
                 _validate_step(root / epoch / "phase_diagram" / row["directory"], row)
-                return row
+                return refresh_derived_files(root, epoch, row, derived)
     files = {
         name: directory / name
         for name in ("main.png", "hd_cross.png", "phase_diagram.json", "report.md")
     }
     if (directory / "phase_diagram.csv").is_file():
         files["phase_diagram.csv"] = directory / "phase_diagram.csv"
-    for name in ("voltage_curve.png", "voltage_curve.csv", "voltage_curve_status.json"):
-        if (directory / name).is_file():
-            files[name] = directory / name
+    files.update(derived)
     return publish_step(
         root,
         epoch,
@@ -150,7 +147,7 @@ def relax_event(state, root, bundle_id, receipt):
         raise ValueError("analysis_step_relax_figures_missing")
     files = {"main.png": plots[0], "hd_cross.png": plots[1]}
     publication_directory = Path(plots[0]).resolve().parent
-    for name in ("voltage_curve.png", "voltage_curve.csv", "voltage_curve_status.json"):
+    for name in DERIVED_FILES:
         candidate = publication_directory / name
         if candidate.is_file():
             files[name] = candidate
@@ -236,17 +233,95 @@ def direct_event(state, root, receipt):
                 "No verified current phase publication was available when DIRECT was recorded."
             )
     plan = Path(receipt["plan_path"])
-    return publish_step(
+    return _selection_step(
         root,
         epoch,
-        kind="direct",
-        event_id=event_id,
-        files={"selection.md": plan, "direct_result.json": plan.parent / "direct_result.json"},
-        information={
+        event_id,
+        "DIRECT",
+        receipt.get("sampling") or {},
+        receipt.get("selected"),
+        {
             "model_version": model,
             "scope_id": receipt["scope_id"],
             "selected_count": receipt["selected_count"],
             "manifest_sha256": receipt["manifest_sha256"],
             "phase_context": phase_note,
         },
+        files={"selection.md": plan, "direct_result.json": plan.parent / "direct_result.json"},
     )
+
+
+def _selection_step(root, epoch, event_id, method, report, selected, info, files=None):
+    kind = "direct" if files else "sampling"
+    files = files or {}
+    info["sampling_method"] = method
+    Path(root).mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root) as temporary:
+        if report.get("pca_coords") is not None:
+            try:
+                from phase_agent.analysis.feedback.sampling_plot import render_selection
+
+                files.update(
+                    render_selection(temporary, report["pca_coords"], selected, method, epoch)
+                )
+            except Exception as error:
+                info["projection_error"] = type(error).__name__
+                logging.getLogger(__name__).warning("Selection plot skipped: %s", error)
+        if files:
+            return publish_step(
+                root, epoch, kind=kind, event_id=event_id, files=files, information=info
+            )
+
+
+def sampling_event(state, root, payload=None, *, digest=None, parent_batch=None):
+    """Optional visualization after verified registration. Never change the scientific ledger."""
+    try:
+        root = root or state.get("analysis_output_directory")
+        if not root:
+            return
+        if parent_batch is not None:
+            batch = state["parent_first_recovery_batches"][parent_batch]
+            digest = batch["sampling_result_sha256"]
+            data = (Path(batch["selection_dir"]) / "result.json").read_bytes()
+            if sha256(data).hexdigest() != digest:
+                raise ValueError("sampling_result_changed")
+            payload = json.loads(data)
+            model = batch["model_version"]
+            report = payload["direct_report"]
+            method = report.get("method")
+            if method not in {"weighted_kmeans_pp_fps", "weighted_kmeans_pp", "direct"}:
+                method = payload.get("sampling_method", "direct")
+        else:
+            model = payload["model_version"]
+            report = payload
+            method = payload["sampling_method"]
+        epoch = model_epoch(state, model)
+        if not epoch or not digest or not report.get("pca_coords"):
+            return
+        event_id = "sampling:" + digest
+        existing = _existing(root, epoch, event_id)
+        if existing:
+            return existing
+        label = {
+            "direct": "DIRECT",
+            "weighted_kmeans_pp_fps": "KMeans++ FPS",
+            "weighted_kmeans_pp": "Weighted KMeans++",
+            "kmeans_pp": "KMeans++",
+        }.get(method, method)
+        selected = payload["selected"]
+        row = _selection_step(
+            root,
+            epoch,
+            event_id,
+            label,
+            report,
+            selected,
+            {"model_version": model, "selected_count": len(selected)},
+        )
+        if row and parent_batch is not None:
+            from phase_agent.analysis.feedback.folder_navigation import publish_folder_navigation
+
+            publish_folder_navigation(root)
+        return row
+    except Exception as error:
+        logging.getLogger(__name__).warning("Selection publication skipped: %s", error)

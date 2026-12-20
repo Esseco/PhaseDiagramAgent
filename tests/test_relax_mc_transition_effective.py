@@ -58,3 +58,21 @@ def test_unrelated_rejection_and_review_mismatch_do_not_clear():
     review["final_feature_difference"] = 1.0
     with pytest.raises(ValueError, match="review_mismatch"):
         effective_relax_result(raw, review)
+
+
+def test_held_review_uses_actual_threshold_and_preserves_jumps():
+    from phase_agent.tools.relax_mc_batch.resume_relax import _review
+
+    raw, _ = payload()
+    monitor = raw["outputs"]["extrapolation_monitor"]
+    monitor.update(
+        feature_difference_threshold=50,
+        final_feature_difference=300,
+        failures=[dict(trigger="final", score=300, threshold=50)],
+    )
+    assert "checks_passed" not in _review(raw, raw, (50, 500), "abc")
+    monitor["failures"].append(dict(trigger="force_jump", score=501, threshold=50))
+    assert _review(raw, raw, (50, 500), "abc")["checks_passed"] is False
+    with pytest.raises(ValueError, match="threshold_mismatch"):
+        _review(raw, raw, (40, 500), "abc")
+    assert monitor["feature_difference_threshold"] == 50

@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from phase_agent.policies.model_generation import new_model_generation_facts
-from phase_agent.evidence.decision_evidence import candidate_evidence, evidence_context
+from phase_agent.evidence.decision_evidence import candidate_evidence
 from phase_agent.evidence.training_context import (
     validation_planning_context,
     post_refresh_search_context,
@@ -188,18 +188,6 @@ def build_decision_context(state, *, recent_limit=5):
                 ],
             }
         )
-    from phase_agent.evidence.task_failure_facts import task_failure_facts
-
-    failure_facts = task_failure_facts(state)
-    retryable_tasks = [
-        {
-            "task_id": row.get("task_id"),
-            "stage": row.get("stage"),
-            "status": row.get("status"),
-        }
-        for row in failure_facts["actionable_failures"]
-        if row.get("task_id")
-    ]
     system_id = ((state.get("confirmed_config") or {}).get("system") or {}).get(
         "system_id"
     ) or state.get("system_id")
@@ -253,11 +241,7 @@ def build_decision_context(state, *, recent_limit=5):
             cost_reference.append(report)
     from phase_agent.evidence.decision_feedback import recent_decision_feedback
 
-    from phase_agent.evidence.workflow_blockers import (
-        mc_allocation_facts,
-        refresh_result_facts,
-    )
-
+    from phase_agent.evidence.workflow_blockers import execution_facts
     from phase_agent.agents.exploration.branch_pool_review import pool_context
     from phase_agent.tools.state.task_wait_cancellation import latest_cancellation_facts
 
@@ -269,6 +253,18 @@ def build_decision_context(state, *, recent_limit=5):
     from phase_agent.evidence.dft_failure_policy import failure_guard_facts
 
     context = {
+        "history_dft": {
+            "enabled": ((state.get("confirmed_config") or {}).get("history_dft") or {}).get(
+                "enabled"
+            )
+            is True,
+            "pending_replacements": len(state.get("history_dft_replacements") or []),
+            "training_batches": sum(
+                bool((job.get("report") or {}).get("history_dft_batch"))
+                for job in (state.get("remote_finetune_jobs") or {}).values()
+            ),
+            "diagnostic": state.get("history_dft_diagnostic"),
+        },
         "dft_failure_guard": failure_guard_facts(state),
         "reliability_extrapolation_rounds": assess_current_rounds(state),
         "extrapolation_recovery": recovery_context(state),
@@ -276,8 +272,7 @@ def build_decision_context(state, *, recent_limit=5):
             state, relevant=relevant, constraints=memory_constraints, diagnostics=memory_filters
         ),
         "task_wait_cancellation": latest_cancellation_facts(state),
-        "mc_entry_conditions": mc_allocation_facts(state),
-        "refresh_result_facts": refresh_result_facts(state),
+        **execution_facts(state),
         "gpu_usage_summary": deepcopy(state.get("gpu_usage_summary") or {}),
         "decision_feedback": recent_decision_feedback(state, limit=recent_limit),
         "scientific_decision_brief": decision_brief(state),
@@ -397,11 +392,7 @@ def build_decision_context(state, *, recent_limit=5):
             "included_action_count": len(actions),
             "reward_count": len(state.get("rewards") or []),
         },
-        "retryable_tasks": retryable_tasks,
         "dft_recalculation_guidance": "DFT failures may be reviewed by Simulation; request explicit human approval of a frozen restart_failed_task action with repair_profile dft_recalculation, exact target_ids and per-task strategies (original, mixing_parameters, vasp_symmetry_single_gpu, nelm_200, nelm_200_slow_mixing); Simulation analyzes the failed tasks and binds evidence before approval. No automatic retry. Input preparation requires a separate approval.",
-        "failure_attempt_facts": {
-            key: value for key, value in failure_facts.items() if key != "actionable_failures"
-        },
         "calculation_cost_reference": {
             "reports": cost_reference,
             "instruction": "参考规模粗估，不是任务报价。MC的patience=20/max=100仅为示例，不修改科学设置。实际任务按原子数、已确认步数和预算调用estimate_task_cost；无实测不声称核时。LLM决定取舍。",
@@ -421,9 +412,6 @@ def build_decision_context(state, *, recent_limit=5):
     context["joint_convergence_checklist"] = joint_convergence_checklist(
         state, post_dft=context["post_dft_assessment"]
     )
-    from phase_agent.evidence.workflow_blockers import convergence_feedback
-
-    context["latest_convergence_check"] = convergence_feedback(state)
     from phase_agent.evidence.round_budget_evidence import round_budget_evidence
 
     context["round_budget_evidence"] = round_budget_evidence(state)

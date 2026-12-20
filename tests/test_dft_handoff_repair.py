@@ -93,6 +93,12 @@ def test_repair_preserves_identity_and_repackages_one_rank(tmp_path):
     result = repair_dft_handoff(state, root, "decision", digest, 2)
     new = Path(result["handoff"]["folder"])
     assert new.name == "DFTSP_Batch02_input"
+    assert result["handoff"]["requires_dft_confirmation"] is True
+    assert result["handoff"]["command"].endswith(sha256((new / "inputs.zip").read_bytes()).hexdigest()[:24])
+    assert "DFT confirmation required" in (new / "dispatch_tasks.py").read_text(encoding="utf8")
+    from phase_agent.tools.remote.input_validation import InputValidationError
+    with pytest.raises(InputValidationError, match="legacy_dft_confirmation_missing"):
+        validate_handoff(old)
     assert old.is_dir() and validate_handoff(new)["status"] == "passed"
     assert result["task_count"] == 2 and result["submitted"] is False
     assert all(row["handoff"]["folder"] == str(new) for row in state["slurm_batches"])
@@ -105,7 +111,11 @@ def test_repair_preserves_identity_and_repackages_one_rank(tmp_path):
         for name in before.namelist():
             if name == "transfer_manifest.json":
                 continue
-            if name.endswith(("/GPU.sh", "/submit_gpu.sh")):
+            if name == "submission_plan.json":
+                assert json.loads(after.read(name)) == {
+                    **json.loads(before.read(name)), "requires_dft_confirmation": True
+                }
+            elif name.endswith(("/GPU.sh", "/submit_gpu.sh")):
                 assert b"#SBATCH -n 1\n" in after.read(name)
                 assert b"#SBATCH --ntasks-per-node=1\n" in after.read(name)
             else:
@@ -167,6 +177,58 @@ def test_project_control_blocks_unsettled_work(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="pending_or_unsettled"):
         control.repair_dft_handoff("decision", digest, 2)
     assert path.read_text(encoding="utf8") == original
+
+
+@pytest.mark.parametrize("job_id", [None, "12345"])
+def test_finalize_registered_only_publishes_the_existing_approved_dft_inputs(
+    tmp_path, monkeypatch, job_id
+):
+    from phase_agent.runtime.dft_handoff_repair_control import finalize_registered
+    from phase_agent.runtime.local_agent_control import LocalAgentControl
+
+    root, state, old, digest = fixture(tmp_path)
+    path = root / "workflow_state" / "state.json"
+    path.parent.mkdir()
+    approved = state["action_records"][0]["final_action"]
+    approved["target_ids"] = [task["object_id"] for task in state["tasks"]]
+    approved["parameters"]["prepare_inputs_after_approval"] = True
+    for task, batch in zip(state["tasks"], state["slurm_batches"], strict=True):
+        uploaded = root / "epoch1" / "calculations" / batch["batch_id"] / "inputs" / "task"
+        task.update(slurm_batch_id=batch["batch_id"], input_path=str(uploaded / "task.json"))
+        batch.update(upload_directory=str(uploaded), script_path=str(uploaded / "GPU.sh"))
+        batch.pop("handoff")
+    state["slurm_batches"][0]["job_id"] = job_id
+    state["slurm_batches"].append({"batch_id": "unrelated", "task_ids": ["other"]})
+    original = json.dumps(state)
+    path.write_text(original, encoding="utf8")
+    monkeypatch.setattr(
+        "phase_agent.tools.state.execution_receipts.recovery_report",
+        lambda *_: {"unsettled": []},
+    )
+
+    def publish(scoped):
+        assert {batch["batch_id"] for batch in scoped["slurm_batches"]} == {"B0", "B1"}
+        return {"status": "prepared", "handoffs": [
+            {"upload_archive": str(old / "inputs.zip"), "batch_ids": ["B0", "B1"]}
+        ]}
+
+    monkeypatch.setattr(
+        "phase_agent.tools.remote.submission_handoff.finalize_prepared_handoffs", publish
+    )
+    control = LocalAgentControl(SimpleNamespace(state_path=path, lock=threading.RLock()))
+    if job_id:
+        with pytest.raises(ValueError, match="batch_scope_changed"):
+            finalize_registered(control, "decision", 2)
+        assert path.read_text(encoding="utf8") == original
+        return
+
+    result = finalize_registered(control, "decision", 2)
+    saved = json.loads(path.read_text(encoding="utf8"))
+    assert result["status"] == "prepared" and result["submitted"] is False
+    assert saved["tasks"] == state["tasks"]
+    assert saved["action_records"] == state["action_records"]
+    assert saved["slurm_batches"][-1] == state["slurm_batches"][-1]
+    assert [b["handoff"] for b in saved["slurm_batches"][:2]] == [result["handoff"]] * 2
 
 
 def test_split_repair_preserves_tasks_and_partitions_every_script(tmp_path):

@@ -71,16 +71,18 @@ def test_runtime_relax_defaults_do_not_change_confirmed_result_identity():
 
 
 def test_explicit_action_turns_route_each_action_through_policy_and_registry():
+    from tests.test_role_permissions_and_research_plan import TeamAction
+
     session = _session()
-    actions = iter([
-        {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "inspect"},
-        {"tool": "pause_search", "parameters": {}, "budget": 0, "reason": "pause"},
-    ])
+    client = TeamAction(
+        {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "inspect"}
+    )
     registry = create_tool_registry(create_workflow_handlers())
-    options = dict(registry=registry, agent_client=lambda _: next(actions), execution_mode="autonomous")
+    options = dict(registry=registry, agent_client=client, execution_mode="autonomous")
     first = run_action_turn({}, session, **options)
     assert first["steps_executed"] == 1
     assert len(first["state"]["action_records"]) == 1
+    client.action = {"tool": "pause_search", "parameters": {}, "budget": 0, "reason": "pause"}
     result = run_action_turn(first["state"], session, **options)
     events = first["events"] + result["events"]
     assert result["status"] == "paused"
@@ -230,6 +232,8 @@ def test_public_workflow_uses_single_action_and_effective_config(tmp_path):
 
 
 def test_pending_task_is_recovered_and_settled_before_next_agent_action():
+    from tests.test_role_permissions_and_research_plan import TeamAction
+
     session = _session()
     handlers = create_workflow_handlers(
         {
@@ -240,19 +244,22 @@ def test_pending_task_is_recovered_and_settled_before_next_agent_action():
             }
         }
     )
+    # Exercise task settlement after startup, not the empty-project Relax-MC gate.
     first = run_action_turn(
-        {},
+        {"initial_direct_sampling": {"status": "completed"}},
         session,
         registry=create_tool_registry(handlers),
-        agent_client=lambda _: {
-            "tool": "run_calculation_stage",
-            "stage": "deep_search",
-            "task_key": "K1",
-            "parameters": {},
-            "budget": 4,
-            "target_ids": ["S1"],
-            "reason": "search",
-        },
+        agent_client=TeamAction(
+            {
+                "tool": "run_calculation_stage",
+                "stage": "deep_search",
+                "task_key": "K1",
+                "parameters": {},
+                "budget": 4,
+                "target_ids": ["S1"],
+                "reason": "search",
+            }
+        ),
         execution_mode="autonomous",
         max_steps=1,
     )

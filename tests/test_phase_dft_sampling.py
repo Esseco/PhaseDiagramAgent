@@ -140,14 +140,14 @@ def test_missing_structure_file_is_explicitly_unknown(tmp_path):
 
 
 def test_review_plot_preserves_points_and_makes_sparse_phases_visible(tmp_path, monkeypatch):
-    import Process_Phasediagram
+    from mat_core.struct import phasediagram
     from matplotlib.figure import Figure
     from phase_agent.analysis.phase.phase_quality_comparison import publish_quality_comparison
     state = masked_endpoint()
     report = diagnose_phase_diagram(state)
     before = deepcopy(state)
     received, legends = [], []
-    original_plot = Process_Phasediagram.plot_phase_diagram
+    original_plot = phasediagram.plot_phase_diagram
     original_save = Figure.savefig
     def plot(*args, **kwargs):
         received.append(kwargs)
@@ -156,7 +156,7 @@ def test_review_plot_preserves_points_and_makes_sparse_phases_visible(tmp_path, 
         legends.extend(t.get_text() for legend in figure.legends for t in legend.get_texts())
         legends.extend(t.get_text() for ax in figure.axes if ax.get_legend() for t in ax.get_legend().get_texts())
         return original_save(figure, *args, **kwargs)
-    monkeypatch.setattr(Process_Phasediagram, "plot_phase_diagram", plot)
+    monkeypatch.setattr(phasediagram, "plot_phase_diagram", plot)
     monkeypatch.setattr(Figure, "savefig", save)
     result = publish_quality_comparison(state, report, directory=tmp_path)
     assert result["status"] == "completed" and state == before

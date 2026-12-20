@@ -328,7 +328,7 @@ def test_true_dialogue_notice_analysis_proposal_approval_delivery(
         output=str(output),
         metrics=metrics,
         committee_members=len(job["report"]["committees"]),
-        cv_folds=len(job["report"]["main_model"]["fold_jobs"]),
+        split_counts=job["report"]["split_counts"],
     )
     calls_before_repeat = len(requests)
     repeated_reply = send("同意")

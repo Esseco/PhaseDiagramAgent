@@ -12,6 +12,13 @@ def reassess_legacy_monitor(monitor, *, original_threshold=1.0, new_threshold=3.
     """
     if original_threshold != 1.0 or new_threshold != 3.0:
         raise ValueError("unsupported_transition_policy")
+    return reassess_monitor_events(monitor, original_threshold, new_threshold)
+
+
+def reassess_monitor_events(monitor, original_threshold, new_threshold):
+    """Evaluate all recorded jumps when raising a verified execution threshold."""
+    if not (0 < original_threshold < new_threshold and math.isfinite(new_threshold)):
+        raise ValueError("invalid_threshold_increase")
     if not isinstance(monitor, dict):
         raise ValueError("monitor_missing")
     value = monitor.get("final_feature_difference")
@@ -54,6 +61,13 @@ def reassess_legacy_monitor(monitor, *, original_threshold=1.0, new_threshold=3.
 
 
 def reassess_verified_task(task, raw_result, *, original_threshold=1.0, new_threshold=3.0):
+    """Keep the legacy archive contract restricted to its original transition."""
+    if original_threshold != 1.0 or new_threshold != 3.0:
+        raise ValueError("unsupported_transition_policy")
+    return review_relax_task(task, raw_result, original_threshold, new_threshold)
+
+
+def review_relax_task(task, raw_result, original_threshold, new_threshold):
     """Reassess a caller-verified Relax result; do not alter the signed artifact."""
     for field in (
         "task_id",
@@ -71,9 +85,7 @@ def reassess_verified_task(task, raw_result, *, original_threshold=1.0, new_thre
     if output.get("optimizer_converged") is not True or raw_result.get("converged") is not True:
         raise ValueError("relax_not_converged")
     monitor = output.get("extrapolation_monitor")
-    review = reassess_legacy_monitor(
-        monitor, original_threshold=original_threshold, new_threshold=new_threshold
-    )
+    review = reassess_monitor_events(monitor, original_threshold, new_threshold)
     identity = output.get("relaxation_observation") or {}
     if (
         identity.get("identity_scheme") != "periodic_input_v1"

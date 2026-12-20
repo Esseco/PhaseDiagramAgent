@@ -30,35 +30,7 @@ def tmp_path(tmp_path_factory):
 def fixture(root, count=13, single_x=False):
     root.mkdir(parents=True, exist_ok=True)
     manager = PhaseDataManager({"P": ["O3"], "H": {"max_det": 100}, "TM_ratio": {"Fe": 1}})
-    for i in range(count):
-        # Small physical files, deliberately fake model calculations below.
-        # Keep both endpoints but give the remaining branches a Na/vacancy pair.
-        n_na = 1 if single_x or i != 2 else 2
-        if not single_x and i == 0:
-            n_na = 0
-        species = ["Fe", "Fe", "O", "O", "O", "O"] + ["Na"] * n_na
-        structure = Structure(
-            Lattice.cubic(10), species, [[0.1 + i * 0.08, 0.2, 0.3] for i in range(len(species))]
-        )
-        path = root / f"s{i}.vasp"
-        structure.to(filename=path, fmt="poscar")
-        full = root / f"full{i}.vasp"
-        structure.to(filename=full, fmt="poscar")
-        bid = manager.add_branch(
-            P="O3",
-            H=[[i + 1, 0, 0], [0, 1, 0], [0, 0, 1]],
-            x=n_na / 2,
-            T=["Fe"] * 2,
-            composition=structure.composition.as_dict(),
-        )
-        sid = manager.add_structure(
-            branch_id=bid,
-            arrangement={"i": i},
-            composition=structure.composition.as_dict(),
-            source_path=path,
-            metadata={"initialization_method": "electrostatic_top10_random3_layer_occupied"},
-        )
-        manager.data["structures"][sid]["full_na_structure_path"] = str(full)
+    add_synthetic_branches(root, manager, count, single_x=single_x)
     model = root / "fake.model"
     model.write_text("fake weights; no MACE load")
     config = default_layered_search_config()
@@ -94,6 +66,40 @@ def fixture(root, count=13, single_x=False):
     return manager, state, config, context, action
 
 
+def add_synthetic_branches(root, manager, count, *, single_x=False):
+    root.mkdir(parents=True, exist_ok=True)
+    start = len(manager.data["branches"])
+    for i in range(count):
+        # Small physical files, deliberately fake model calculations below.
+        # Keep both endpoints but give the remaining branches a Na/vacancy pair.
+        n_na = 1 if single_x or i != 2 else 2
+        if not single_x and i == 0:
+            n_na = 0
+        species = ["Fe", "Fe", "O", "O", "O", "O"] + ["Na"] * n_na
+        structure = Structure(
+            Lattice.cubic(10 + start * 0.1), species, [[0.1 + i * 0.08, 0.2, 0.3] for i in range(len(species))]
+        )
+        path = root / f"s{i}.vasp"
+        structure.to(filename=path, fmt="poscar")
+        full = root / f"full{i}.vasp"
+        structure.to(filename=full, fmt="poscar")
+        bid = manager.add_branch(
+            P="O3",
+            H=[[start + i + 1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            x=n_na / 2,
+            T=["Fe"] * 2,
+            composition=structure.composition.as_dict(),
+        )
+        sid = manager.add_structure(
+            branch_id=bid,
+            arrangement={"i": i},
+            composition=structure.composition.as_dict(),
+            source_path=path,
+            metadata={"initialization_method": "electrostatic_top10_random3_layer_occupied"},
+        )
+        manager.data["structures"][sid]["full_na_structure_path"] = str(full)
+
+
 def package(root, **kwargs):
     manager, state, config, context, action = fixture(root, **kwargs)
     action = attach_preview(action, state, context, config)
@@ -127,6 +133,14 @@ def fake_executor(monkeypatch, *, fail_relax=False, fail_mc=False):
         "check_na_layer_uniformity",
         lambda *a, **kw: {"uniform": True, "status": "uniform", "rule": "fake-test"},
     )
+    from phase_agent.science.qbc import remote_dft_sampling
+
+    def fake_features(atoms, **kwargs):
+        import numpy as np
+
+        return np.array([[len(frame), *frame.positions[0]] for frame in atoms])
+
+    monkeypatch.setattr(remote_dft_sampling, "extract_mace_omat_l1_l2_features", fake_features)
     calls = []
 
     def execute(batch, state, manager):
@@ -151,6 +165,9 @@ def fake_executor(monkeypatch, *, fail_relax=False, fail_mc=False):
                 )
                 synthetic.translate_sites([oxygen_index], [0, 0, 0.001], frac_coords=True)
                 synthetic.to(filename=geometry, fmt="poscar")
+            trajectory_frame = synthetic.copy()
+            trajectory_frame.translate_sites([0], [0.002, 0, 0], frac_coords=True)
+            write(output_dir / "initial_relax_traj.json", [{"structure": trajectory_frame.as_dict()}])
             composition = synthetic.composition.as_dict()
             atoms = sum(composition.values())
             steps = task.get("max_mc_steps")
@@ -173,7 +190,7 @@ def fake_executor(monkeypatch, *, fail_relax=False, fail_mc=False):
                     "energy_unit": "eV",
                     "composition": composition,
                     "relax_stopped_normally": True,
-                    "mlip_version": "m1",
+                    "mlip_version": task["model_version"],
                     "qbc": {"status": "completed", "energy_per_atom_std": 0.01},
                 },
             }
@@ -206,7 +223,7 @@ def test_preview_diagnosis_workload_and_complete_portable_inventory(tmp_path):
     assert plan["bootstrap_first_mc"] is True
     assert len(plan["diagnosis"]["Na_contents"]) == 3
     assert plan["workload"]["relax_structure_tasks"] == 13
-    assert plan["workload"]["gpu_jobs_upper_by_wave"] == [4, 4, 4, 4]
+    assert plan["workload"]["gpu_jobs_upper_by_wave"] == [4, 3, 3, 3]
     assert plan["workload"]["mc_step_upper"] == 5500
     assert plan["workload"]["max_concurrent_jobs"] == 4
     assert plan["workload"]["submission_policy"] == "phase_dependencies"
@@ -214,9 +231,14 @@ def test_preview_diagnosis_workload_and_complete_portable_inventory(tmp_path):
     with zipfile.ZipFile(result["upload_archive"]) as archive:
         names = archive.namelist()
         assert "batch.json" in names and "submit_all.sh" in names
+        manifest = json.loads(archive.read("batch.json"))
+        assert manifest["dft_sampling_policy"] == "gs_dft_trajectory_direct_v1"
+        assert manifest["prepare_dft_on_remote"] is False
+        assert manifest["config"]["mlip"]["mc_parameters"]["save_relax_traj"] is True
+        assert manifest["config"]["mlip"]["relax_parameters"]["save_relax_traj"] is True
         assert any(p.startswith("runtime/phase_agent/science/mc/") for p in names)
         assert "runtime/phase_agent/tools/relax_mc_batch/dependencies.py" in names
-        assert any(p.startswith("runtime/mc_backend/Process_AL_MC/") for p in names)
+        assert any(p.startswith("runtime/mc_backend/mlip_kit/layered_mc/") for p in names)
         assert sum(p.startswith("inputs/") for p in names) == len(
             {entry["sha256"] for entry in plan["inputs"]}
         )
@@ -241,12 +263,39 @@ def test_missing_files_duplicate_tasks_and_stale_approval_are_blocked(tmp_path):
         diagnose(action["target_ids"], state, manager, config, "v1")
 
 
+def test_history_relax_mc_does_not_open_archive_or_bundle_dft(tmp_path):
+    _, state, config, context, action = fixture(tmp_path)
+    config["history_dft"].update(
+        enabled=True, manifest=str(tmp_path / "missing.json"),
+        system_id="Na-Fe-O", protocol_id="test",
+    )
+    for stage in ("dft_single_point", "dft_relax"):
+        config["budgets"]["stage_limits"][stage]["max_tasks"] = 0
+    action["parameters"]["bundle_post_mc_dft"] = True
+    with pytest.raises(ValueError, match="history_only_dft_disallows_bundled_dft"):
+        attach_preview(action, state, context, config)
+    del action["parameters"]["bundle_post_mc_dft"]
+    result = prepare_batch(action=attach_preview(action, state, context, config), context=context)
+    assert result["status"] == "prepared" and result["submitted"] is False
+    assert "history_dft_diagnostic" not in result["state"]
+    assert "history_dft_initial_batch" not in result["state"]
+    assert result["state"]["tasks"]
+    assert not any(
+        task["stage"] in {"dft_relax", "dft_single_point"} for task in result["state"]["tasks"]
+    )
+
+
 def test_relax_builds_hull_before_three_mc_waves_and_safe_resume(tmp_path, monkeypatch):
     manager, state, config, context, action, result = package(tmp_path)
     execute, calls = fake_executor(monkeypatch)
     outcome = run_batch(result["directory"], submit=True, batch_executor=execute)
     assert outcome["status"] == "completed", outcome
     assert len(calls) == 46
+    with zipfile.ZipFile(outcome["archive"]) as archive:
+        selected = json.loads(archive.read("dft_sampling_result.json"))
+        assert selected["sampling_method"] == "direct"
+        assert set(selected["trajectory_sources"]) == {"relax_trajectory", "mc_trajectory"}
+        assert not any("initial_relax_traj" in name for name in archive.namelist())
     assert {step for stage, index, step in calls if stage == "deep_search" and index == 0} == {100}
     assert {step for stage, index, step in calls if stage == "deep_search" and index in (1, 2)} == {
         200
@@ -319,7 +368,7 @@ def test_return_import_rebases_results_preserves_ledger_and_is_idempotent(tmp_pa
             worker = Path(task["input_path"]).parent
             (worker / "pool").mkdir(exist_ok=True)
             name = "unused_pool_candidate.vasp"
-            (worker / "pool" / name).write_text("remote-only unselected geometry")
+            shutil.copyfile(row["outputs"]["structure_path"], worker / "pool" / name)
             row["outputs"]["pool_summary"] = [
                 {"structure_file": name, "energy_mean_per_atom": -4.0}
             ]
@@ -348,6 +397,9 @@ def test_return_import_rebases_results_preserves_ledger_and_is_idempotent(tmp_pa
     assert imported["status"] == "completed"
     assert len(imported["state"]["tasks"]) == 46
     assert imported["state"]["phase_diagrams"]["mlip"]["status"] == "completed"
+    binding = imported["state"]["active_dft_sampling"]
+    assert binding["bundle_id"] == result["bundle_id"]
+    assert binding["hull_version"] == imported["state"]["phase_diagrams"]["mlip"]["version"]
     assert imported["state"]["qbc_candidates"]
     assert all(Path(r["structure_path"]).is_file() for r in imported["state"]["qbc_candidates"])
     assert len(manager.data["branches"]) == 13 and len(manager.data["structures"]) == 13
@@ -361,6 +413,7 @@ def test_return_import_rebases_results_preserves_ledger_and_is_idempotent(tmp_pa
         context={**context, "event_state": imported["state"]},
     )
     assert repeated["status"] == "already_imported"
+    assert repeated["state"]["active_dft_sampling"] == binding
     assert repeated["state"]["relax_mc_batches"][result["bundle_id"]]["phase_analysis"] == analysis
     assert timestamps == {path: Path(path).stat().st_mtime_ns for path in artifacts}
 
@@ -478,6 +531,8 @@ def test_combined_operation_both_modes_dry_run_creates_no_tasks(mode, tmp_path, 
 
 
 def test_submission_collection_loop_with_fake_slurm_only(tmp_path, monkeypatch):
+    # Avoid joblib probing physical CPUs via a subprocess under the submission guard.
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
     manager, state, config, context, action, result = package(tmp_path)
     root = Path(result["directory"])
     execute, calls = fake_executor(monkeypatch)
@@ -729,3 +784,57 @@ def test_verified_unknown_history_is_packaged_and_rebuilt(tmp_path, monkeypatch)
     assert "phase_diagrams" in remote, (outcome, read(root / "failure.json"))
     assert remote["phase_diagrams"]["mlip"]["status"] == "completed", outcome
     assert all(e["record_id"] != "x" for e in remote["phase_diagrams"]["mlip"]["entries"])
+
+
+def test_adopt_standalone_relax_retains_task_keys_and_replaces_only_bound_delivery():
+    from phase_agent.tools.relax_mc_batch.plan import relax_tasks
+    from phase_agent.tools.relax_mc_batch.prepare import _replace_local_delivery
+
+    adoption = {
+        "decision_id": "source",
+        "batch_ids": ["old"],
+        "task_ids_by_structure": {"S-test": "RELAX-existing"},
+    }
+    config = {"mlip": {"relax_parameters": {"mace_default_dtype": "float32"}}}
+    plan = {
+        "bundle_id": "joint",
+        "model_version": "ft",
+        "config_version": "bound",
+        "structures": [{"structure_id": "S-test", "branch_id": "B-test",
+                        "atom_count": 4, "source_path": "source.vasp", "cost": 1.0}],
+    }
+    standard = relax_tasks(plan, config)[0]
+    replacement = relax_tasks({**plan, "adopted_relax": adoption}, config)[0]
+    assert replacement["task_key"] == standard["task_key"]
+    assert replacement["task_id"] == "RELAX-existing"
+    assert replacement["parent_decision_id"] == "source"
+    old = {"task_id": "RELAX-existing", "input_path": "standalone"}
+    other = {"task_id": "other"}
+    state = {"tasks": [old, other], "pending_tasks": [old], "slurm_batches": [
+        {"batch_id": "old", "status": "prepared"}, {"batch_id": "other", "status": "prepared"}]}
+    record = {"bundle_id": "joint"}
+    _replace_local_delivery(state, [replacement], adoption, record)
+    assert state["tasks"] == [replacement, other]
+    assert state["pending_tasks"] == [replacement]
+    assert state["slurm_batches"][0]["superseded_by_relax_mc"] == "joint"
+    assert state["slurm_batches"][1]["status"] == "prepared"
+    assert record["adopted_relax"] == adoption
+
+
+def test_relax_mc_package_freezes_exact_preselected_dft(tmp_path):
+    _, state, config, context, action = fixture(tmp_path)
+    source = tmp_path / "s1.vasp"
+    digest = file_checksum(source)
+    state["tasks"].append({
+        "task_id": "DFT-picked", "stage": "dft_single_point", "status": "pending",
+        "model_version": "m1", "generation_cycle": 0,
+        "structure_path": str(source), "input_structure_sha256": digest,
+    })
+    action = attach_preview(action, state, context, config)
+    assert action["parameters"]["relax_mc_preview"]["preselected_dft"][0]["sha256"] == digest
+    result = prepare_batch(action=action, context=context)
+    with zipfile.ZipFile(result["upload_archive"]) as archive:
+        manifest = json.loads(archive.read("batch.json"))
+        ref, = manifest["dft_references"]
+        assert ref["preselected"] is True and ref["task_id"] == "DFT-picked"
+        assert archive.read(ref["path"]) == source.read_bytes()

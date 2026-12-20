@@ -226,3 +226,97 @@ def test_agent_records_only_exact_pending_dft_scope_without_remote_cancel(tmp_pa
     assert all(t['status'] == 'cancelled' and t['recovery_wait_waived'] for t in saved['tasks'][4:])
     assert all(t['status'] == 'completed' for t in saved['tasks'][2:4])
     assert len(saved['dft_recovery_cancellations']) == 2
+
+
+def test_technical_failures_do_not_need_simulation_but_critical_cases_do():
+    state, returned = make_state(1, 4)
+    task = state["tasks"][0]
+    task.update(is_ground_state=False, error="custodian.vasp.handlers.UnconvergedErrorHandler",
+                outputs={"converged": False, "ionic_converged": True, "electronic_steps": 120})
+    assert not completed_failure_batches(state, returned)
+    task["error"] = "MaxCorrectionsPerJobError"
+    evidence = completed_failure_batches(state, returned)[0]["failure_evidence"]
+    assert evidence[0]["kind"] == "corrections_exhausted_unknown"
+    task.update(status="timeout")
+    assert not completed_failure_batches(state, returned)
+    state["tasks"].append({**state["tasks"][1], "task_id": "extra"})
+    task["is_ground_state"] = True
+    assert completed_failure_batches(state, returned)[0]["failure_evidence"][0]["kind"] == "ground_state"
+    task.update(is_ground_state=False, outputs={"spin_state_check": {"status": "failed"}})
+    assert completed_failure_batches(state, returned)[0]["failure_evidence"][0]["kind"] == "magnetic"
+
+
+def test_technical_classification_never_waives_round_coverage():
+    from phase_agent.evidence.post_dft_assessment import post_dft_assessment
+    from tests.test_dft_comparison_csv import add_result
+
+    state = {}
+    for i in range(4):
+        add_result(state, task_id=str(i))
+        state["tasks"][-1]["is_ground_state"] = i == 0
+    failed = {**state["tasks"][-1], "task_id": "bad", "status": "failed", "error": "out of memory"}
+    state["tasks"].append(failed)
+    result = post_dft_assessment(state)
+    assert result["failure_review"]["coverage_review"]
+    assert not result["failure_review"]["requires_diagnosis"]
+    assert result["post_dft_decision_signals"]["recommended_route_hint"] == "review"
+    add_result(state, task_id="extra")
+    assert not post_dft_assessment(state)["failure_review"]["coverage_review"]
+    failed.pop("is_ground_state")
+    assessment = post_dft_assessment(state)
+    assert assessment["failure_review"]["role_review"]
+    assert not assessment["failure_review"]["requires_diagnosis"]
+    assert assessment["post_dft_decision_signals"]["recommended_route_hint"] == "review"
+    failed["is_ground_state"] = False
+    failed["error"] = "unexplained"
+    assert post_dft_assessment(state)["failure_review"]["requires_diagnosis"]
+
+
+def test_simulation_only_receives_unresolved_details():
+    state, returned = make_state(2, 5)
+    state["tasks"][0]["error"] = "oom-kill"
+    batch = completed_failure_batches(state, returned)[0]
+    request = diagnose_failure_batch(batch, None)["diagnosis_request"]
+    outcome = request["observations"]["execution.operation_outcome"]
+    assert outcome["classified_counts"] == {"out_of_memory": 1}
+    assert [row["task_id"] for row in outcome["failure_evidence"]] == ["1"]
+    assert len(batch["failure_evidence"]) == 2
+
+
+def test_terminal_evidence_and_historical_nelm_are_not_interchangeable():
+    from phase_agent.evidence.dft_failure_policy import failure_kind
+
+    outputs = dict(xml_complete=True, ionic_converged=True, converged=False, ionic_steps=1,
+                   final_frame_index=0, electronic_steps=200, rejected_training_frames=[
+                       dict(frame_index=0, reason="electronic convergence not demonstrated (NELM)")])
+    task = dict(stage="dft_single_point", error="MaxCorrectionsPerJobError", outputs=outputs)
+    assert failure_kind(task) == "electronic_limit_unverified"
+    assert failure_kind(dict(task, stage="dft_relax")) == "corrections_exhausted_unknown"
+    outputs["electronic_converged"] = True
+    assert failure_kind(task) == "corrections_exhausted_unknown"
+    outputs["electronic_converged"] = False
+    assert failure_kind(task) == "electronic_nonconvergence"
+    outputs["xml_complete"] = False
+    assert failure_kind(task) == "corrections_exhausted_unknown"
+    outputs["failure_logs"] = {"outcar_signals": ["BRMIX"]}
+    assert failure_kind(task) == "vasp_error_review"
+    task["atomate_attempts"] = [{"spin": {"status": "failed"}}, {"spin": None}]
+    assert failure_kind(task) == "magnetic"
+    task["is_ground_state"] = True
+    task["atomate_attempts"] = []
+    assert failure_kind(task) == "ground_state"
+
+
+def test_coverage_uses_same_round_usable_phase_and_composition_groups():
+    from phase_agent.evidence.post_dft_assessment import _sampling_coverage
+
+    state = {"branch_candidates": [
+        {"branch_id": "a", "P": "O3", "composition": {"Na": 1, "Co": 2}},
+        {"branch_id": "b", "P": "O3", "composition": {"Na": 2, "Co": 4}},
+        {"branch_id": "c", "P": "P3", "composition": {"Na": 1, "Co": 2}},
+    ]}
+    tasks = {k: {"branch_id": k} for k in "abcd"}
+    facts = _sampling_coverage(state, tasks, {"recovered_task_ids": list(tasks)}, [{"task_id": "a"}])
+    assert (facts["expected_groups"], facts["retained_groups"]) == (2, 1)
+    assert facts["missing_groups"] == [{"phase": "P3", "atomic_fractions": {"Co": "2/3", "Na": "1/3"}}]
+    assert facts["unknown_task_ids"] == ["d"]

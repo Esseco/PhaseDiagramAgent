@@ -12,7 +12,7 @@ from filelock import FileLock
 from phase_agent.analysis.feedback.output_paths import analysis_metadata_directory
 
 
-KINDS = {"update_phasediagram", "relaxmc", "dft-selection", "direct"}
+KINDS = {"update_phasediagram", "relaxmc", "dft-selection", "direct", "sampling"}
 
 
 def _hash(path):
@@ -134,6 +134,8 @@ def publish_step(root, epoch, *, kind, event_id, files, information, expected_or
         raise ValueError("analysis_step_phase_figures_required")
     if kind == "dft-selection" and not any(name.endswith(".png") for name in files):
         raise ValueError("analysis_step_selection_figure_required")
+    if kind == "sampling" and not {"selection_pca.png", "selection_pca.csv"} <= files.keys():
+        raise ValueError("analysis_step_sampling_projection_required")
     project = root.parent.resolve()
     checksums = {}
     for name, source in files.items():
@@ -181,7 +183,7 @@ def publish_step(root, epoch, *, kind, event_id, files, information, expected_or
         ordinal = len(events)
         if expected_ordinal is not None and expected_ordinal != ordinal:
             raise ValueError("analysis_step_order_changed")
-        if ordinal == 0 and kind not in {"update_phasediagram", "direct"}:
+        if ordinal == 0 and kind not in {"update_phasediagram", "direct", "sampling"}:
             raise ValueError("analysis_step_initial_hull_required")
         count = 1 + sum(row.get("kind") == kind for row in events)
         label = "update_phasediagram" if kind == "update_phasediagram" else f"{kind}-{count}"

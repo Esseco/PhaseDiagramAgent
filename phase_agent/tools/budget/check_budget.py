@@ -1,6 +1,14 @@
 """只检查预算，不提前扣账。"""
 
 
+def history_only_dft(config):
+    limits = (config.get("budgets") or {}).get("stage_limits") or {}
+    return (config.get("history_dft") or {}).get("enabled") is True and all(
+        (limits.get(stage) or {}).get("max_tasks") == 0
+        for stage in ("dft_single_point", "dft_relax")
+    )
+
+
 def budget_is_hard(limits):
     policy = (limits or {}).get("enforcement", "advisory")
     if policy not in {"advisory", "hard"}:
@@ -27,6 +35,8 @@ def check_budget(state: dict, request: dict, limits: dict) -> dict:
         if stage_limit is None:
             reasons.append("unknown_stage")
         else:
+            if stage in {"dft_single_point", "dft_relax"} and stage_limit.get("max_tasks") == 0:
+                reasons.append("dft_stage_disabled")
             stage_usage = usage.get("stages", {}).get(stage, {})
             reserved_stage = [item for item in active_reservations if item.get("stage") == stage]
             if (
@@ -56,7 +66,7 @@ def check_budget(state: dict, request: dict, limits: dict) -> dict:
         ):
             reasons.append("llm_iteration_call_limit")
     hard = budget_is_hard(limits)
-    mandatory = {"unknown_stage", "invalid_relative_cost"}
+    mandatory = {"unknown_stage", "invalid_relative_cost", "dft_stage_disabled"}
     if stage not in {"dft_single_point", "dft_relax"}:
         mandatory.add("stage_task_limit")
     errors = reasons if hard else [reason for reason in reasons if reason in mandatory]

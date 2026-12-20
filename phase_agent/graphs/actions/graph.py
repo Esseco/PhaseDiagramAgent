@@ -33,21 +33,6 @@ def build_tool_action_graph(
         finish=finish,
     )
 
-    def after_prepare(state):
-        return END if "response" in state else "simulation_plan"
-
-    def after_plan(state):
-        return END if "response" in state else "approval_gate"
-
-    def after_initialize(state):
-        return END if "response" in state else "model_refresh_barrier"
-
-    def after_refresh(state):
-        return END if "response" in state else "prepare_proposal"
-
-    def after_approval(state):
-        return END if "response" in state else "validate_action"
-
     def route_tool(state):
         if group_actions and state["selected_tool"]:
             from phase_agent.graphs.actions.groups import group_for
@@ -63,13 +48,15 @@ def build_tool_action_graph(
             continue
         graph.add_node(name, node)
     graph.add_edge(START, "initialize_action")
-    graph.add_conditional_edges(
-        "initialize_action", after_initialize, [END, "model_refresh_barrier"]
+    stages = (
+        "initialize_action", "model_refresh_barrier", "prepare_proposal",
+        "simulation_plan", "approval_gate", "validate_action",
     )
-    graph.add_conditional_edges("model_refresh_barrier", after_refresh, [END, "prepare_proposal"])
-    graph.add_conditional_edges("prepare_proposal", after_prepare, [END, "simulation_plan"])
-    graph.add_conditional_edges("simulation_plan", after_plan, [END, "approval_gate"])
-    graph.add_conditional_edges("approval_gate", after_approval, [END, "validate_action"])
+    for source, target in zip(stages, stages[1:]):
+        graph.add_conditional_edges(
+            source, lambda state, next_node=target: END if "response" in state else next_node,
+            [END, target],
+        )
     if group_actions:
         from phase_agent.graphs.actions.groups import group_for, build_action_group
 
@@ -119,15 +106,16 @@ def run_tool_action_graph(*, tool_graph=None, registry, **stages):
     # Independent bound: nested graphs otherwise inherit outer recursion limits.
     if tool_graph is None:
         tool_graph = build_tool_action_graph(registry=registry)
-    supported = set(tool_graph.nodes)
-    for _, child in tool_graph.get_subgraphs(recurse=True):
-        supported.update(child.nodes)
     registered = getattr(tool_graph, "registered_scientific_tools", frozenset())
-    unsupported = [
-        name for name in registry if name not in registered and "tool__" + name not in supported
-    ]
-    if unsupported:
-        raise ValueError(f"Tools absent from compiled action graph: {unsupported}")
+    missing = [name for name in registry if name not in registered]
+    if missing:
+        # Legacy and injected graphs may only describe tools through their child nodes.
+        supported = set(tool_graph.nodes)
+        for _, child in tool_graph.get_subgraphs(recurse=True):
+            supported.update(child.nodes)
+        unsupported = [name for name in missing if "tool__" + name not in supported]
+        if unsupported:
+            raise ValueError(f"Tools absent from compiled action graph: {unsupported}")
     context = WorkflowRuntime(stages=stages, expose_response=False)
     tool_graph.invoke({}, {"recursion_limit": 32}, context=context)
     if context.response is None:

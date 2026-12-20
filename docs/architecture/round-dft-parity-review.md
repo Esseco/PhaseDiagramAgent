@@ -1,4 +1,8 @@
-# DFT round and K-fold comparison figures
+# DFT round and training comparison figures
+
+New training runs use one grouped train/validation/test split. `Test_Error` reports the main model on the held-out test set. `Round_Error` remains a separate comparison against predictions frozen for each DFT round. See the [training guide](../guides/training.md).
+
+## Historical K-fold figures
 
 KFold_Error contains K-fold out-of-fold training prediction figures. Round_Error contains the verified same-frame DFT results and predictions from the frozen model bound to each DFT round. Relaxed DFT tasks use the verified final frame. Partial or absent predictions are not imputed; round_dft_parity.md lists paired/recovered counts and unavailable reasons.
 

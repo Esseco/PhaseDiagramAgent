@@ -21,9 +21,9 @@ def propose_refresh_after_activation(handler, result, previous_version):
         following = handler._run(
             new_invocation(),
             None,
-            "新模型已按用户批准切换。请通过既有结构刷新入口，展示生成刷新文件的具体目标、范围及预算，"
-            "并询问是否批准生成刷新文件。这里只提出方案，不继承模型切换的批准，不生成文件或提交计算。"
-            "刷新结果回传分析完成后，再提出 branch 生成方案并接回既有搜索流程。",
+            "按已批准的首批范围核对并准备本地刷新输入，范围变化则重新提请审批，不提交。"
+            if refresh.get("approved_first_inputs")
+            else "请展示刷新文件的目标、范围和预算，询问是否批准生成文件，不执行或提交。",
         )
         reply = format_workflow_reply(following, handler.state_path)
         if following.get("status") == "awaiting_approval":

@@ -25,9 +25,9 @@ def test_parent_relaxation_precedes_perturbation_and_only_selected_are_exported(
     model.write_bytes(b'model')
     events = []
     paths = []
-    from Process_MLIP import nepkit_sampling
+    from phase_agent.science.mlip import layered_perturbations as nepkit_sampling
     original = nepkit_sampling.perturb_layered_oxide_structure
-    valid = nepkit_sampling._valid
+    valid = nepkit_sampling.valid_geometry
     def perturb(*args, **kwargs):
         events.append('perturb')
         return original(*args, **kwargs)
@@ -36,7 +36,7 @@ def test_parent_relaxation_precedes_perturbation_and_only_selected_are_exported(
         events.append('geometry')
         return False if reject_geometry and events.count('geometry') == 2 else valid(*args, **kwargs)
     monkeypatch.setattr(nepkit_sampling, 'perturb_layered_oxide_structure', perturb)
-    monkeypatch.setattr(nepkit_sampling, '_valid', geometry)
+    monkeypatch.setattr(nepkit_sampling, 'valid_geometry', geometry)
 
     def relax(job):
         events.append('relax')
@@ -162,7 +162,7 @@ def test_resume_after_direct_failure_does_not_repeat_completed_relaxation(tmp_pa
 
 
 def test_all_parents_relax_before_any_perturbation(tmp_path, monkeypatch):
-    import Process_MLIP.nepkit_sampling as sampler
+    from phase_agent.science.mlip import layered_perturbations as sampler
     atoms = Atoms('NaCoNiO2', positions=[[0,0,0],[2,0,0],[0,2,0],[2,2,0],[0,0,2]],
                   cell=[6,6,6], pbc=True)
     first = tmp_path/'p0.vasp'; write(first, atoms, format='vasp')
@@ -397,7 +397,8 @@ def test_extract_pca_coords_from_cache_handles_feature_row_and_fallback(tmp_path
     assert extract_pca_coords_from_cache(tmp_path / 'missing.h5', []) is None
 
 
-def test_kmeans_pp_can_sample_relaxed_parents_and_perturbations_together(tmp_path):
+@pytest.mark.parametrize('use_default', [False, True])
+def test_kmeans_pp_can_sample_relaxed_parents_and_perturbations_together(tmp_path, use_default):
     import numpy as np
     from ase.build import bulk
 
@@ -442,10 +443,13 @@ def test_kmeans_pp_can_sample_relaxed_parents_and_perturbations_together(tmp_pat
         include_relaxed_parents=True,
         relax_fn=relax,
         extract_fn=extract,
-        sample_fn=sample,
+        sample_fn=None if use_default else sample,
     )
     assert res['status'] == 'completed'
     saved = json.loads((out / 'result.json').read_text())
+    if use_default:
+        assert saved['direct_report']['method'] == 'weighted_kmeans_pp_fps'
+        assert saved['direct_report']['fps'] is True
     assert saved['candidate_count'] == 3
     assert saved['parent_relaxations'][0]['n_relaxation_frames'] == 1
     assert saved['parent_relaxations'][0]['n_perturbations'] == 2
@@ -453,3 +457,23 @@ def test_kmeans_pp_can_sample_relaxed_parents_and_perturbations_together(tmp_pat
     assert saved['selected'][0]['perturbation_feature_difference'] == 0.0
     assert saved['direct_report']['pca_coords']['n_frames'] == 3
     assert saved['direct_report']['pca_coords']['selected_rows'] == [0, 2]
+
+
+def test_joey_direct_omits_reference_cluster_and_checks_source_digest(tmp_path):
+    from phase_agent.science.mlip.direct_sampling import extract, run
+
+    source = tmp_path / 'frames.extxyz'
+    frames = [Atoms('Na', positions=[[value, 0, 0]]) for value in (0, 0, 10, 20)]
+    write(source, frames)
+    cache = tmp_path / 'features.h5'
+    extract([source], lambda atoms: [atoms.positions[0, 0]], cache)
+    output = tmp_path / 'out'
+    report = run(cache, output, 3, reference_count=1)
+    selection = json.loads((output / 'selected_indices.json').read_text(encoding='utf8'))
+    assert report['n_samples'] == 2
+    assert {row['frame'] for row in selection} == {2, 3}
+    assert {row['feature_row'] for row in selection} == {2, 3}
+
+    write(source, frames[:-1])
+    with pytest.raises(ValueError, match='DIRECT source trajectory changed'):
+        run(cache, tmp_path / 'changed', 3, reference_count=1)

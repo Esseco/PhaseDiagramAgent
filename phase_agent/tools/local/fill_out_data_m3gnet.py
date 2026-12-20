@@ -42,7 +42,7 @@ def _model_digest(path: Path) -> str:
 def _init_worker(model_path: str):
     os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-    from Process_MLIP.direct_sampling.features import M3GNetEmbedding
+    from phase_agent.science.mlip.m3gnet_features import M3GNetEmbedding
 
     global _ENCODER
     _ENCODER = M3GNetEmbedding(model_path)
@@ -60,7 +60,7 @@ def _compute_batch(items):
         import numpy as np
         from ase.io import read
         from pymatgen.io.ase import AseAtomsAdaptor
-        from Process_MLIP.direct_sampling.features import _windows_neighbor_compat
+        from phase_agent.science.mlip.m3gnet_features import _windows_neighbor_compat
         from m3gnet.graph import Index, tf_compute_distance_angle
         from m3gnet.layers import polynomial
     except Exception as error:
@@ -81,7 +81,7 @@ def _compute_batch(items):
     if not structures:
         return results
     try:
-        model = _ENCODER.encoder.describer_model
+        model = _ENCODER.model
         with _windows_neighbor_compat():
             graph = model.graph_converter.convert_many(structures).as_list()
             graph = tf_compute_distance_angle(graph)

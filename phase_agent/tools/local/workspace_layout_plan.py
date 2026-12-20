@@ -37,11 +37,16 @@ def workspace_layout_plan(root, state):
         ("agent_server.log", "logs/legacy_root/agent_server.log"),
         ("open_webui_server.log", "logs/legacy_root/open_webui_server.log"),
         ("OUTPUTS.md", "docs/legacy_OUTPUTS.md"),
-        ("outputs/README.md", "docs/legacy_outputs_README.md"),
         ("outputs/legacy", "backups/legacy_outputs"),
         ("outputs/output_index.csv", "backups/legacy_indexes/output_index.csv"),
     ):
         add(old, new)
+    # A previous migration publishes this guide. Only archive a pre-existing legacy file.
+    from phase_agent.analysis.feedback.folder_navigation import START
+
+    guide = root / "outputs/README.md"
+    if guide.is_file() and START.encode() not in guide.read_bytes():
+        add("outputs/README.md", "docs/legacy_outputs_README.md")
     planned = {source for source, _ in moves}
     current = root / "current"
     if current.is_dir():

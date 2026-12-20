@@ -490,6 +490,18 @@ def epoch_recovery_policy(state, round_facts, *, legacy=False):
     )
 
 
+def training_covers_labels(job, label_task_ids):
+    """Only exact task IDs from the recorded training frame scope count."""
+    ids = ((job.get("report") or {}).get("dataset_scope") or {}).get("data_ids") or []
+    covered = set()
+    for value in ids:
+        if isinstance(value, str):
+            task, _, frame = value.rpartition(":frame:")
+            if task and frame:
+                covered.add(task)
+    return bool(label_task_ids) and covered.issuperset(label_task_ids)
+
+
 def recovery_model_matches_labels(state, candidate_version):
     """Require the candidate's recorded training scope to include each recovered DFT label."""
     cycle = state.get("extrapolation_recovery_cycle") or {}
@@ -505,10 +517,7 @@ def recovery_model_matches_labels(state, candidate_version):
             or job.get("status") != "results_received"
         ):
             continue
-        ids = ((job.get("report") or {}).get("dataset_scope") or {}).get("data_ids") or []
-        if all(
-            any(str(value).startswith(task_id + ":frame:") for value in ids) for task_id in required
-        ):
+        if training_covers_labels(job, required):
             return True
     return False
 

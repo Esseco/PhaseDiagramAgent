@@ -15,7 +15,6 @@ from phase_agent.runtime.codex.mcp import (
     compact_pending_response,
 )
 from phase_agent.runtime.codex.team import call_team_tool
-from phase_agent.tools.workflows.initial_tool_proposal import _deterministic_cold_start_action
 from tests.test_codex_native_team import advice, make_control, team
 
 
@@ -96,17 +95,18 @@ def test_cold_start_clean_v2_inherits_defaults_and_prepares_archive(tmp_path):
         }
     )
     config["dft"] = {"parameters": config["dft_parameters"]}
-    action = _deterministic_cold_start_action(
-        state,
-        config,
-        ["prepare_local_batch_files", "prepare_parent_first_recovery"],
-        context={"manager": manager},
-    )
-    assert action is not None
-    assert action["parameters"]["model_sha256"] == feature_sha
-    assert action["parameters"]["feature_model_path"] == str(feature_model)
-    assert action["parameters"]["feature_model_sha256"] == feature_sha
-
+    action = {
+        "tool": "prepare_local_batch_files",
+        "operation": "prepare_parent_first_recovery",
+        "parameters": {
+            "mode": "parent_first_recovery_inputs", "scope_id": "initial_direct",
+            "round_evidence_digest": "initial_direct_v1",
+            "initial_setup": True, "confirmed": True, "initial_parents": ["parent_0001"],
+            "model_sha256": feature_sha, "feature_model_path": str(feature_model),
+            "feature_model_sha256": feature_sha,
+            "dft_parameters": config["dft_parameters"],
+        },
+    }
     program = parent_first_input_record(action, state, config=config, manager=manager)
     assert program is not None
     assert program["status"] == "passed", program["unmet_conditions"]
@@ -704,6 +704,36 @@ def test_anti_contradiction_and_program_validation_guards(tmp_path, monkeypatch)
     monkeypatch.setattr(CodexTeam, "_action", lambda self, s: final_act)
     recorded = t2._recorded_submission(fake_session)
     assert recorded is not None and recorded["record_id"] == "rec-1"
+
+
+def test_directed_revision_reconsults_when_model_changed(tmp_path):
+    control, context = make_control(tmp_path)
+    context["allowed_tools"].append("allocate_mc_bohb")
+    state = {"confirmed_config_version": "c1", "active_model_version": "m1"}
+    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    t = team(control)
+    first = t.start(
+        question="Allocate MC budget", human_directed=True, target_tool="allocate_mc_bohb"
+    )
+    tid = first["team_id"]
+    t.advise(tid, 1, advice(first))
+    action = {
+        "tool": "allocate_mc_bohb",
+        "parameters": {"mc_budget": 100, "exploration_fraction": 0.3},
+    }
+    t.draft(tid, 1, action, rationale="Initial MC allocation")
+
+    context["model_version"] = "m2"
+    state["active_model_version"] = "m2"
+    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    assert t.read(tid)["stale"]
+    revised = t.feedback(tid, 1, "revise", "Increase MC budget", compact=True)
+    assert revised["registered_roles"] == []
+    assert revised["remaining_roles"] == ["exploration"]
+    current = t.read(tid)
+    with pytest.raises(ValueError, match="snapshot"):
+        t.advise(tid, 2, advice(first))
+    assert t.advise(tid, 2, advice(current), compact=True)["remaining_roles"] == []
 
 
 def test_revise_reuses_dft_and_bohb_advice_and_compact_propose_strips_heavy_reply(tmp_path):

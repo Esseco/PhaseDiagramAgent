@@ -15,6 +15,26 @@ def clear_cache():
     codex_team._READ_CACHE.clear()
 
 
+def test_large_state_strong_version_rejects_same_metadata_overwrite(tmp_path):
+    from phase_agent.persistence.state.read_versions import read_identity
+    from phase_agent.tools.step_runner.file_protocol import write_json_if_version
+
+    control, _ = make_control(tmp_path)
+    path = control.state_path
+    write_json(path, {"active_model_version": "m1", "history": "x" * (1024 * 1024)})
+    reader = team(control)
+    assert reader._context()["team_state"]["active_model_version"] == "m1"
+    version = read_identity(path, strong=True)
+    stat = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"m1", b"m2"))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    with pytest.raises(ValueError, match="stale_state_file_version"):
+        write_json_if_version(path, {"active_model_version": "m1"}, version)
+    assert json.loads(path.read_bytes())["active_model_version"] == "m2"
+    assert reader._context()["team_state"]["active_model_version"] == "m2"
+
+
 def test_repeat_uses_strong_binding_but_no_redecode_or_evidence_build(tmp_path, monkeypatch):
     control, _ = make_control(tmp_path)
     write_json(
@@ -79,6 +99,9 @@ def test_cache_is_bounded_and_expiration_releases_bytes(monkeypatch):
     codex_team._save_cached("context", "one", {"small": True})
     assert codex_team._read_cached("context", "one") == {"small": True}
     codex_team._save_cached("context", "two", {"large": "x" * 64})
+    assert codex_team._read_cached("context", "two") == {"large": "x" * 64}
+    assert len(codex_team._READ_CACHE["context"][1]) <= 32
+    codex_team._save_cached("context", "three", {"large": list(range(64))})
     assert "context" not in codex_team._READ_CACHE
     codex_team._save_cached("context", "one", {"small": True})
     monkeypatch.setattr(codex_team, "monotonic", lambda: 10**20)

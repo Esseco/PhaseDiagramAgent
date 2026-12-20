@@ -16,7 +16,7 @@ from phase_agent.tools.workflows.model_refresh_gate import run_model_refresh_gat
 from tests.test_model_refresh_workflow import setup
 
 
-def fixture(tmp_path, monkeypatch, *, fail=False):
+def fixture(tmp_path, monkeypatch, *, fail=False, combined=False):
     refreshed, session, context, registry = setup(tmp_path)
     state = deepcopy(refreshed)
     state.pop("model_refresh")
@@ -39,6 +39,23 @@ def fixture(tmp_path, monkeypatch, *, fail=False):
             "model": {"version": "new"},
         }
     }
+    if combined:
+        from phase_agent.tools.local.training_agent_review import review_training_choice
+        from phase_agent.persistence.models.require_structure_refresh import require_structure_refresh
+
+        state["phase_diagrams"]["mlip"] = {"reason": "no_results_for_active_model", "entries": []}
+        refreshed["phase_diagrams"] = deepcopy(state["phase_diagrams"])
+        require_structure_refresh(refreshed, "old", "new")
+        candidate = state["candidate_models"]["new"]
+        candidate.pop("agent_review")
+        candidate["model"] = refreshed["active_model"]
+        handoff = state["remote_finetune_jobs"]["job"]["training_handoff"]
+        handoff.pop("direction_proposal")
+        handoff["evidence_type"] = "heldout_test_review"
+        review_training_choice(
+            state, [handoff], None, manager=context["manager"],
+            snapshot=session["confirmed_snapshot"], config=context["effective_config"],
+        )
     path = tmp_path / "state.json"
     path.write_text(json.dumps(state), encoding="utf-8")
     handler = SimpleNamespace(
@@ -116,6 +133,39 @@ def test_first_chat_approval_switches_and_presents_refresh_without_executing(tmp
     assert saved["model_refresh"]["status"] == "waiting_results"
     assert handler._run.call_args.args[1]["decision"] == "approve"
     assert (tmp_path / "submissions").exists()
+
+
+@pytest.mark.parametrize("change", ["none", "structure", "reject"])
+def test_first_inputs_only_with_exact_displayed_activation(tmp_path, monkeypatch, change):
+    from phase_agent.runtime.training_reply import concise_training_reply
+
+    from phase_agent.runtime.interaction_reports import short_reply
+    from phase_agent.runtime.studio_reply_presentation import format_turn_reply
+    from phase_agent.runtime.concise_dialogue import concise_body
+
+    state, handler = fixture(tmp_path, monkeypatch, combined=True)
+    handoff = state["remote_finetune_jobs"]["job"]["training_handoff"]
+    reply = concise_training_reply(handoff, state)
+    visible = short_reply(concise_body(format_turn_reply(reply, state), state))
+    assert "首批 1 个" in visible and "成本上限" in visible and "不提交" in visible
+    assert pending_reviews(state)[0]["estimated_cost"] > 0
+    assert "model_refresh" not in state
+    display(state, handler)
+    if change == "structure":
+        with (tmp_path / "original.vasp").open("a") as stream:
+            stream.write("\n")
+    review_presented_proposal(handler, state, "拒绝" if change == "reject" else "同意")
+    saved = json.loads(handler.state_path.read_text(encoding="utf-8"))
+    assert len(saved["tasks"]) == (1 if change == "none" else 0)
+    assert (tmp_path / "submissions").exists() == (change == "none")
+    if change == "none":
+        assert saved["model_refresh"]["status"] == "waiting_results"
+        assert not saved.get("pending_execution_policies")
+    elif change == "structure":
+        assert saved["pending_execution_policies"]
+    else:
+        assert saved["active_model_version"] == "old"
+        handler._run.assert_not_called()
 
 
 def test_control_approval_also_presents_refresh(tmp_path, monkeypatch):

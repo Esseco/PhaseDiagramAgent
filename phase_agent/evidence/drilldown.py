@@ -13,42 +13,15 @@ ALLOWED_DRILLDOWN_QUERIES = (
 )
 
 
-def _phase_error_breakdown(state: dict[str, Any], max_rows: int) -> list[dict[str, Any]]:
-    by_phase: dict[str, list[float]] = defaultdict(list)
-    records = state.get("dft_dataset_records") or []
-    tasks = {t.get("task_id"): t for t in state.get("tasks") or [] if t.get("task_id")}
-    for rec in records:
-        if rec.get("status") != "completed":
-            continue
-        pred = rec.get("mlip_prediction") or {}
-        if pred.get("status") != "completed":
-            continue
-        n = int(rec.get("atom_count") or 0)
-        e_dft, e_mlip = rec.get("energy"), pred.get("energy")
-        if n <= 0 or e_dft is None or e_mlip is None:
-            continue
-        task = tasks.get(rec.get("task_id")) or {}
-        phase = str(
-            rec.get("actual_phase") or task.get("actual_phase") or task.get("phase") or "unknown"
-        )
-        by_phase[phase].append(abs(float(e_mlip) - float(e_dft)) / n)
-    rows = [
-        {
-            "phase": phase,
-            "count": len(vals),
-            "energy_mae_eV_per_atom": round(statistics.fmean(vals), 6),
-        }
-        for phase, vals in by_phase.items()
-    ]
-    rows.sort(key=lambda r: (-r["energy_mae_eV_per_atom"], r["phase"]))
-    return rows[:max_rows]
-
-
 def _sampling_weight_stats(state: dict[str, Any], max_rows: int) -> dict[str, Any]:
-    sampling = state.get("remote_dft_sampling") or {}
-    if not sampling:
+    from phase_agent.tools.workflows.post_mc_dft_policy import SamplingConflict, advisory_sampling
+
+    try:
+        latest = advisory_sampling(state)
+    except SamplingConflict as error:
+        return {"status": "unavailable", "reason": str(error)}
+    if not latest:
         return {"status": "unavailable"}
-    latest = list(sampling.values())[-1]
     selected = latest.get("selected") or []
     weights = [
         float(row["weight"]) for row in selected if isinstance(row.get("weight"), (int, float))
@@ -73,10 +46,12 @@ def _extrapolation_hotspots(state: dict[str, Any], max_rows: int) -> list[dict[s
     counts: dict[tuple[str, str], int] = defaultdict(int)
     for task in state.get("tasks") or []:
         output = task.get("outputs") or {}
+        if not isinstance(output, dict):
+            continue
         monitor = output.get("extrapolation_monitor") or {}
-        failed = monitor.get("extrapolation_failure") is True or bool(
-            output.get("extrapolation_failures")
-        )
+        failed = (
+            isinstance(monitor, dict) and monitor.get("extrapolation_failure") is True
+        ) or bool(output.get("extrapolation_failures"))
         if not failed:
             continue
         phase = str(
@@ -104,7 +79,15 @@ def run_drilldown_queries(
     results: dict[str, Any] = {}
     for name in (queries or [])[:2]:
         if name == "phase_error_breakdown":
-            results[name] = _phase_error_breakdown(state, max_rows)
+            context = facts.get("decision_context") or {}
+            summary = context.get("joint_convergence_checklist") or {}
+            if "phase_error_breakdown" not in summary:
+                from phase_agent.analysis.convergence.joint_convergence_evidence import (
+                    paired_error_summary,
+                )
+
+                summary = paired_error_summary(state, context.get("post_dft_assessment"))
+            results[name] = summary["phase_error_breakdown"][:max_rows]
         elif name == "sampling_weight_stats":
             results[name] = _sampling_weight_stats(state, max_rows)
         elif name == "extrapolation_hotspots":

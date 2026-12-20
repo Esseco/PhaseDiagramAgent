@@ -3,7 +3,7 @@ from phase_agent.science.mlip import mace_worker
 from phase_agent.science.mlip.slurm_executor import create_mlip_task_preparer
 from phase_agent.agents.reliability.extrapolation_round import _monitor_observation
 from phase_agent.tools.workflows.direct_extrapolation_sampling import prepare_direct_sampling
-from Process_MLIP.collapse_monitor import CollapseMonitor
+from mlip_kit.al.monitoring.collapse_monitor import CollapseMonitor
 
 
 class Atom:
@@ -39,6 +39,55 @@ def test_threshold_boundary_final_and_force_jump(monkeypatch):
     assert len(refresh.failures) == 1
 
 
+def test_legacy_threshold_uses_checkpoint_bound_joey_monitor(monkeypatch, tmp_path):
+    import importlib.util
+    import sys
+    from types import SimpleNamespace
+
+    from phase_agent.science.mlip import m3gnet_features
+
+    paths = []
+    devices = []
+    digest = "87db513eeb8c346d667677f3041982c5fd0a4304d8e5071d9c6c22fded04eb0d"
+
+    class Encoder:
+        def __init__(self, path):
+            paths.append(path)
+            self.metadata = {"model_sha256": digest}
+
+        def __call__(self, atoms):
+            return [atoms.score]
+
+    original_find_spec = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name == "maml":
+            return SimpleNamespace(submodule_search_locations=[str(tmp_path)])
+        return original_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setenv("TF_USE_LEGACY_KERAS", "1")
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(m3gnet_features, "M3GNetEmbedding", Encoder)
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorflow",
+        SimpleNamespace(
+            config=SimpleNamespace(set_visible_devices=lambda *args: devices.append(args))
+        ),
+    )
+
+    monitor = mace_worker._threshold_monitor_factory(1)(Atom())
+    assert isinstance(monitor, CollapseMonitor)
+    assert monitor.check_final(Atom(2)) == 2
+    assert monitor.failures == [{"score": 2, "threshold": 1, "trigger": "final"}]
+    assert devices == [([], "GPU")]
+    assert paths == [tmp_path / "describers/data/m3gnet_models/matbench_mp_e_form/0/m3gnet"]
+
+    digest = "unexpected"
+    with pytest.raises(ValueError, match="extrapolation_monitor_model_checksum_mismatch"):
+        mace_worker._threshold_monitor_factory(1)
+
+
 def test_task_preparation_binds_policy_by_scope():
     class Manager:
         boundary = {}
@@ -55,6 +104,18 @@ def test_task_preparation_binds_policy_by_scope():
     )
     assert batch["worker_job"]["parameters"]["feature_difference_threshold"] == 50.0
     assert refresh["worker_job"]["parameters"]["feature_difference_threshold"] == 20.0
+    custom_refresh = prep(
+        {
+            **base,
+            "model_refresh_id": "r2",
+            "parameters": {
+                "model_refresh_operation": "predict",
+                "feature_difference_threshold": 30.0,
+            },
+        }
+    )
+    assert custom_refresh["worker_job"]["parameters"]["feature_difference_threshold"] == 30.0
+
 
     legacy_prep = create_mlip_task_preparer(
         Manager(),

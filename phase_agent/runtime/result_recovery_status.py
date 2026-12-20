@@ -10,6 +10,9 @@ def result_recovery_facts(state):
     partial_rows = {
         (row.get("kind"), row.get("identity")): row for row in partial_recovery_facts(state)
     }
+    from phase_agent.analysis.feedback.review_recovery import externally_finished
+
+    external = externally_finished(state)
     rows = []
     for identity, batch in (state.get("relax_mc_batches") or {}).items():
         if batch.get("status") in {"cancelled", "superseded"} or batch.get("model_version") not in (
@@ -66,6 +69,9 @@ def result_recovery_facts(state):
             kind, label = "completed", "本批已核验入账；计算完成不代表科学收敛"
         elif batch.get("import_checksum"):
             kind, label = "awaiting_verification", "部分结果已入账，剩余结果/作业状态待核验"
+        elif identity in external and not returned:
+            kind = "external_completed_pending_verification"
+            label = "外部执行有回执，待正式验收。禁止整包重投。"
         elif returned:
             kind, label = "awaiting_verification", "回传包已到，等待本地校验入账"
         else:

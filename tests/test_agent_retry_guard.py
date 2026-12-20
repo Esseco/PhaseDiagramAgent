@@ -5,6 +5,7 @@ from phase_agent.agents.strategic.propose_tool_action import propose_agent_tool_
 from phase_agent.policies.validate_tool_action import validate_tool_action
 from phase_agent.tools.workflows.run_tool_step import _apply_execution_result
 from phase_agent.runtime.agent_api import _drop_finished_pending, format_workflow_reply
+from tests.test_decision_team import with_specialists
 
 
 class AgentRetryGuardTest(unittest.TestCase):
@@ -105,12 +106,12 @@ class AgentRetryGuardTest(unittest.TestCase):
         proposal = propose_agent_tool_action(
             state,
             allowed_tools=["generate_branches", "restart_failed_task"],
-            agent_client=lambda _: {
+            agent_client=with_specialists(lambda _: {
                 "tool": "restart_failed_task",
                 "target_ids": ["webui-old"],
                 "parameters": {},
                 "budget": 0,
-            },
+            }),
         )
         # An invalid configured agent must not silently generate new branches.
         self.assertEqual(proposal["tool"], "check_convergence")

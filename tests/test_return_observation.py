@@ -171,7 +171,8 @@ def test_continue_with_active_dft_tasks_is_read_only_wait(tmp_path):
     assert "DFT" in result["reply"] and "等待超算完成" in result["reply"]
 
 
-def test_dialogue_requires_explicit_recovery_approval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("run", ["legacy", "confirmed", "deferred"])
+def test_continue_collects_registered_returns_only_in_confirmed_run(tmp_path, monkeypatch, run):
     from phase_agent.graphs.dialogue.nodes import read_project
     from phase_agent.tools.step_runner.file_protocol import write_json
 
@@ -211,10 +212,20 @@ def test_dialogue_requires_explicit_recovery_approval(tmp_path, monkeypatch):
             messages=[{"role": "user", "content": "继续"}],
         )
     )
-    prompt = read_project({}, runtime)
-    assert "同意回收" in prompt["reply"] and not calls
+    if run != "legacy":
+        from phase_agent.tools.step_runner.file_protocol import read_json
 
-    runtime.context.messages = [{"role": "user", "content": "同意回收"}]
+        facts = read_json(path, {})
+        facts.update(confirmed_config_version="c1", confirmed_config={"agent": {}})
+        write_json(path, facts)
+    if run == "deferred":
+        runtime.context.messages = [{"role": "user", "content": "拒绝回收"}]
+        assert "暂不回收" in read_project({}, runtime)["reply"]
+        runtime.context.messages = [{"role": "user", "content": "继续"}]
+    if run != "confirmed":
+        prompt = read_project({}, runtime)
+        assert "同意回收" in prompt["reply"] and not calls
+        runtime.context.messages = [{"role": "user", "content": "同意回收"}]
     approved = read_project({}, runtime)
     assert calls == [True]
     assert approved["operation"] == "dispatch"

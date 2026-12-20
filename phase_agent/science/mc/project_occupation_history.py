@@ -4,7 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 
-from Process_AL_MC.occupation_history import decode_snapshot, pack_occupation, site_layout
+from mlip_kit.layered_mc.occupation_history import decode_snapshot, pack_occupation, site_layout
 
 from .occupation_database import OccupationHistory
 
@@ -78,7 +78,7 @@ def history_seed(config, branch_id, template_path, *, tasks=None):
                 source = str(task["task_id"]) + ":legacy:" + str(path)
                 if history.imported(source, checksum):
                     continue
-                from Process_AL_MC.MC_sample import LayeredOxide_MCOrderingClass
+                from mlip_kit.layered_mc.engine import LayeredOxide_MCOrderingClass
 
                 mapper = LayeredOxide_MCOrderingClass.__new__(LayeredOxide_MCOrderingClass)
                 mapper.structure = Structure.from_file(path)

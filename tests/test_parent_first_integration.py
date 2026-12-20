@@ -4,6 +4,7 @@ import json
 import zipfile
 from pathlib import Path
 
+import pytest
 from ase import Atoms
 from ase.io import read, write
 from pymatgen.io.ase import AseAtomsAdaptor
@@ -18,7 +19,8 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def test_minimal_bundle_remote_sampling_and_checked_return(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_direct", [False, True])
+def test_minimal_bundle_remote_sampling_and_checked_return(tmp_path, monkeypatch, legacy_direct):
     import phase_agent.agents.reliability.extrapolation_round as reliability
     import phase_agent.evidence.perturbation_recovery as recovery
     import phase_agent.tools.workflows.comparison_model_registry as registry
@@ -43,13 +45,16 @@ def test_minimal_bundle_remote_sampling_and_checked_return(tmp_path, monkeypatch
     params={'confirmed':True,'scope_id':'scope','round_evidence_digest':'digest',
             'parent_record_ids':['r1'],'max_det_H':3,'frames_per_parent':2,'direct_target':1,
             'seed':42, 'min_distance_A':1.0, 'volume_ratio':[0.75,1.25]}
+    if legacy_direct:
+        params['sampling_method'] = 'direct'
     dft_settings = {'config_version':'config-1','model_version':'failed-model',
                     'approval_record_id':'approved-1','parameters':{}}
     bundle=prepare_parent_first_bundle({}, {}, params, tmp_path/'handoff',
         feature_model_path='/remote/m3gnet',feature_model_sha256='b'*64, dft_settings=dft_settings)
     from phase_agent.tools.local.prepare_local_batch_files import prepare_local_batch_files
-    action_params = {**params, 'mode':'parent_first_recovery_inputs', 'dft_parameters':{},
-                     'feature_model_path':'/remote/m3gnet', 'feature_model_sha256':'b'*64}
+    action_params = {**params, 'mode':'parent_first_recovery_inputs', 'dft_parameters':{}}
+    if legacy_direct:
+        action_params.update(feature_model_path='/remote/m3gnet', feature_model_sha256='b'*64)
     analysis = tmp_path/'analysis_outputs'
     latest = analysis/'latest'/'phase_diagram'; latest.mkdir(parents=True)
     (latest/'manifest.json').write_text(json.dumps({'required_files':[],'files':{},
@@ -75,8 +80,8 @@ def test_minimal_bundle_remote_sampling_and_checked_return(tmp_path, monkeypatch
         assert not any('selected_' in name for name in initial_names)
         script_name = next(name for name in initial_names if name.endswith('/GPU.sh'))
         gpu_script = initial_zip.read(script_name).decode('utf8')
-        assert 'export PYTHONPATH="/data/home/lichaoyue/PhaseDiagramAgent_repo:/data/home/lichaoyue/Process_code:${PYTHONPATH:-}"' in gpu_script
-        assert gpu_script.index('export PYTHONPATH=') < gpu_script.index('python3 -m phase_agent.science.mlip.parent_first_pipeline')
+        assert "Process_code" not in gpu_script
+        assert gpu_script.index('export TF_USE_LEGACY_KERAS=1') < gpu_script.index('python3 -m phase_agent.science.mlip.parent_first_pipeline')
     remote=tmp_path/'remote_input'; remote.mkdir()
     from phase_agent.tools.remote.input_validation import _inventory
     with zipfile.ZipFile(bundle['archive']) as archive:
@@ -106,10 +111,18 @@ def test_minimal_bundle_remote_sampling_and_checked_return(tmp_path, monkeypatch
         return {'n_samples':1}
     class Encoder: metadata={'model_sha256':'b'*64}
     selected=tmp_path/'remote_results'/'selected'
+    if legacy_direct:
+        encoder = dict(feature_model_path='unused', encoder_factory=lambda _: Encoder(),
+                       extract_fn=extract, sample_fn=sample)
+    else:
+        assert data['sampling_method'] == 'kmeans_pp'
+        assert data['feature_model_sha256'] == sha(model)
+        encoder = dict(feature_model_path=model,
+                       extract_fn=lambda frames, **kw: [[float(i)] for i in range(len(frames))])
     run_parent_first_sampling(parents,refs,selected,model_path=model,model_sha256=sha(model),
-        feature_model_path='unused',feature_model_sha256='b'*64,target=1,frames_per_parent=2,binding=binding,
-        checkpoint_dir=tmp_path/'remote_work'/'parents',relax_fn=relax,encoder_factory=lambda _:Encoder(),
-        extract_fn=extract,sample_fn=sample)
+        sampling_method=data['sampling_method'],feature_model_sha256=data['feature_model_sha256'],
+        target=1,frames_per_parent=2,binding=binding,
+        checkpoint_dir=tmp_path/'remote_work'/'parents',relax_fn=relax,**encoder)
     result_zip=tmp_path/'result.zip'
     create_bundle(selected,[x for x in selected.iterdir() if x.is_file()],result_zip,kind='results')
     returned=tmp_path/'returned'; import_bundle(result_zip,returned)
@@ -195,6 +208,11 @@ def test_minimal_bundle_remote_sampling_and_checked_return(tmp_path, monkeypatch
     copyfile(package, return_dir/'parent-first-provenance.results.zip')
     copyfile(dft_zip, return_dir/'dft-results.results.zip')
     committed = recover_available_parent_first(registered_state, manager=manager, state_path=state_path)
+    plots = list((analysis / "epoch1" / "phase_diagram").glob("*_sampling-*/selection_pca.png"))
+    assert len(plots) == 1
+    assert plots[0].with_suffix(".csv").is_file()
+    info = json.loads((plots[0].parent / "manifest.json").read_text(encoding="utf8"))["information"]
+    assert info["sampling_method"] == ("DIRECT" if legacy_direct else "KMeans++ FPS")
     assert len(committed['tasks']) == 1 and len(manager.data['structures']) == 1
     assert json.loads(state_path.read_text(encoding='utf8'))['tasks'][0]['task_id'] == dft_task['task_id']
     normal = RemoteBatchRunner(tmp_path/'unused2', worker_command=[]).collect_results_with_report(committed)

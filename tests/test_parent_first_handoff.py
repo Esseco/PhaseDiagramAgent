@@ -38,9 +38,18 @@ def test_parent_first_bundle_only_contains_parent_reference_and_parameters(tmp_p
     with zipfile.ZipFile(result['archive']) as archive:
         assert set(archive.namelist()) == {'parents/0000.vasp','references/0000.vasp','input_manifest.json','transfer_manifest.json'}
         payload = json.loads(archive.read('input_manifest.json'))
+        assert payload['sampling_method'] == 'kmeans_pp'
+        assert payload['feature_model_path'] == '/remote/mh1.model'
+        assert payload['feature_model_sha256'] == 'a' * 64
         assert payload['parents'][0]['record_id'] == 'r'
         assert payload['references'][0]['task_id'] == 'DFT-1'
         assert payload['target'] == 100
+    with pytest.raises(ValueError, match='feature_model_invalid'):
+        prepare_parent_first_bundle({}, {}, dict(params, feature_model_path='/remote/other.model'),
+            tmp_path/'missing_hash', feature_model_path='/remote/m3gnet', feature_model_sha256='b'*64)
+    with pytest.raises(ValueError, match='sampling_method_invalid'):
+        prepare_parent_first_bundle({}, {}, dict(params, sampling_method='random'),
+            tmp_path/'unknown', feature_model_path='/remote/m3gnet', feature_model_sha256='b'*64)
     source.write_text('changed', encoding='utf8')
     with pytest.raises(ValueError, match='parent_changed'):
         prepare_parent_first_bundle({}, {}, params, tmp_path/'bad',

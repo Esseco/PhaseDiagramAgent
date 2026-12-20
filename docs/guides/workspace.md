@@ -27,7 +27,8 @@ submissions/epochN/
   delivery/relax_mc/                  Relax/MC 交付包
   evidence/                           已核验结果、回收证据与归档
 analysis_outputs/
-  latest/                             当前 MLIP 相图、当前模型 DFT 误差及状态
+  latest/                             当前模型相图、误差及状态
+  summary/                            跨轮训练与 DFT 报告、误差趋势图和数据
   epochN/
     phase_diagram/                    每轮唯一相图目录，按可核实事件顺序排列
       0_update_phasediagram/          初次凸包更新及图件
@@ -38,6 +39,8 @@ logs/                                 日志
 history_backups/                      唯一旧版本、恢复资料及整理清单
 documentation/                        工作区说明
 ```
+
+每轮从 README 打开 DIRECT 或 KMeans++ FPS 选点图。对应的 `*_direct-*/` 或 `*_sampling-*/` 中，`selection_pca.png` 显示未选候选、DFT 参考、预选、基态和新增选点，`selection_pca.csv` 保存特征行号、坐标、类别及选中结构的顺序和标识。每批单独标准化并投影，跨批坐标不可直接比较。仅有基态且未提取特征、缺失投影或无法核实轮次时跳过绘图。凸包选点图仍在 `*_dft-selection-*/`，PCA 不参与收敛判断。
 
 epoch表示激活的模型代际，不等于MC、DFT或微调子轮次。实际模型版本、任务ID、远端路径不因本地整理而改变。未执行且已明确废弃的微调草稿不占轮次；真实提交、完成或激活的历史不重编号。
 
@@ -90,12 +93,15 @@ analysis_outputs/epochN/             本地相图、误差、训练数据和诊�
 
 submissions 与 analysis_outputs 共用 state.upload_layout.model_rounds 的模型映射。epoch 表示模型代际，不是 MC、DFT 或微调尝试次数。模型版本不变时 epoch 不变；不按文件夹个数推测。
 
+从 `analysis_outputs/README.md` 按数字顺序进入各轮。每轮 README 按登记步骤链接相图、选点、电压和已有的 Ehull 图。DIRECT 的 selection.md 仅表示方案。Test_Error 归到发起训练的轮次，新项目的 DFT 同帧误差报告直接链接各批次 comparisons/plots 原图。已有平铺报告和 Round_Error 目录沿用旧路径。导航不生成图件，不判断科学有效性。
+
 新版 Agent 输出目录：
 
     analysis_outputs/epoch0/
       phase_diagram/0_update_phasediagram/
-      phase_diagram/_internal/mlip/phase_diagram.csv
-      Search-group-0001/DFT-round-0001_<operation>/
+      README.md
+      Test_Error/<训练轮次>/
+      dft/Search-group-0001/DFT-round-0001_<operation>/
         comparisons/{energy_comparison,force_comparison,metrics}.csv
         comparisons/plots/
         diagnostics/magnetic_moments.csv
@@ -126,7 +132,7 @@ CSV 内增加 epoch；误差与磁矩表同时保留模型版本、search group 
 |---|---|---|
 |Relax/MC|result.json、task.finished.json、结果引用的最终结构；当前重启协议需要的checkpoint；批次runtime统计|原始日志、trace/status/settings/pool诊断文件，位置记入remote_artifacts.json|
 |DFT|result.json、task.finished.json、training.json（全部训练帧）、mlip_result.json（同帧原模型预测）；旧结果引用的结构文件|OUTCAR、vasprun.xml、WAVECAR、CHGCAR及原始日志|
-|微调|kfold_metrics.csv、energy_comparison.csv、force_comparison.csv、models.json、training.finished.json|正式committee/主模型、K折模型、训练检查点和大日志|
+|微调|test_metrics.csv、energy_comparison.csv、force_comparison.csv、models.json、training.finished.json|主模型和其他委员会成员、PT 数据、训练检查点和大日志|
 
 DFT结构、能量、受力、应力和磁矩不能只传路径：本地分析与构建训练集仍要实际读取。模型可只登记远端路径，因为训练和后续科学预测在超算执行。路径和SHA256仅标识模型，不替代独立验证，更不构成激活授权。
 

@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 from tests.test_training_handoff import setup, config
 from phase_agent.tools.local.training_handoff import advance_training_handoffs
 from phase_agent.graphs.recovery.training_handoff_graph import build_training_handoff_graph
@@ -37,7 +36,11 @@ def test_sqlite_restart_resumes_native_interrupt_with_latest_state(tmp_path):
         graph = build_training_handoff_graph(saver)
         snapshot = graph.get_state(thread)
         assert snapshot.next == ("wait_for_configuration_or_repair",)
-        assert "check_validation_prerequisites" in snapshot.values["node_trace"]
+        assert snapshot.values["node_trace"][-2:] == [
+            "collect_training_results",
+            "persist_training_transition",
+        ]
+        assert not snapshot.values.get("inspection") and not snapshot.values.get("request")
 
 
 def test_native_graph_validation_wait_to_approval_to_activation_exit(tmp_path):
@@ -81,20 +84,35 @@ def test_native_graph_validation_wait_to_approval_to_activation_exit(tmp_path):
         assert build_training_handoff_graph(saver).get_state(thread).next == ()
 
 
-def test_named_graph_contains_real_routes():
-    graph = build_training_handoff_graph()
-    nodes = graph.get_graph().nodes
-    assert {
+def test_training_graph_keeps_only_persistent_boundaries():
+    assert set(build_training_handoff_graph().nodes) - {"__start__"} == {
         "collect_training_results",
-        "check_training_manifest",
-        "prepare_manifest_job",
-        "check_validation_prerequisites",
-        "prepare_validation_job",
-        "validate_and_register_candidate",
+        "persist_training_transition",
         "wait_for_manifest_return",
         "wait_for_validation_return",
         "wait_for_activation_decision",
-    } <= set(nodes)
+        "wait_for_configuration_or_repair",
+    }
+
+
+def test_transient_review_matches_persistent_handoff_without_a_graph(tmp_path, monkeypatch):
+    from phase_agent.graphs.recovery import training_handoff_graph
+
+    state, _, _ = setup(tmp_path)
+    settings = config(tmp_path)
+    persisted, waits = advance_training_handoffs(
+        state, settings, state_path=tmp_path / "state.json"
+    )
+
+    def unexpected_graph(*args, **kwargs):
+        raise AssertionError("an in-process review does not need a graph or a checkpoint")
+
+    monkeypatch.setattr(training_handoff_graph, "build_training_handoff_graph", unexpected_graph)
+    direct, direct_waits = advance_training_handoffs(state, settings)
+    assert direct_waits == waits and waits[0]["stage"] == "awaiting_validation"
+    assert direct["remote_finetune_jobs"] == persisted["remote_finetune_jobs"]
+    assert direct["training_handoff_history"] == persisted["training_handoff_history"]
+    assert "training_handoff_history" not in state
 
 
 def test_training_child_is_discoverable_from_studio():
@@ -128,9 +146,17 @@ def test_unfinished_node_recovery_rechecks_canonical_inputs(tmp_path):
     )
     invocation = {"configurable": {"thread_id": hashlib.sha256(identity.encode()).hexdigest()}}
     with SqliteSaver.from_conn_string(str(db)) as saver:
-        graph = build_training_handoff_graph(saver)
-        # Emulate an exited process after the preceding node checkpoint, before
-        # an unstarted metadata side effect. The old checkpoint inspection is stale.
+        from langgraph.graph import StateGraph, START, END
+        from phase_agent.graphs.recovery.training_handoff_graph import TrainingState
+
+        # A real SQLite checkpoint from the retired, finer-grained graph.
+        legacy = StateGraph(TrainingState)
+        legacy.add_node("check_training_manifest", lambda _: {})
+        legacy.add_node("prepare_manifest_job", lambda _: {})
+        legacy.add_edge(START, "check_training_manifest")
+        legacy.add_edge("check_training_manifest", "prepare_manifest_job")
+        legacy.add_edge("prepare_manifest_job", END)
+        graph = legacy.compile(checkpointer=saver, name="training_lifecycle")
         graph.update_state(
             invocation,
             {

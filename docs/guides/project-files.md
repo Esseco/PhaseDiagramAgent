@@ -1,5 +1,15 @@
 # 项目文件管理
 
+## 新版工作区
+
+以 agent_runtime.json 和已登记的输出根目录为准。新项目使用 inputs/、runs/、outputs/、.phase/。打开 outputs/README.md，按 epochN/phase_diagram/ 中实际发生的编号步骤查看主图、D/H 和选点。训练留出图在发起轮次 Test_Error/，外部旧包在 history/。latest/ 只展示正式发布。禁止用作业名代替步骤编号，禁止按时间戳猜测事件顺序。
+
+独立作业先登记来源和模型。回收时优先走 phase_recover。原交付链不完整时，通过 phase_plot 的 organize_analysis 和 recovered_evidence 登记复核证据。仅整理目录不带 recovered_evidence，保留并提示未登记目录。离线入口使用 CodexMcpServer(analysis_only=True)，不启动模型。补充证据需要明确的 root、按 epoch 和 ordinal 排序的 steps、batches、每个来源文件的 checksums，以及可选 figures 和 archive。示例见 tests/test_review_recovery.py。任务身份摘要绑定 task_id、task_key、structure_id、model_version、config_version，使用远端逐条验证的回执生成。外部作业的计数和哈希为提交者核对的事实，整理入口不访问超算。
+
+核对 phase_status、各轮导航与原路径后再算整理完成。外部完成与科学验收分开报告，未通过原始回收校验不得激活、计费、改审批或重投旧包。
+
+## 旧版工作区与路径兼容
+
 生产应用源码位于 Process_PhaseDiagram/phase_agent；科学项目与源码独立，保留在各自工作区。新项目使用同一模板，不复制应用代码。现有入口 `python run_project.py` 不变。
 
 ```text

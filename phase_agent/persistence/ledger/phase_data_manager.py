@@ -286,6 +286,9 @@ class PhaseDataManager:
                 current = None
             if bound_path != str(output) and current is not None:
                 raise ValueError("ledger_existing_target_requires_load")
+            # Compute the baseline before committing. A digest failure must leave
+            # the previous file and the manager's saved identity intact.
+            data_digest = _data_digest(self.data)
             if bound_path == str(output):
                 if current != getattr(self, "_ledger_identity", None):
                     # A long-lived handler may have adopted an externally
@@ -298,10 +301,8 @@ class PhaseDataManager:
                         disk_data = json.loads(output.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         disk_data = None
-                    if disk_data is None or _data_digest(disk_data) != _data_digest(self.data):
+                    if disk_data is None or _data_digest(disk_data) != data_digest:
                         raise ValueError("ledger_changed_since_load")
-                    self._ledger_identity = current
-                    self._ledger_data_digest = _data_digest(self.data)
             temporary = output.with_name(f"{output.name}.{uuid4().hex}.tmp")
             try:
                 with temporary.open("w", encoding="utf-8") as stream:
@@ -318,7 +319,7 @@ class PhaseDataManager:
                 temporary.unlink(missing_ok=True)
             self._ledger_path = str(output)
             self._ledger_identity = _ledger_identity(output)
-            self._ledger_data_digest = _data_digest(self.data)
+            self._ledger_data_digest = data_digest
         return output
 
     @classmethod
@@ -421,28 +422,31 @@ def _data_digest(data):
     started = perf_counter()
     encoded_bytes = 0
     digest = hashlib.sha256()
-    def chunks(value):
-        # Encode top-level members with CPython's C encoder.  The canonical JSON
-        # bytes are identical to iterencode, without visiting each scalar in Python.
-        options = {"ensure_ascii": False, "sort_keys": True, "separators": (",", ":")}
-        if isinstance(value, dict) and all(isinstance(key, str) for key in value):
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def chunks(value, depth=0):
+        # Stream the root and its tables. Use the fast encoder for one record at
+        # a time, preserving the same canonical bytes as JSONEncoder.iterencode.
+        if depth == 2:
+            yield encoder.encode(value)
+        elif isinstance(value, dict) and all(isinstance(key, str) for key in value):
             yield "{"
             for index, key in enumerate(sorted(value)):
                 if index:
                     yield ","
-                yield json.dumps(key, **options)
+                yield encoder.encode(key)
                 yield ":"
-                yield json.dumps(value[key], **options)
+                yield from chunks(value[key], depth + 1)
             yield "}"
         elif isinstance(value, (list, tuple)):
             yield "["
             for index, item in enumerate(value):
                 if index:
                     yield ","
-                yield json.dumps(item, **options)
+                yield from chunks(item, depth + 1)
             yield "]"
         else:
-            yield json.dumps(value, **options)
+            yield from encoder.iterencode(value)
 
     for chunk in chunks(data):
         encoded = chunk.encode("utf-8")

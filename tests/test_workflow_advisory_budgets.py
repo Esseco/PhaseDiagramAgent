@@ -40,6 +40,17 @@ def test_dft_reference_budget_does_not_cut_off_selection():
     assert _remaining_dft_budget(state, config) == float("inf")
 
 
+def test_explicit_zero_disables_new_dft_reservations():
+    for stage in ("dft_relax", "dft_single_point"):
+        limits = {"stage_limits": {stage: {"max_tasks": 0}}}
+        result = reserve_budget({}, task_key="dft", stage=stage, amount=1, limits=limits)
+        assert result["status"] == "rejected"
+        assert result["reasons"] == ["dft_stage_disabled"]
+        limits["stage_limits"][stage]["max_tasks"] = 1
+        result = reserve_budget({}, task_key="dft", stage=stage, amount=1, limits=limits)
+        assert result["status"] == "reserved"
+
+
 def test_exhausted_reference_cost_does_not_end_phase_search():
     from phase_agent.analysis.convergence.check_global_convergence import check_global_convergence
     from tests.test_single_point_convergence import RULES

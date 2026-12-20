@@ -1,6 +1,6 @@
 # 独立 ordering 搜索
 
-独立搜索优先通过 `Process_AL_MC` 本地库调用，科学逻辑见库内 `ORDERING_SEARCH.md`。Agent 操作 `prepare_ordering_search` 和 `recover_ordering_search` 均走已有 `prepare_local_batch_files` 工具与单动作审批，取消另建运行模式的需要。
+独立搜索使用 Joey 的 `mlip_kit.layered_mc.ordering`，模型与结构检查分别使用 Joey 的 mlip-kit 和 mat-core。Agent 操作 `prepare_ordering_search` 和 `recover_ordering_search` 均走已有 `prepare_local_batch_files` 工具与单动作审批，取消另建运行模式的需要。
 
 输入操作参数：`mode=ordering_search_inputs`、`phase`、`tm_ratios`、`na_content`、`max_det_H` 或 `h_matrices`、可选 `reference_path`、`oxidation_states`、`options`。省略母结构路径时取已配置的相参考；取当前主模型，不自动训练新模型。
 

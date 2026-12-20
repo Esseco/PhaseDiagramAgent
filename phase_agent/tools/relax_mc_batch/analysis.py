@@ -48,8 +48,12 @@ def next_mc(state, manager, manifest, root, index):
         config["budgets"], list(manifest["manager"]["branches"])
     )
     task_map = {row["task_id"]: row for row in state["tasks"]}
+    recovery = (state.get("relax_mc_remote") or {}).get("recovered_relax") or {}
+    excluded = set(recovery.get("excluded_mc_starts", ()))
     rows = []
     for record in state.get("phase_records") or []:
+        if record.get("source_task_id") in excluded:
+            continue
         task = task_map.get(record.get("source_task_id")) or {}
         if task.get("stage") == "relax_and_feature" and record.get("status") == "completed":
             rows.append(

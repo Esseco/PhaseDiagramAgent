@@ -96,10 +96,15 @@ def test_registered_task_wrong_binding_is_isolated_before_settlement(key):
 
 
 @pytest.mark.parametrize("bad_outputs", [{"energy": float("nan"), "energy_unit": "eV"}, ["bad"]])
-def test_bad_result_feedback_isolated_good_result_recorded_and_raw_evidence_retained(bad_outputs):
+@pytest.mark.parametrize("single_point", [False, True])
+def test_bad_result_feedback_isolated_good_result_recorded_and_raw_evidence_retained(
+    bad_outputs, single_point
+):
     from phase_agent.tools.workflows.apply_scientific_feedback import apply_scientific_feedback
 
     manager, good = manager_and_result()
+    if single_point:
+        good["outputs"]["single_point_completed"] = True
     bad = {**deepcopy(good), "task_id": "bad-chemistry", "outputs": bad_outputs}
     state = {"tasks": [good, bad], "active_model_version": "heldout"}
     answer = apply_scientific_feedback(state, [good, bad], manager=manager)

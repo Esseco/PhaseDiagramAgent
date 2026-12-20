@@ -1,6 +1,6 @@
 # 训练、验证与恢复
 
-按下方目录定位需要的说明；源码入口链接保留在对应章节。项目科学参数以确认配置为准。
+新微调默认使用四个随机种子，共享一份分组训练、验证、测试划分和一份 PT 数据。已有项目优先使用已确认配置。
 
 - [Training result handoff](#doc-training_handoff)
 - [远端训练结果回收](#doc-remote_training_recovery)
@@ -15,7 +15,7 @@
 The existing scientific graph collects training artifacts, then advances a durable training_handoff in each remote_finetune_job. State is saved before returning a manual wait. Repeated continue reads returned files and preserves identical generated scripts. No scheduler calls or local model inference are performed.
 
 1. Missing paths/hashes: generates inputs/GPU_manifest.sh and refreshes collect_training_results.py. Upload both to the original HPC inputs directory; submit sbatch GPU_manifest.sh. Return results/models.json.
-2. Complete manifest: the handoff checks independent-validation prerequisites. If they are missing and a matched grouped CV review can be built, the existing CV-review route may register a candidate and return awaiting_activation_approval. This is a provisional research transition, not an independent test of the final model; inspect the returned stage, evidence_type and candidate rather than treating missing independent-validation inputs as a universal activation block. The independent-validation route remains available when configured.
+2. With a complete manifest, the handoff checks the independent validation requirements. If they are missing, a reviewed holdout test can register a research candidate for explicit approval. Historical fold reports retain their original scope. Check the evidence type and returned stage before drawing conclusions.
 3. Configured independent validation: generates validation.xyz, validation_request.json, validate_remote_training.py and GPU_validation.sh. Upload to original inputs; submit sbatch GPU_validation.sh. Return the request-specific results/validation-<request_id>.json.
 4. Recovery binds the report to the request, model manifest and dataset hashes, checks finite metrics, then registers candidate_models using the existing validate_mlip criteria. Failed validation/rejected candidates return control to downstream Agent decision-making.
 5. Successful candidates use the legacy explicit activation command by default: 激活候选 <candidate-version> 原因：<review reason>. 拒绝候选 <candidate-version> 原因：<reason> records rejection. Generic continue/approve never activates that legacy path. A reviewed training action may explicitly set `parameters.post_training_transition=activate_then_refresh_approval` (or the confirmed activation config may set the same mode). In that mode, a passed independent validation reuses the same artifact and evidence checks, activates the candidate once, marks model-dependent results stale and opens the existing model-refresh approval; it does not prepare, upload or submit refresh jobs. Validation failure, changed artifacts and missing evidence still block activation. Next continue enters the separate refresh approval, followed by round-budget comparison.
@@ -64,15 +64,15 @@ Tests use actual SQLite saver close/reopen, native interrupt snapshots, fresh-st
 
 ## 远端训练结果回收
 
-每轮 `results` 必需包含 training.finished.json、models.json、kfold_metrics.csv、energy_comparison.csv、force_comparison.csv。模型本体保留在超算。
+新训练的 `results` 包含 `training.finished.json`、`models.json`、`test_metrics.csv`、`energy_comparison.csv` 和 `force_comparison.csv`。模型本体保留在超算。旧任务继续读取 `kfold_metrics.csv`，两类误差分别展示。
 
 状态查询只读取并校验文件，不写业务状态。发送“继续”由科学生命周期回收节点登记结果。已回传结果优先于旧微调输入方案，不重复生成或提交。回收前后都不会自动激活模型。
 
-校验包括完成标记、原模型版本、训练轮、委员会成员、唯一主模型、逐折成员、逐点数量、有限数值；模型路径必须是超算绝对路径，并记录SHA256。相对路径旧清单允许登记已回传指标，但标为 metadata_required，不能据此激活。可在更新过收集脚本的超算 inputs 目录运行 `python collect_training_results.py --manifest-only` 补清单，无需重训。
+回收核对原模型、训练轮、成员与主模型身份、分组文件哈希、测试帧 ID 和每个原子的三个力分量。逐点重算的 MAE、RMSE 必须与汇总表一致。多头任务还核对教师模型、推理头、精度、PT 数据哈希和实际帧数。模型清单应记录超算绝对路径与 SHA256。旧清单缺少这些信息时会标为 `metadata_required`，可在对应超算输入目录运行 `python collect_training_results.py --manifest-only` 补齐，无需重训。
 
 ### 当前验证与激活边界
 
-远端路径候选通过 training_handoff 原生子图处理。已有独立验证配置时可准备验证输入并回收结果；验证失败不激活。若独立验证前提不足，已有实现可在具备同帧分组 K 折比较时登记 CV 审阅候选，返回 awaiting_activation_approval：经明确批准切换后刷新结构和凸包，再进入下一轮科学决策；不自动进入 DFT。K 折并非最终全数据模型的独立测试，不应把临时研究切换当作最终交付验证通过。两条路径都须明确批准具体候选版本及原因，以实际返回 stage、evidence_type 和候选状态为准。CV 报告中的 activatable 字段与交接阶段可能并存，不能单独用该字段推断当前候选是否已登记或判断最终模型独立验证已通过。
+`training_handoff` 会检查额外的独立验收条件。未配置独立验收时，可以按本轮测试集报告登记 `heldout_test_review` 研究候选，等待单独审批。有同帧旧模型预测时报告可比范围，没有匹配证据时只展示本轮误差。历史 `grouped_cross_validation_review` 保留原证据含义。配置了独立验收的任务仍走原有验证路径，失败不会激活。
 
 新训练动作的 parameters.handoff_scope 默认仅 manifest；包含 validation 时须在方案中列出并审核。超出原授权或配置改变后，用 prepare_training_handoff 单独审批派生输入。该授权不包括上传和 HPC 提交。升级前任务保留原历史交接契约，不补写新授权。
 
@@ -106,15 +106,34 @@ Tests use actual SQLite saver close/reopen, native interrupt snapshots, fresh-st
 
 ## 跨体系统一训练与评估
 
-不按结构数量自动选择方法。所有体系固定来源分组5折，至少5个独立组，且每折训练元素覆盖该折留出结构元素；不满足时报告原因、等待补充数据，不偷偷改成3折或随机留出。来源按branch/framework/structure ID分组，用户提供的来源标识应保证相关帧不会跨组。
+### 训练、验证和测试只抽样一次
 
-正式committee全部合格数据参与训练；com_1是主模型，不另训main_final。默认4成员+5折评估共9任务。E0s estimated、AMSGrad、rms_forces_scaling、patience20保留已确认设置。
+项目 DFT 合格帧组成 FT 数据池。默认按来源分组抽样，训练、验证、测试目标比例为 **80%、10%、10%**。分组优先取 `branch_id`、`framework_id`，再用结构标识。周期折回、原子次序归一后相同的几何归到同一组。程序先保留训练所需的元素覆盖，整组分配使实际比例可能偏离目标。分组和数据 ID 存在 `training_plan.json`。有明确留出的独立测试组时保留该组。
 
-K折留出集参与早停/模型选择，指标名为grouped_cross_validation，并非完全独立测试。正式成员同数据validation仅训练监视，训练指标不能冒充泛化误差。
+四个成员复用同一划分，种子为 2026 至 2029。FT 验证集决定早停。主模型默认预先指定为 `com_1`，只在训练结束后使用一次测试集。其余成员用于 QBC。测试集不参与拟合、早停或挑选主模型。留出只保证本轮隔离，跨轮比较还须核实新旧模型见过哪些结构。 训练包默认关闭 MACE 对各成员的额外绘图推理，项目从主模型的测试结果生成 `Test_Error`。
 
-下一轮DFT回收复用原轮次冻结模型同帧对比链，evaluation_type=original_round_model_same_frame。只在确认样本未参与该冻结模型训练时，才能进一步解释为新数据/独立测试误差；不因回收成功自动宣称独立。旧CSV列和既有结果不改写。
+### 多头训练与 PT 减量
 
-本次没有改变生产state、处理实际数据或生成输入。模型回收/激活仍须独立验证与批准。
+FT 使用项目 DFT 标签，PT 使用经核对的原始 MACE 模型生成标签。默认逐帧 Huber 权重分别为 1 和 0.2。学习率为 `1e-4`，批量为 4，能量、力、应力系数为 10、10、1，未启用应力标签时应力系数为 0。其余默认值包括 FP32、EMA、AMSGrad、最多 200 个 epoch 和 20 个 epoch 的早停耐心值。预测使用 `target_head`。
+
+N 为本轮分组划分后实际进入 FT 训练集的 DFT 帧数。每次准备新训练包都按 N 计算 PT 目标。验证帧、测试帧、首轮规模及历史轮数均不计入。
+
+| 本轮 FT 训练帧数 N | FT∶PT | PT 训练帧目标 | 示例 |
+| --- | --- | ---: | --- |
+| N < 100 | 1∶5 | 5N | 99 帧取 495 |
+| 100 ≤ N < 200 | 1∶2 | 2N | 100 帧取 200 |
+| N ≥ 200 | 1∶1 | N | 305 帧取 305 |
+
+比例随阈值下降，PT 绝对数量在每个区间内仍随 N 增长。PT 另留少量验证帧，目标约为 PT 训练目标的八分之一，不计入上表。有效候选不足时记录实际数量，禁止重复补齐。至少要能各留一帧用于 PT 训练与验证。
+
+- 首轮 DFT 采用母帧弛豫、扰动和 DIRECT。首轮 PT 在联合特征空间用 DIRECT 排除 FT 已覆盖的簇。后续 DFT 和 PT 使用 KMeans++ FPS。MC 后 DFT 保留已确认的基态优先和预算约束。
+- 每个新训练包重选一次 PT。已经使用过的 PT 可重新入选，只有教师模型、头和旧文件校验一致才复用标签。缓存按 epoch 和训练轮号取最新一轮。缺少先后证据时重新标注，继续使用 FPS。排除 FT 训练、验证及测试几何。无可核实的母帧时从 FT 训练几何生成扰动。复用公共库 `mlip_kit` 的扰动、描述符和采样器。
+- 一个 PT 准备作业供四个成员共享，随后一个主模型评估作业。失败的依赖会留下失败记录。重复恢复同一训练包不会推进 PT 比例或重新抽样。
+- 已确认 `training.multiheads_finetuning=false` 的项目保留单头选择。切换时核实 `training.foundation_head`、模型文件、精度和各成员权重。原始模型的头与微调后预测用的 `target_head` 分开设置。
+
+### 外部已训练委员会
+
+`phase_register_external_committee` 接收只含 FT 训练帧的 `ft_path`、冻结的 `split_plan_path` 和训练证据。沿用原有模型、epoch、作业、成员种子、训练及 PT 校验字段，划分计划还要指定 `main_seed` 和 `dataset_scope` 下的 `data_ids`、`validation_ids`、`test_ids`。程序按项目配置重建并核对分组及几何，只准备一次主模型测试作业。历史 `fold_plan_path` 可查询已登记任务，不能新建五折。曾按全量 FT 训练的模型需要另有未见数据才能声明独立测试。
 
 [phase_agent/science/training/prepare_mace_finetune.py](../../phase_agent/science/training/prepare_mace_finetune.py)。
 
@@ -206,10 +225,11 @@ This folder contains `training.json`, `dft_records.json`, `mlip_dft_metrics.json
 `energy_comparison.csv`, `force_comparison.csv`, and `metrics.csv`.
 The model-version directory also has `round_metrics.csv` for all its DFT rounds,
 beside the existing MLIP `phase_diagram.csv` and `history/`.
-The official production hull uses the current MLIP model only. DFT records
-remain comparison, phase-competition and training evidence. Historical/offline
-DFT hulls are preserved as diagnostics; recovery does not rebuild them or mix
-DFT reference energies into the official MLIP hull.
+Current-model checks use a hull built from that model alone. When the project
+uses `latest_valid_per_structure_v1`, the decision view can combine MLIP
+versions and reports any comparable stability changes separately. DFT records
+remain comparison, phase-competition and training evidence. Recovery preserves
+historical DFT hulls and keeps DFT energies out of both MLIP views.
 
 Scope uses the saved upload operation/search group/parent Relax lineage.
 Readable group/round names come from saved task paths or the upload operation
@@ -262,7 +282,7 @@ Agent 先按最终结构识别/复用相，再生成 `magnetic_check` 与 `spin_
 
 计算执行的 status、converged、实际成本和原能量不改，仍正常回收/入账；台账 calculation_attempts、原始结果及 dft_records.json 保留异常和标签。不合格帧保留于内部 dft_training_records 作审计，但不进入 new_dft_records、可用 training.json、微调触发或 MAE/RMSE 样本。较早帧并未逐帧证明基态，整项任务按末帧标准决定是否允许训练；要逐帧自旋筛选需另外采集每帧证据。不会自动改 INCAR 或提交修正任务。轮次简表分列 dft_spin_passed/rejected/unknown；energy/force_comparison.csv 增加 spin_check_status，不混淆运行成功与科学验收。
 
-远端生成原始磁矩需同步更新项目代码与 Py-Code/Process_Vasp；旧 JSON 没有磁矩时本地无法恢复，无须回传整个 OUTCAR。部分回收提示按当前轮显示磁矩缺失、未评估、合理、异常、未知与不适用数量，不隐去缺少证据的旧结果。只有结构、磁矩证据和适用条件一致才复用诊断指纹；CSV 内容不变不重写。独立 training.json 中的 task_final_magnetic_moments 是任务最后帧元数据，不误称为每个早期训练帧的磁矩标签。
+远端生成原始磁矩需同步更新项目代码与 Joey 的 mat-core；旧 JSON 没有磁矩时本地无法恢复，无须回传整个 OUTCAR。部分回收提示按当前轮显示磁矩缺失、未评估、合理、异常、未知与不适用数量，不隐去缺少证据的旧结果。只有结构、磁矩证据和适用条件一致才复用诊断指纹；CSV 内容不变不重写。独立 training.json 中的 task_final_magnetic_moments 是任务最后帧元数据，不误称为每个早期训练帧的磁矩标签。
 
 #### 已回收任务补传磁矩
 
@@ -277,4 +297,14 @@ Agent 先按最终结构识别/复用相，再生成 `magnetic_check` 与 `spin_
 
 ### 候选证据状态
 
-`evidence_status=research_candidate` 表示分组CV审阅形成的研究候选，未完成独立测试；经明确批准切换后刷新结构和凸包，进入下一轮决策，不自动选择或提交DFT。`independently_validated` 仅在独立验证返回且通过后登记。历史无该字段的候选保留旧流程；审批展示可根据原CV类型标注研究候选。旧兼容字段 `status=validated_candidate` 和 `validation.passed` 是流程资格字段，不是独立验证证明；检查 `independent_test_completed` 与证据状态。
+`evidence_status=research_candidate` 表示研究候选。`heldout_test_completed` 表示本轮主模型留出测试已完成。只有额外的独立验收通过后才会登记 `independently_validated`。历史候选和原审批记录沿用原含义。单看 `validation.passed` 无法证明独立验收完成。
+
+
+### 首轮按轨迹选择 FT 和 PT
+
+有历史池时配置 `history_dft.enabled` 和 `history_dft.joint_first_round`。无历史池时可使用 `direct.joint_first_round`。联合入口要求固定特征、首轮 DIRECT 和无既有项目 DFT 引用。
+
+1. 以 `dft_sample_target` 为计划 FT 总量，先保留凸包保护点，再从合格轨迹选满剩余名额。历史训练数据不占名额，也不参与聚类。历史验证和测试几何始终排除。
+2. PT 仅从剩余真实轨迹选点，以 FT 为参考。两头均先用 DIRECT 提取未覆盖簇的代表点，超额时在降维空间对代表点做 FPS。FT 小于 100、100 至 199、至少 200 帧时，PT 训练量分别乘 5、2、1，PT 验证另留约八分之一。
+3. 选点后使用现有历史 DFT 提案流程。只允许训练点一对一替换，未标定时仅复用精确匹配。保留原候选与历史记录的绑定，用历史结构自身标签。保护点不替换。旧版预占名额的回执应重新采样。
+4. 联合图 PNG/PDF 用浅灰色显示完整轨迹候选池，前景只突出 FT 蓝方块和 PT 红圆点。PT 验证帧保留在背景中，不单列图例，坐标共用全池 PCA，CSV 保留分组。回执、PT 几何及特征缓存留在计算端。用 `previous_cache` 复用缓存时核对模型版本和几何指纹，缺少条目时停止。训练前核对替换后的 FT、PT 和留出集，划分变化需重新评估选点。

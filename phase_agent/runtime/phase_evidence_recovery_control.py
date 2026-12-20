@@ -7,6 +7,8 @@ from zipfile import ZipFile
 
 from filelock import FileLock
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+
 
 def load_frozen_phase_spec(archive_path, spec_path, spec_sha256):
     """Verify the unique frozen wave, including archive-only handoffs."""
@@ -90,7 +92,7 @@ def recover(
     ):
         raise ValueError("phase_recovery_invalid_scope")
     state_path = Path(control.state_path).resolve()
-    project_root = state_path.parent.parent.resolve()
+    project_root = workspace_root_from_state(state_path)
     root, spec_path, archive_path = map(
         lambda p: Path(p).resolve(), (epoch_root, spec_path, archive_path)
     )
@@ -141,9 +143,16 @@ def recover(
             raise ValueError("phase_recovery_snapshot_changed")
         manager = control.chat_handler.workflow_kwargs.get("manager")
         ledger_path = Path(getattr(manager, "_ledger_path", "") or "").resolve()
-        if (
-            not ledger_path.is_relative_to(state_path.parent / "ledgers")
-            or not ledger_path.is_file()
+        run = control.chat_handler.workflow_kwargs.get("run_config") or {}
+        isolated = (
+            state_path.parent == project_root
+            and ledger_path == project_root / "phase_data.json"
+            and str(ledger_path) == run.get("ledger_path")
+        )
+        if not ledger_path.is_file() or (
+            not isolated
+            and ledger_path != state_path.parent / "ledger.json"
+            and not ledger_path.is_relative_to(state_path.parent / "ledgers")
         ):
             raise ValueError("phase_recovery_ledger_unavailable")
         state_hash, ledger_hash = file_checksum(state_path), file_checksum(ledger_path)

@@ -250,12 +250,50 @@ def refresh_preview(state, manager, config):
                 if any(row.get("structure_sha256") == checksum for row in candidates):
                     raise ValueError("注册结构缺少可用于凸包的有效MLIP结果：" + str(sid))
         append({"structure_id": sid})
+    history_gaps = []
+    active = state.get("active_model") or {}
+    trained = (set(active.get("training_data_ids") or [])
+               if active.get("version") == refresh["new_model_version"]
+               and active.get("training_provenance_complete") is True else set())
+    if (state.get("history_dft_replacements") and active.get("version") == refresh["new_model_version"]
+        and active.get("training_provenance_complete") is not True):
+        history_gaps.append({"reason": "history_replacement_training_provenance_unavailable"})
+    for row in state.get("history_dft_replacements") or []:
+        identity = "history:" + str(row.get("pool_version")) + ":" + str(row.get("history_record_id"))
+        if identity not in trained:
+            continue
+        sid = row.get("structure_id")
+        path = Path(row.get("candidate_structure_path") or "")
+        if sid not in structures or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != row.get("structure_sha256"):
+            history_gaps.append({"candidate_id": row.get("candidate_id"), "reason": "history_replacement_original_unavailable"})
+            continue
+        same_frame = next((item for item in candidates if item["structure_sha256"] == row["structure_sha256"]), None)
+        if same_frame is not None:
+            same_frame.setdefault("history_replacement_ids", []).append(row.get("candidate_id"))
+            continue
+        from collections import Counter
+        from ase.io import read
+
+        try:
+            composition = dict(Counter(read(path).get_chemical_symbols()))
+        except (OSError, ValueError, RuntimeError, IndexError, KeyError, TypeError) as error:
+            history_gaps.append({"candidate_id": row.get("candidate_id"),
+                                 "reason": "history_replacement_structure_invalid:" + str(error)})
+            continue
+        if not composition.get("O"):
+            history_gaps.append({"candidate_id": row.get("candidate_id"),
+                                 "reason": "history_replacement_missing_oxygen"})
+            continue
+        append({"structure_id": sid, "structure_path": str(path), "phase": row.get("phase"),
+                "composition": composition})
+        candidates[-1]["history_replacement_ids"] = [row.get("candidate_id")]
     plan = build_model_refresh_plan(
         candidates,
         old_version=old,
         new_version=refresh["new_model_version"],
         include_all=False,
     )
+    plan["coverage_gaps"].extend(history_gaps)
     if recovery_refresh:
         plan["baseline_hull_version"] = diagram["version"]
         plan["refresh_scope"] = "trusted_baseline_hd_and_all_far"
@@ -325,6 +363,18 @@ def refresh_preview(state, manager, config):
     if plan["model"].get("version") != refresh["new_model_version"]:
         raise ValueError("刷新模型路径与激活版本不一致")
     plan["relax_parameters"] = deepcopy((config.get("mlip") or {}).get("relax_parameters") or {})
+    monitor_config = (config.get("mlip") or {}).get("collapse_monitor") or {}
+    threshold = monitor_config.get("hull_refresh_threshold", monitor_config.get("feature_difference_threshold", 20.0))
+    if type(threshold) not in (int, float) or threshold not in (1.0, 20.0, 30.0, 500.0, 1000.0):
+        raise ValueError("invalid_model_refresh_feature_threshold")
+    framework = plan["model"].get("framework") or (config.get("mlip") or {}).get("framework", "mace")
+    if (str(framework).lower() == "mace" and not recovery_refresh
+            and "hull_refresh_threshold" not in monitor_config
+            and ("feature_difference_threshold" not in monitor_config
+                 or monitor_config.get("refresh_feature_mode") == "record_only")):
+        plan["refresh_feature_mode"] = "record_only"
+    elif threshold != 20.0:
+        plan["feature_difference_threshold"] = threshold
     if refresh.get("reopened_from_plan") and not recovery_refresh:
         from phase_agent.tools.workflows.model_refresh_reuse import (
             archived_refresh,
@@ -334,6 +384,8 @@ def refresh_preview(state, manager, config):
         prior = archived_refresh(state, refresh["reopened_from_plan"])
         if prior is None:
             raise ValueError("缺少重开刷新所绑定的历史任务范围")
+        if (prior.get("plan") or {}).get("refresh_feature_mode") != "record_only":
+            plan.pop("refresh_feature_mode", None)
         plan["reopened_from_plan"] = refresh["reopened_from_plan"]
         reuse = matching_refresh_results(state, plan, prior)
         plan["reused_results"] = reuse
@@ -343,6 +395,16 @@ def refresh_preview(state, manager, config):
         plan["maximum_total_cost"] = plan["initial_cost"] + plan["maximum_supplemental_cost"]
     plan["checksum"] = fingerprint(plan)
     return plan
+
+
+def first_refresh_scope(plan, snapshot):
+    return {
+        "identity": fingerprint({"config": snapshot, "active_model": plan["model"]}),
+        "checksum": plan["checksum"],
+        "count": len(plan["candidates"]),
+        "relax": sum(row["operation"] == "relax" for row in plan["candidates"]),
+        "cost": plan["maximum_total_cost"],
+    }
 
 
 def current_model_refresh(state):

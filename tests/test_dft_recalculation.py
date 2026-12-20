@@ -1,7 +1,5 @@
 from copy import deepcopy
 import json
-from types import SimpleNamespace
-from threading import RLock
 
 import pytest
 
@@ -81,6 +79,22 @@ def action(state):
     }
 
 
+def test_unplanned_retry_checks_scope_and_cost_but_cannot_execute_without_diagnosis():
+    state = make_state()
+    proposed = action(state)
+    params = proposed["parameters"]
+    params.pop("diagnosis")
+    digest = params.pop("failure_evidence_digest")
+    validate_action(proposed, state, before_simulation=True)
+    with pytest.raises(ValueError):
+        validate_action(proposed, state)
+    with pytest.raises(ValueError, match="budget_below_base_estimate"):
+        validate_action({**proposed, "budget": 1}, state, before_simulation=True)
+    params["failure_evidence_digest"] = digest
+    with pytest.raises(ValueError):
+        validate_action(proposed, state, before_simulation=True)
+
+
 def test_review_works_below_failure_threshold_and_requires_real_diagnosis():
     state = make_state()
     before = deepcopy(state)
@@ -112,10 +126,15 @@ def test_frozen_review_rejects_changed_facts(change):
         validate_action(proposal, state)
 
 
-
-def test_new_review_blocks_target_with_existing_retry():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_new_review_blocks_target_with_existing_retry(legacy):
     state = make_state()
-    state["tasks"].append({"task_id": "r", "retry_of": "a", "status": "pending"})
+    retry = {"task_id": "r", "status": "pending"}
+    if legacy:
+        state["tasks"][0]["retry_task_id"] = "r"
+    else:
+        retry["retry_of"] = "a"
+    state["tasks"].append(retry)
     proposal = action(state)
     assert review(state, ["a"])["review"]["prior_attempts"][0]["task_id"] == "r"
     with pytest.raises(ValueError, match="existing_retry_requires_review"):
@@ -199,6 +218,7 @@ def test_approval_and_replay_through_existing_workflow():
     from tests.test_event_loop import _session
     from tests.test_decision_team import FakeTeam
     from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
+    from phase_agent.tools.workflows.react_proposal import prepare_react_proposal
     from phase_agent.tools.workflows.run_tool_step import run_tool_step
 
     session = _session()
@@ -286,6 +306,23 @@ def test_approval_and_replay_through_existing_workflow():
     frozen = first["agent_proposal"]["raw_action"]
     assert frozen["parameters"]["diagnosis"]["evidence"] == ["execution.operation_outcome"]
     count = len(model.calls)
+
+    unbound = deepcopy(first["state"])
+    saved = unbound["pending_execution_policies"]["retry-test"]["agent_proposal"]["raw_action"]
+    saved["parameters"].pop("diagnosis")
+    saved["parameters"].pop("failure_evidence_digest")
+    denied = prepare_react_proposal(
+        {
+            **opts,
+            "current": unbound,
+            "config": session["confirmed_snapshot"]["config"],
+            "human_feedback": "approve",
+        }
+    )
+    assert denied["status"] == "rejected" and not denied["submitted"]
+    assert "dft_recalculation_diagnosis_missing_evidence" in denied["validation"]["errors"]
+    assert not calls and len(model.calls) == count
+
     rejected = run_tool_step(deepcopy(first["state"]), human_feedback="reject", **opts)
     assert not calls and len(model.calls) == count
     assert not rejected.get("execution")
@@ -303,7 +340,7 @@ def test_approval_and_replay_through_existing_workflow():
     assert len(calls) == 1 and len(model.calls) == count
 
 
-def test_native_team_uses_bound_diagnosis_and_requests_simulation(tmp_path):
+def test_native_team_checks_bound_diagnosis_without_second_plan(tmp_path):
     from tests.test_codex_native_team import make_control, team, advice
 
     state = make_state()
@@ -311,28 +348,51 @@ def test_native_team_uses_bound_diagnosis_and_requests_simulation(tmp_path):
     control.state_path.write_text(json.dumps(state), encoding="utf8")
     context["allowed_tools"] = ["restart_failed_task", "pause_search"]
     t = team(control)
-    view = t.start(question="Review failed DFT retries", consult=[])
+    view = t.start(question="Review failed DFT retries", target_tool="restart_failed_task")
     proposal = action(state)
-    view = t.draft(view["team_id"], 1, proposal, rationale="Review limited retries")
-    assert set(view["requests"]) == {"exploration", "reliability"}
-    for role in ("exploration", "reliability"):
-        opinion = advice(view, role)
-        opinion["options"] = []
-        t.advise(view["team_id"], 1, opinion)
-    draft = t.draft(view["team_id"], 1, proposal, rationale="Review limited retries")
-    assert draft["status"] == "planning_simulation"
-    assert draft["requests"]["simulation"]["agent_role"] == "simulation"
-    assert draft["execution_approved"] is False
     before = control.state_path.read_bytes()
-    plan = Simulation()(draft["requests"]["simulation"])
-    reviewed = t.simulate(view["team_id"], 1, plan)
-    assert reviewed["status"] == "awaiting_human_input"
-    assert reviewed["execution_approved"] is False
+    stale = deepcopy(proposal)
+    stale["parameters"]["failure_evidence_digest"] = "0" * 64
+    with pytest.raises(ValueError, match="evidence_changed"):
+        t.draft(view["team_id"], 1, stale, rationale="Reject stale diagnosis")
+    view = t.draft(view["team_id"], 1, proposal, rationale="Review limited retries")
+    assert set(view["requests"]) == {"reliability"}
+    opinion = advice(view, "reliability")
+    opinion["options"] = []
+    t.advise(view["team_id"], 1, opinion)
+    draft = t.draft(view["team_id"], 1, proposal, rationale="Review limited retries")
+    assert draft["status"] == "awaiting_human_input"
+    assert "simulation" not in draft["requests"]
+    assert draft["draft"]["action"]["_simulation_program"]["protocol"] == "dft_recalculation/v1"
+    assert draft["execution_approved"] is False
+    model = Simulation()
+    prepared = prepare_proposal(
+        {"raw_action": draft["draft"]["action"]},
+        model,
+        state=state,
+        config={},
+        registry={"restart_failed_task": {}},
+    )
+    assert not model.requests and "_simulation_plan" not in prepared["raw_action"]
+    changed = deepcopy(state)
+    changed["tasks"][0]["status"] = "completed"
+    with pytest.raises(ValueError, match="simulation_program_stale_or_blocked"):
+        prepare_proposal(
+            {"raw_action": draft["draft"]["action"]},
+            model,
+            state=changed,
+            config={},
+            registry={"restart_failed_task": {}},
+        )
+    assert not model.requests
     assert control.state_path.read_bytes() == before
 
 
 def test_batch_budget_shortfall_and_mid_batch_failure_are_closed():
     state = make_state()
+    # DFT task counts are capped per selection. Force the second reservation
+    # to fail on an unconfigured stage, after the first one has been made.
+    state["tasks"][1]["stage"] = "dft_relax"
     proposal = action(state)
     proposal["budget"] = 5
     with pytest.raises(ValueError, match="budget_below"):
@@ -351,6 +411,7 @@ def test_batch_budget_shortfall_and_mid_batch_failure_are_closed():
     }
     result = _restart_failed_task(action=proposal, context=context)
     assert result["status"] == "budget_exhausted"
+    assert result["reason"] == ["unknown_stage"]
     assert state == before and result["state"] is state
 
 

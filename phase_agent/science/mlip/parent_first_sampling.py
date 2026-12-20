@@ -1,4 +1,4 @@
-"""HPC-side parent relaxation, Process_MLIP perturbations and DIRECT selection.
+"""HPC-side parent relaxation, perturbation and DIRECT or KMeans++ FPS selection.
 
 This worker does not submit jobs or write project ledgers. The caller provides
 verified input files and is responsible for the project's transfer protocol.
@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import tempfile
+from functools import partial
 from pathlib import Path
 
 
@@ -22,20 +23,14 @@ def _sha(path):
 
 
 def _feature_checkpoint_sha(path):
-    """Match Process_MLIP's directory digest without loading TensorFlow."""
-    path = Path(path)
-    if not path.is_dir():
+    from phase_agent.science.mlip.direct_sampling import checkpoint_sha256
+
+    if not path:
         raise ValueError("parent_first_feature_model_missing")
-    files = sorted(p for p in path.rglob("*") if p.is_file())
-    if not files:
-        raise ValueError("parent_first_feature_model_missing")
-    digest = hashlib.sha256()
-    for file in files:
-        digest.update(file.relative_to(path).as_posix().encode() + b"\0")
-        with file.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-    return digest.hexdigest()
+    try:
+        return checkpoint_sha256(path)
+    except ValueError as error:
+        raise ValueError("parent_first_feature_model_missing") from error
 
 
 def extract_pca_coords_from_cache(cache_path, selected_items, *, reference_count=0, sources=None):
@@ -45,8 +40,6 @@ def extract_pca_coords_from_cache(cache_path, selected_items, *, reference_count
         return None
     import h5py
     import numpy as np
-    from sklearn.decomposition import PCA
-    from sklearn.preprocessing import StandardScaler
 
     with h5py.File(cache_file, "r") as handle:
         if "features" not in handle:
@@ -54,7 +47,7 @@ def extract_pca_coords_from_cache(cache_path, selected_items, *, reference_count
         features = np.asarray(handle["features"][:], dtype=float)
         if (
             features.ndim != 2
-            or len(features) < 2
+            or len(features) < 1
             or features.shape[1] < 1
             or not np.isfinite(features).all()
         ):
@@ -63,22 +56,6 @@ def extract_pca_coords_from_cache(cache_path, selected_items, *, reference_count
             json.loads(handle.attrs["sources"]) if "sources" in handle.attrs else sources
         )
         indices = handle["indices"][:] if "indices" in handle else None
-
-    scaled = StandardScaler().fit_transform(features)
-    n_components = min(2, scaled.shape[0], scaled.shape[1])
-    if np.allclose(scaled, 0.0):
-        pc1 = [0.0] * len(features)
-        pc2 = [0.0] * len(features)
-        explained = [0.0] * n_components
-    else:
-        pca = PCA(n_components=n_components).fit(scaled)
-        coords = pca.transform(scaled)
-        pc1 = [round(float(v), 5) for v in coords[:, 0]]
-        pc2 = [round(float(v), 5) for v in coords[:, 1]] if n_components >= 2 else [0.0] * len(pc1)
-        explained = [
-            round(float(v), 6) if math.isfinite(float(v)) else 0.0
-            for v in pca.explained_variance_ratio_[:n_components]
-        ]
 
     selected_rows = []
     row_lookup = None
@@ -97,6 +74,31 @@ def extract_pca_coords_from_cache(cache_path, selected_items, *, reference_count
             key = (str(Path(item["source"]).resolve()), item.get("frame"))
             if key in row_lookup:
                 selected_rows.append(row_lookup[key])
+
+    return project_selection(features, selected_rows, reference_count=reference_count)
+
+
+def project_selection(features, selected_rows, *, reference_count):
+    """One deterministic display projection for the whole sampling batch."""
+    import numpy as np
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+
+    scaled = StandardScaler().fit_transform(features)
+    n_components = min(2, scaled.shape[0], scaled.shape[1])
+    if np.allclose(scaled, 0.0):
+        pc1 = [0.0] * len(features)
+        pc2 = [0.0] * len(features)
+        explained = [0.0] * n_components
+    else:
+        pca = PCA(n_components=n_components, random_state=0).fit(scaled)
+        coords = pca.transform(scaled)
+        pc1 = [round(float(v), 5) for v in coords[:, 0]]
+        pc2 = [round(float(v), 5) for v in coords[:, 1]] if n_components >= 2 else [0.0] * len(pc1)
+        explained = [
+            round(float(v), 6) if math.isfinite(float(v)) else 0.0
+            for v in pca.explained_variance_ratio_[:n_components]
+        ]
 
     return {
         "n_frames": len(features),
@@ -120,6 +122,7 @@ def run_parent_first_sampling(
     target=100,
     frames_per_parent=36,
     seed=42,
+    distance_power=2.0,
     min_distance_A=1.0,
     volume_ratio=(0.75, 1.25),
     checkpoint_dir=None,
@@ -139,13 +142,13 @@ def run_parent_first_sampling(
     Injectable functions allow small synthetic tests without a model or HPC.
     """
     from ase.io import read, write
-    from Process_MLIP.nepkit_sampling import perturb_layered_oxide_structure
+    from phase_agent.science.mlip.layered_perturbations import perturb_layered_oxide_structure
     from phase_agent.science.structures.tm_order import tm_order_preserved
 
     if (
         isinstance(feature_difference_threshold, bool)
         or not isinstance(feature_difference_threshold, (int, float))
-        or float(feature_difference_threshold) not in {1.0, 3.0, 20.0, 50.0}
+        or float(feature_difference_threshold) not in {1.0, 3.0, 20.0, 50.0, 500.0, 1000.0}
     ):
         raise ValueError("parent_first_feature_threshold_invalid")
     feature_threshold = float(feature_difference_threshold)
@@ -168,9 +171,16 @@ def run_parent_first_sampling(
         raise ValueError("parent_first_duplicate_parent")
     if sampling_method not in {"direct", "kmeans_pp"}:
         raise ValueError("parent_first_sampling_method_invalid")
-    # Validate the real DIRECT checkpoint before starting any expensive parent
-    # relaxation. Injected encoders are used only by callers supplying a test or
-    # alternate encoder and remain responsible for their own model metadata.
+    # Check the encoder before any expensive parent relaxation.
+    if sampling_method == "kmeans_pp":
+        feature_model_path = Path(feature_model_path or model_path)
+        if feature_model_path == model_path:
+            feature_model_sha256 = feature_model_sha256 or model_sha256
+            feature_hash = model_sha256
+        else:
+            feature_hash = _sha(feature_model_path) if feature_model_path.is_file() else None
+        if not feature_hash or feature_hash != feature_model_sha256:
+            raise ValueError("parent_first_feature_model_sha256_mismatch")
     if sampling_method == "direct" and encoder_factory is None and feature_model_sha256:
         if _feature_checkpoint_sha(feature_model_path) != feature_model_sha256:
             raise ValueError("parent_first_feature_model_sha256_mismatch")
@@ -180,11 +190,11 @@ def run_parent_first_sampling(
         relax_fn = run_mace_worker
     if sampling_method == "direct":
         if encoder_factory is None:
-            from Process_MLIP.direct_sampling.features import M3GNetEmbedding
+            from phase_agent.science.mlip.m3gnet_features import M3GNetEmbedding
 
             encoder_factory = M3GNetEmbedding
         if extract_fn is None or sample_fn is None:
-            from Process_MLIP.direct_sampling.workflow import extract, run
+            from phase_agent.science.mlip.direct_sampling import extract, run
 
             extract_fn = extract_fn or extract
             sample_fn = sample_fn or run
@@ -415,7 +425,8 @@ def run_parent_first_sampling(
 
             feature_model = {
                 "name": "MACE-omat-L1+L2",
-                "model_path": str(feature_model_path or model_path),
+                "model_path": str(feature_model_path),
+                "model_sha256": feature_model_sha256,
             }
             all_paths = reference_paths + parent_paths + candidate_paths
             all_atoms, index_rows = [], []
@@ -432,6 +443,13 @@ def run_parent_first_sampling(
                 feats = extract_mace_omat_l1_l2_features(
                     all_atoms, model_path=feature_model["model_path"]
                 )
+            if (
+                feats.ndim != 2
+                or len(feats) != len(all_atoms)
+                or not feats.shape[1]
+                or not np.isfinite(feats).all()
+            ):
+                raise ValueError("parent_first_features_invalid")
             with h5py.File(cache, "w") as h:
                 h.create_dataset(
                     "features", data=feats, maxshape=(None, feats.shape[1]), chunks=True
@@ -550,7 +568,7 @@ def run_parent_first_sampling(
             cand_feats = kept_feats[~ref_mask]
             cand_indices = kept_indices[~ref_mask]
             cand_weights = np.ones(len(cand_feats), dtype=np.float64)
-            chooser = sample_fn or select_weighted_kmeans_pp
+            chooser = sample_fn or partial(select_weighted_kmeans_pp, fps=True, distance_power=distance_power)
             chosen_idx = chooser(
                 cand_feats,
                 cand_weights,
@@ -574,7 +592,9 @@ def run_parent_first_sampling(
                 for i in chosen_idx
             ]
             report = {
-                "method": "weighted_kmeans_pp",
+                "method": "weighted_kmeans_pp_fps" if sample_fn is None else "weighted_kmeans_pp",
+                "fps": True if sample_fn is None else None,
+                "distance_power": distance_power if sample_fn is None else None,
                 "n_samples": len(selected),
                 "reference_count": len(reference_paths),
             }
@@ -586,12 +606,14 @@ def run_parent_first_sampling(
             selected = json.loads(
                 (selection_dir / "selected_indices.json").read_text(encoding="utf8")
             )
-        pca_coords = extract_pca_coords_from_cache(
-            cache,
-            selected,
-            reference_count=len(reference_paths),
-            sources=[*reference_paths, *parent_paths, *candidate_paths],
-        )
+        try:
+            pca_coords = extract_pca_coords_from_cache(
+                cache, selected, reference_count=len(reference_paths),
+                sources=[*reference_paths, *parent_paths, *candidate_paths],
+            )
+        except Exception as error:
+            pca_coords = None
+            report = {**report, "projection_error": type(error).__name__}
         if pca_coords is not None:
             report = {**report, "pca_coords": pca_coords}
         if len(selected) != target or report.get("n_samples") != target:
@@ -637,6 +659,7 @@ def run_parent_first_sampling(
             "candidate_count": candidate_count,
             "selected": rows,
             "direct_report": report,
+            "sampling_method": sampling_method,
             "candidate_exclusions": audit,
             "perturbation_feature_filter": {
                 "threshold": 1.0,
@@ -699,6 +722,7 @@ def main(argv=None):
         target=data["target"],
         frames_per_parent=data["frames_per_parent"],
         seed=data["seed"],
+        distance_power=data.get("distance_power", 2.0),
         min_distance_A=data["min_distance_A"],
         volume_ratio=data["volume_ratio"],
         checkpoint_dir=args.checkpoint_dir,

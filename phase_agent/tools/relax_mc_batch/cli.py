@@ -24,6 +24,11 @@ def main(argv=None):
     resume.add_argument("--submit", action="store_true")
     resume.add_argument("--expected-plan")
     resume.add_argument("--exclude-node", action="append", default=[])
+    from phase_agent.tools.relax_mc_batch.resume_relax import add_arguments, run_recovery
+
+    add_arguments(
+        sub.add_parser("resume-relax", help="Verify recovered Relax results and continue MC")
+    )
     inspect = sub.add_parser("inspect")
     inspect.add_argument("--archive", required=True)
     recover = sub.add_parser("recover", help="collect existing verified results only; never submit")
@@ -39,7 +44,9 @@ def main(argv=None):
     register.add_argument("--bundle-id", required=True)
     register.add_argument("--archive", required=True)
     args = parser.parse_args(argv)
-    if args.command == "resume":
+    if args.command == "resume-relax":
+        result = run_recovery(args)
+    elif args.command == "resume":
         from phase_agent.tools.relax_mc_batch.resume import resume_batch
 
         result = resume_batch(

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import shutil
 
-from phase_agent.tools.remote.integrity import file_checksum
+from phase_agent.tools.remote.integrity import file_checksum, payload_checksum
 from phase_agent.tools.remote.transfer_bundle import create_bundle
 
 DFT_MATERIALIZE_SCHEMA = "remote-dft-materialize-v1"
@@ -17,6 +17,7 @@ def prepare_remote_dft_manifest_bundle(
     output_dir: str | Path,
     *,
     comparison_model: dict | None = None,
+    system_config: dict | None = None,
 ) -> dict:
     """Package one manifest + input .vasp frames locally; materialize 100 dirs on HPC CPU."""
     out = Path(output_dir).resolve()
@@ -38,6 +39,9 @@ def prepare_remote_dft_manifest_bundle(
         files.append(dst)
         manifest_tasks.append(
             {
+                **{k: task[k] for k in ("structure_id", "batch_id", "config_version",
+                                        "protocol_version", "input_file_version", "retry_of",
+                                        "mp_reference_id") if k in task},
                 "task_id": task["task_id"],
                 "task_key": task.get("task_key"),
                 "stage": task.get("stage", "dft_single_point"),
@@ -52,6 +56,8 @@ def prepare_remote_dft_manifest_bundle(
         "prep_resource_type": "cpu",
         "compute_resource_type": "gpu",
         "comparison_model": comparison_model,
+        "system_config": {k: v for k, v in (system_config or {}).items()
+                          if k in {"is_layered_oxide", "dft_magnetic_abs_ranges"}},
         "tasks": manifest_tasks,
     }
     mpath = out / "dft_batch_manifest.json"
@@ -124,10 +130,16 @@ def materialize_remote_dft_batch(
         else:
             from phase_agent.science.dft.prepare_pycode_relax import prepare_pycode_relax
 
+            from types import SimpleNamespace
+
             res = prepare_pycode_relax(
                 task_payload,
+                manager=SimpleNamespace(data={"system_config": manifest.get("system_config") or {}}),
                 comparison_model=manifest.get("comparison_model"),
             )
+            registered = {**task, "atomate": {**res, "calculation_directory": "."}}
+            registered["task_checksum"] = payload_checksum(registered)
+            (work_dir / "task.json").write_text(json.dumps(registered, indent=2), encoding="utf-8")
         materialized.append(
             {"task_id": task["task_id"], "work_directory": str(work_dir), "result": res}
         )

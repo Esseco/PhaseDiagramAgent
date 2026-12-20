@@ -302,7 +302,9 @@ def test_supercell_revision_waits_for_actual_task_end_without_rewriting_tasks():
     assert result["state"]["tasks"][0]["config_version"] == "old"
 
 
-def test_dft_relax_needs_objective_geometry_and_hull_evidence():
+def test_dft_relax_needs_objective_geometry_and_hull_evidence(tmp_path):
+    import hashlib
+
     from phase_agent.tools.workflows.validate_dft_agent_decisions import (
         validate_dft_agent_decisions,
     )
@@ -314,6 +316,7 @@ def test_dft_relax_needs_objective_geometry_and_hull_evidence():
         proposal, [metric], {}, config=config, config_version="c", remaining_budget=100
     )
     assert not result["accepted"]
+    assert result["rejected"][0]["reason"] == "dft_relax_requires_hull_and_geometry_evidence"
     metric["geometry_optimization_evidence"] = {
         "source_task_id": "dft-a",
         "residual_force_ev_per_angstrom": 0.2,
@@ -321,6 +324,21 @@ def test_dft_relax_needs_objective_geometry_and_hull_evidence():
     }
     result = validate_dft_agent_decisions(
         proposal, [metric], {}, config=config, config_version="c", remaining_budget=100
+    )
+    assert result["rejected"][0]["reason"] == "dft_extrapolation_unknown"
+    frame = tmp_path / "candidate.vasp"
+    frame.write_bytes(b"geometry-a")
+    digest = hashlib.sha256(frame.read_bytes()).hexdigest()
+    metric.update(structure_path=str(frame), structure_sha256=digest, model_version="m")
+    state = {"active_model_version": "m", "tasks": [{
+        "status": "completed", "model_version": "m",
+        "outputs": {"structure_checksum": digest, "extrapolation_monitor": {
+            "final_feature_difference": 0.2, "feature_difference_threshold": 1.0,
+            "extrapolation_failure": False, "failures": [],
+        }},
+    }]}
+    result = validate_dft_agent_decisions(
+        proposal, [metric], state, config=config, config_version="c", remaining_budget=100
     )
     assert result["accepted"]
 
@@ -342,17 +360,18 @@ def test_activation_cannot_bypass_real_inflight_task_barrier():
     assert result["state"]["active_model_version"] == "old"
 
 
-def test_first_round_normal_feedback_requires_initial_finetune():
-    from phase_agent.policies.workflow_policy import initial_direction_errors
+def test_sample_count_alone_never_forces_first_training():
+    from phase_agent.evidence.post_dft_assessment import post_dft_assessment
+    from phase_agent.agents.strategic.fixed_round import training_action
+    from tests.test_dft_comparison_csv import add_result
 
-    assessment = {"status": "evaluated", "eligible_structures": 10, "minimum_new_dft_records": 10}
-    assert initial_direction_errors({"tool": "generate_branches"}, {}, assessment)
-    assert not initial_direction_errors({"tool": "update_mlip"}, {}, assessment)
-    assert not initial_direction_errors(
-        {"tool": "generate_branches"},
-        {"active_model": {"dataset_version": "already-trained"}},
-        assessment,
-    )
+    state = {"active_model_version": "m1"}
+    add_result(state, energy_error=0, force_error=0)
+    state["tasks"][0]["is_ground_state"] = True
+    config = {"workflow": {"finetune_min_new_dft": 1}, "mlip_finetune": {"enabled": True}}
+    result = post_dft_assessment(state, config)
+    assert result["post_dft_decision_signals"]["recommended_route_hint"] == "explore_or_converge"
+    assert training_action(state, result) is None
 
 
 def test_startup_approval_does_not_recapture_new_reference_records(monkeypatch):
@@ -547,3 +566,14 @@ def test_confirmed_shared_choice_reuses_runtime_storage_identity(tmp_path):
     assert options["enabled"] is True
     assert select(s, c) == []
     assert not (tmp_path / "store").exists()
+
+
+def test_final_review_respects_confirmed_energy_limit():
+    from phase_agent.tools.workflows.create_workflow_handlers import _check_convergence
+
+    rules = default_layered_search_config()["convergence"]
+    rules["final_energy_mae_tolerance"] = 0.0
+    result = _check_convergence(action={}, context={
+        "event_state": evidence(), "effective_config": {"convergence": rules}
+    })
+    assert not result["checks"]["final_frame_dft_calibrated"]

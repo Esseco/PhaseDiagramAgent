@@ -71,7 +71,7 @@ def test_workflow_approval_is_persistent_and_does_not_execute_twice(tmp_path):
         None,
         setup.session,
         registry=setup.registry,
-        agent_client=setup._agent,
+        agent_client=setup.agent,
         execution_mode="interactive",
         invocation_id="native-1",
         context=context,

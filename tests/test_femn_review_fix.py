@@ -15,6 +15,7 @@ from phase_agent.agents.strategic.propose_tool_action import propose_agent_tool_
 from phase_agent.policies.region_sampling import policy
 from phase_agent.tools.workflows.region_review import write_proposal
 from phase_agent.runtime.review_presentation import review_card
+from tests.test_decision_team import with_specialists
 
 
 def test_missing_optional_threshold_is_not_an_unapplied_edit(tmp_path):
@@ -56,7 +57,7 @@ def test_project_agent_can_defer_without_fixed_quota(tmp_path):
         return review_action()
     state = {'branch_count_policy': policy(), 'generation_history': [{'new_branch_ids': ['b'], 'registered_ids': ['s']}],
              'active_model_version': 'm1', 'decision_context': {'evidence_catalog': {'references': {'ledger:current': {}}}}}
-    result = propose_agent_tool_action(state, agent_client=client, allowed_tools=['generate_branches'], config={})
+    result = propose_agent_tool_action(state, agent_client=with_specialists(client), allowed_tools=['generate_branches'], config={})
     assert result['decision_source'] == 'llm_agent', result.get('fallback_reason')
     assert result['parameters']['regions'] == []
     assert 'total_quota' not in result['parameters']

@@ -10,6 +10,7 @@ from filelock import FileLock
 from phase_agent.analysis.feedback.output_paths import epoch_product_directory
 
 SCHEMA_VERSION = 1
+PRODUCT_KINDS = {"phase_diagram", "dft_error", "thermodynamic_stability"}
 
 
 def json_bytes(value):
@@ -113,7 +114,7 @@ def publish_bundle(root, *, kind, epoch, model, identity, required, build, curre
         )
     except Exception as error:
         if (
-            kind in {"phase_diagram", "dft_error"}
+            kind in PRODUCT_KINDS
             and isinstance(epoch, str)
             and epoch.startswith("epoch")
             and epoch[5:].isdigit()
@@ -140,7 +141,7 @@ def _publish_bundle(root, *, kind, epoch, model, identity, required, build, curr
     """Only complete bundles advance latest. Caller records failed attempts explicitly."""
     root = Path(root).resolve()
     if (
-        kind not in {"phase_diagram", "dft_error"}
+        kind not in PRODUCT_KINDS
         or not epoch
         or not epoch.startswith("epoch")
         or not epoch[5:].isdigit()

@@ -9,6 +9,7 @@ import zipfile
 
 from filelock import FileLock
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.remote.transfer_bundle import checksum, validate_bundle
 from phase_agent.tools.relax_mc_batch.completion_gate import completion_error
 from phase_agent.tools.relax_mc_batch.handoff import result_archive
@@ -39,7 +40,7 @@ def deliver(control, *, bundle_id, archive_path, archive_sha256):
         if state.get("active_model_version") != record.get("model_version"):
             raise ValueError("return_delivery_inactive_model")
         target = result_archive(record).resolve()
-        root = state_path.parent.parent
+        root = workspace_root_from_state(state_path)
         if not target.is_relative_to(root) or target.name != "results.zip" or not target.parent.is_dir():
             raise ValueError("return_delivery_invalid_target")
         if target.exists():

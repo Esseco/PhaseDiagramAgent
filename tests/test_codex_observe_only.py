@@ -99,8 +99,10 @@ def test_observe_resumes_original_training_handoff(tmp_path):
         ) as review,
     ):
         result = codex.recover()
-    advance.assert_called_once_with(received, {"effective": True}, state_path=state_path)
-    review.assert_called_once_with(handed, handoffs, None, state_path=state_path)
+    advance.assert_called_once_with(
+        received, {"effective": True}, state_path=state_path, graph=None, _owned=True
+    )
+    review.assert_called_once_with(handed, handoffs, None, state_path=state_path, user_message=None)
     save.assert_called_once_with(handed, state_path)
     assert result["training_handoffs"] == handoffs
     assert result["submitted"] is False
@@ -137,7 +139,7 @@ def test_observe_settles_refresh_through_original_gate(tmp_path):
         patch("phase_agent.tools.workflows.lifecycle_support._save_runner_state") as save,
     ):
         result = codex.recover()
-    advance.assert_called_once_with(state, "")
+    advance.assert_called_once_with(state, "", manager=None)
     save.assert_called_once_with(complete, state_path)
     assert result["model_refresh_status"] == "completed"
     assert result["model_refresh_waiting_reason"] is None

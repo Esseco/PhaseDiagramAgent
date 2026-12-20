@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 import re
 from filelock import FileLock
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.persistence.state.read_versions import read_identity
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json_if_version
 from phase_agent.tools.remote.integrity import file_checksum
@@ -22,7 +23,7 @@ def prepare(control, source_sha256, spec_sha256, task_count, remote_root):
     if type(task_count) is not int or not 1 <= task_count <= 100000:
         raise ValueError("phase_cpu_invalid_count")
     path = Path(control.state_path).resolve()
-    project = path.parent.parent
+    project = workspace_root_from_state(path)
     with (
         control.chat_handler.lock,
         FileLock(str(path.parent / "langgraph_lifecycle.sqlite") + ".lock", timeout=10),

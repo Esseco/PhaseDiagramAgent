@@ -41,7 +41,7 @@ def perturbation_candidates(state, batch, *, scope_id, round_digest):
     rows, excluded = [], {'failed': 0, 'extrapolation': 0, 'invalid_geometry': 0}
     used = set()
     from ase.io import read
-    from Process_MLIP.nepkit_sampling import _valid
+    from phase_agent.science.mlip.layered_perturbations import valid_geometry
     for tid in ids:
         task = tasks[tid]
         key = task.get('input_structure_sha256')
@@ -77,7 +77,7 @@ def perturbation_candidates(state, batch, *, scope_id, round_digest):
         params = manifest.get('parameters') or {}
         if (not final.pbc.all() or original.get_chemical_symbols() != final.get_chemical_symbols()
             or not _tm_order_preserved(original, final)
-            or not _valid(final, abs(original.get_volume()), params.get('min_distance_A', 1.0),
+            or not valid_geometry(final, abs(original.get_volume()), params.get('min_distance_A', 1.0),
                           params.get('volume_ratio', (0.75, 1.25)))):
             excluded['invalid_geometry'] += 1
             continue

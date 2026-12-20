@@ -12,6 +12,9 @@ import zipfile
 if "preflight_environment" not in globals():
     from phase_agent.tools.remote.environment_preflight import preflight_environment
 
+if "inspect_job" not in globals():
+    from phase_agent.tools.slurm.hpc_policy import inspect_job
+
 
 def safe_path(root, name):
     path = PurePosixPath(name)
@@ -188,7 +191,7 @@ def _inputs_verified(path, archive_hash):
         return False
 
 
-def _run(root):
+def _run(root, confirmation=None):
     import sys
 
     if sys.version_info < (3, 10):
@@ -204,7 +207,7 @@ def _run(root):
     with (root / ".submit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with (root / "inputs.zip").open("rb") as stream:
-            _dispatch_package(root, stream)
+            _dispatch_package(root, stream, confirmation)
 
 
 _QOS_LIMIT = "slurm_qos_submit_limit"
@@ -227,7 +230,7 @@ def _qos_limit_rejection(result):
     )
 
 
-def _dispatch_package(root, stream):
+def _dispatch_package(root, stream, confirmation=None):
     digest = hashlib.sha256()
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(chunk)
@@ -293,6 +296,8 @@ def _dispatch_package(root, stream):
             print(f"Already submitted: {len(jobs)} jobs; see {receipt_path.name}")
             print("New jobs: 0")
             return
+        if plan.get("requires_dft_confirmation") and confirmation != "confirm-dft-" + archive_hash[:24]:
+            raise RuntimeError("DFT confirmation required for this package. No child jobs submitted.")
         if not shutil.which("sbatch"):
             raise RuntimeError("sbatch unavailable on this compute node; no child jobs were submitted")
         reserved = {validation_path.name, validation_path.with_suffix(".tmp").name}
@@ -330,19 +335,22 @@ def _dispatch_package(root, stream):
                     "deep_search",
                     "parent_first_sampling",
                 }:
-                    modules.update(("numpy", "scipy", "pymatgen", "ase", "torch", "mace"))
+                    modules.update(("numpy", "scipy", "pymatgen", "ase", "torch", "mace", "mlip_kit", "mat_core"))
                     if task.get("stage") == "parent_first_sampling":
                         modules.update(
                             (
                                 "maml",
                                 "tensorflow",
                                 "h5py",
-                                "Process_MLIP",
-                                "Process_AL_MC",
                                 "phase_agent",
                             )
                         )
         preflight_models(root, remaining)
+        script_hashes = {}
+        for job in remaining:
+            data = safe_path(root, job).read_bytes()
+            inspect_job(data)
+            script_hashes[job] = hashlib.sha256(data).hexdigest()
         preflight_environment(root, remaining, required_modules=modules)
     except (FileNotFoundError, ValueError, PermissionError, RuntimeError) as error:
         receipt["model_preflight"] = getattr(error, "report", None) or {
@@ -375,6 +383,8 @@ def _dispatch_package(root, stream):
         if parent_ids:
             command.append("--dependency=afterany:" + ":".join(parent_ids))
         command.append(target.name)
+        if hashlib.sha256(target.read_bytes()).hexdigest() != script_hashes[job]:
+            raise ValueError("child script changed after preflight: " + job)
         # Persist intent immediately before the side effect, after validation.
         receipt["jobs"][job] = {"status": "submitting"}
         save(receipt_path, receipt)
@@ -412,9 +422,9 @@ def _dispatch_package(root, stream):
     )
 
 
-def run(root):
+def run(root, confirmation=None):
     try:
-        return _run(root)
+        return _run(root, confirmation)
     except Exception as error:
         root = Path(root).resolve()
         if os.environ.get("SLURM_JOB_ID") and root.name.endswith("_input"):
@@ -452,4 +462,4 @@ def run(root):
 if __name__ == "__main__":
     import sys
 
-    run(sys.argv[1])
+    run(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else None)

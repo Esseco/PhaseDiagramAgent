@@ -8,8 +8,8 @@ from pathlib import Path
 
 from phase_agent.analysis.phase.identify_result_phase import (
     STAGES,
+    _cached_rule_matches,
     _classification_scope,
-    _portable_classification_scope,
     identify_result_phase,
 )
 from phase_agent.analysis.phase.phase_identification_cache import (
@@ -64,6 +64,8 @@ def ensure_phase_identification(
 
     prior_by_digest = {}
     conflicts = set()
+    feedback_errors = current.get("scientific_feedback_errors") or {}
+    # Quarantined reports stay in the raw ledger, but cannot supply phase evidence.
     has_single_point = any(
         (
             task.get("stage") == "dft_single_point"
@@ -72,8 +74,11 @@ def ensure_phase_identification(
         and task.get("status") == "completed"
         and not (task.get("outputs") or {}).get("phase_identification")
         for task in tasks
+        if task.get("task_id") not in feedback_errors
     )
     for source in tasks if has_single_point else ():
+        if source.get("task_id") in feedback_errors:
+            continue
         outputs = source.get("outputs") or {}
         evidence = outputs.get("phase_identification") or {}
         digest = evidence.get("structure_sha256")
@@ -95,7 +100,7 @@ def ensure_phase_identification(
             prior_by_digest[digest] = evidence
 
     for index, task in enumerate(tasks):
-        if task.get("task_id") in (current.get("scientific_feedback_errors") or {}):
+        if task.get("task_id") in feedback_errors or task.get("mp_reference_id"):
             continue
         if task.get("result_disposition") in {DISCARDED, "excluded_extrapolation_failure"}:
             continue
@@ -188,7 +193,7 @@ def ensure_phase_identification(
                 "excluded_invalid_result",
                 "excluded_phase_quality_review",
             }
-            or record.get("source_task_id") in (current.get("scientific_feedback_errors") or {})
+            or record.get("source_task_id") in feedback_errors
         ):
             continue
         if record.get("energy_method") not in {"mlip", "dft"} or record.get("energy") is None:
@@ -349,17 +354,9 @@ def _try_reuse_file_phase_identification(
         if prior.get("method") in {"unique_configured_phase", "Na_free_O1_default"}
         else None
     )
-    if prior.get("portable_classification_scope"):
-        if configured in scope_cache:
-            portable_scope = scope_cache[configured]
-        else:
-            portable_scope = _portable_classification_scope(
-                manager, phase_references, configured_phase=configured
-            )
-            scope_cache[configured] = portable_scope
-        if not portable_scope or prior.get("portable_classification_scope") != portable_scope:
-            return None
-    else:
+    if not _cached_rule_matches(prior, manager, phase_references, configured, scope_cache):
+        return None
+    if not prior.get("portable_classification_scope"):
         if configured in local_scope_cache:
             local_scope = local_scope_cache[configured]
         else:

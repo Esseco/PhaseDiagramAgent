@@ -296,7 +296,8 @@ def test_direct_slurm_prediction_reuses_model_and_records_each_result(tmp_path, 
 
 
 def test_refresh_batch_shares_mace_calculator_with_inline_relax(tmp_path, monkeypatch):
-    from Process_MLIP import calculators
+    from mlip_kit.md import calculators
+    from mlip_kit.md.relax import mace_relax
     from phase_agent.science.mlip import model_interface
     from phase_agent.tools.remote.run_mlip_batch import _reuse_calculators
 
@@ -310,16 +311,24 @@ def test_refresh_batch_shares_mace_calculator_with_inline_relax(tmp_path, monkey
         loaded.append(model_path)
         return object()
 
+    relaxed = []
     monkeypatch.setattr(calculators, "create_mace_calculator", factory)
+    monkeypatch.setattr(
+        mace_relax,
+        "_relax_structure",
+        lambda structure, calculator, **_: relaxed.append(calculator) or {},
+    )
     with _reuse_calculators():
         first = model_interface.create_calculator(
             {"framework": "mace", "device": "cuda"}, model_path=str(model)
         )
-        relaxed = calculators.create_mace_calculator(
-            model, device="cuda", default_dtype="float64"
+        mace_relax.relax_structure_mace("synthetic.vasp", model, device="cuda")
+        assert relaxed == [first]
+        second = model_interface.create_calculator(
+            {"framework": "mace", "device": "cuda", "head": "another_head"}, model_path=model
         )
-        assert first is relaxed
-    assert len(loaded) == 1
+        assert second is not first
+    assert len(loaded) == 2
     assert calculators.create_mace_calculator is factory
 
 

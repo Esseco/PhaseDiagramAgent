@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import zipfile
 
+from phase_agent.configuration.session.resolve_workspace_paths import state_storage
+
 TTL = timedelta(minutes=30)
 FIELD = "prepared_unsubmitted_evidence"
 
@@ -152,7 +154,7 @@ def create_record(state, observation, *, now=None):
         raise ValueError("unsubmitted_evidence_invalid_observation")
     tasks = state.get("tasks") or []
     batches = state.get("slurm_batches") or []
-    root_value = ((state.get("confirmed_config") or {}).get("storage") or {}).get("workspace_root")
+    root_value = state_storage(state).get("workspace_root")
     if not isinstance(root_value, str) or not root_value:
         raise ValueError("unsubmitted_evidence_project_root_missing")
     root = Path(root_value).resolve()

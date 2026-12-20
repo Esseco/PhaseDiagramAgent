@@ -6,6 +6,8 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+
 
 def _digest(path):
     result = sha256()
@@ -52,7 +54,7 @@ def archive_failed_epoch(state, state_path):
     from phase_agent.tools.workflows.direct_extrapolation_sampling import valid_direct_receipt
 
     root = Path(state["analysis_output_directory"]).resolve()
-    if root.name != "analysis_outputs" or root.parent != Path(state_path).resolve().parent.parent:
+    if root.name != "analysis_outputs" or root.parent != workspace_root_from_state(state_path):
         raise ValueError("failed_epoch_archive_root_invalid")
     cycle = state.get("extrapolation_recovery_cycle") or {}
     scope = cycle.get("scope_id")

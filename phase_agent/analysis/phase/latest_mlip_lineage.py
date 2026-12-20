@@ -1,6 +1,7 @@
 """Select latest MLIP energy for each evidenced geometry and directed refresh lineage."""
 
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 import hashlib
 import numpy as np
@@ -42,6 +43,46 @@ def structures_equivalent(a, b, caches=None):
         if np.any(distances[i, j] > 1e-5):
             return False
     return True
+
+
+def _same_external_fp32_refresh(rows, bytask, energy_span):
+    """Recognize equivalent external refresh results within 2 µeV/atom."""
+    first = rows[0]
+    composition = first.get("composition") or {}
+    if not composition or not first.get("phase") or any(
+        not isinstance(count, (int, float)) or not np.isfinite(count) or count <= 0
+        for count in composition.values()
+    ):
+        return False
+    if energy_span > 2e-6 * sum(composition.values()):
+        return False
+
+    scopes, members = set(), set()
+    for record in rows:
+        task = bytask.get(record.get("source_task_id")) or {}
+        parameters = task.get("parameters") or {}
+        scope = (task.get("model_refresh_id"), task.get("config_version"), parameters.get("mace_head"))
+        member = task.get("source_archive_member")
+        if (
+            not all(scope)
+            or not member
+            or not task.get("external_task_id")
+            or task.get("stage") != "relax_and_feature"
+            or task.get("status") != "completed"
+            or task.get("checks_passed") is not True
+            or task.get("converged") is not True
+            or task.get("structure_id") != record["structure_id"]
+            or task.get("model_version") != (record.get("model_version") or record.get("source_version"))
+            or parameters.get("mace_default_dtype") != "float32"
+            or (task.get("outputs") or {}).get("structure_checksum") != record["structure_sha256"]
+            or record.get("energy_unit") != "eV"
+            or record.get("phase") != first["phase"]
+            or record.get("composition") != composition
+        ):
+            return False
+        scopes.add(scope)
+        members.add(member)
+    return len(scopes) == 1 and len(members) == len(rows)
 
 
 def latest_mlip_records(records, tasks, model_rounds, *, return_aliases=False):
@@ -174,22 +215,28 @@ def latest_mlip_records(records, tasks, model_rounds, *, return_aliases=False):
             if times and times.count(max(times)) == 1:
                 latest = [latest[times.index(max(times))]]
         energies = [r.get("energy") for r in latest]
-        if len(latest) > 1 and not (
-            all(
+        if len(latest) > 1:
+            finite = all(
                 isinstance(x, (int, float)) and not isinstance(x, bool) and np.isfinite(x)
                 for x in energies
             )
-            and max(energies) - min(energies) <= 1e-8
-            and all(equivalent(latest[0], r) for r in latest[1:])
-        ):
-            issues.append(
-                {
-                    "structure_id": key[0],
-                    "reason": "ambiguous_same_epoch_latest",
-                    "record_ids": [r.get("record_id") for r in latest],
-                }
+            span = max(energies) - min(energies) if finite else float("inf")
+            identical_energy = span <= 1e-8 and all(
+                equivalent(latest[0], r) for r in latest[1:]
             )
-            continue
+            external_equivalent = finite and not identical_energy and (
+                _same_external_fp32_refresh(latest, bytask, span)
+                and all(equivalent(a, b) for a, b in combinations(latest, 2))
+            )
+            if not (identical_energy or external_equivalent):
+                issues.append(
+                    {
+                        "structure_id": key[0],
+                        "reason": "ambiguous_same_epoch_latest",
+                        "record_ids": [r.get("record_id") for r in latest],
+                    }
+                )
+                continue
         winners[key] = sorted(latest, key=lambda r: str(r.get("record_id")))[-1]
 
     def has_newer_descendant(key, baseline):

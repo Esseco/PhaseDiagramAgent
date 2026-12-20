@@ -86,12 +86,12 @@ def test_trend_only_uses_verified_selected_or_parent_first_pairs(tmp_path):
         "Round_Error_F_MAE_by_epoch.png",
         "Round_Error_MAE_by_epoch.csv",
     ):
-        assert (root / "latest" / name).stat().st_size > 0
+        assert (root / "summary" / name).stat().st_size > 0
 
 
 def test_trend_outputs_only_png(tmp_path):
     root = tmp_path / "analysis_outputs"
     (root / "epoch0").mkdir(parents=True)
     publish_round_error_trend({}, root)
-    assert len(list((root / "latest").glob("*.png"))) == 2
-    assert not list((root / "latest").glob("*.pdf"))
+    assert len(list((root / "summary").glob("*.png"))) == 2
+    assert not list((root / "summary").glob("*.pdf"))

@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.remote.integrity import payload_checksum
 from phase_agent.tools.state.execution_receipts import execution_events
 
@@ -31,7 +32,7 @@ def inspect_abandoned_exact_relax(state_path, state, issue, directory):
             or params.get("model_version") != state.get("active_model_version")
             or identity.get("config_version") != state.get("confirmed_config_version")):
         raise ValueError("exact_staging_action_invalid")
-    root = (Path(state_path).resolve().parent.parent / "submissions").resolve()
+    root = (workspace_root_from_state(state_path) / "submissions").resolve()
     path = Path(directory).resolve()
     if not path.is_relative_to(root) or not path.is_dir():
         raise ValueError("exact_staging_directory_invalid")

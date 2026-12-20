@@ -11,7 +11,9 @@ from phase_agent.configuration.schema.action_state_schema import (
 )
 
 
-def validate_tool_action(action: dict, state: dict, session: dict, registry: dict) -> dict:
+def validate_tool_action(
+    action: dict, state: dict, session: dict, registry: dict, *, before_simulation=False
+) -> dict:
     try:
         action = normalize_action(action)
     except (ValueError, TypeError) as error:
@@ -155,23 +157,20 @@ def validate_tool_action(action: dict, state: dict, session: dict, registry: dic
             ):
                 errors.append("dft_parameter_override")
     if tool == "restart_failed_task":
-        if (
-            type(parameters.get("max_retries", 1)) is not int
-            or parameters.get("max_retries", 1) < 0
-        ):
+        from phase_agent.evidence.task_failure_facts import retryable_tasks
+
+        limit = parameters.get("max_retries", 1)
+        if type(limit) is not int or limit < 0:
             errors.append("invalid_retry_limit")
+            limit = 0
         targets = action.get("target_ids") or []
-        retryable = {
-            row.get("task_id")
-            for row in state.get("tasks") or []
-            if row.get("task_id") and row.get("status") in {"failed", "timeout"}
-        }
+        retryable = retryable_tasks(state, max_retries=limit)
         batch_profile = parameters.get("repair_profile") in {
             "vasp_symmetry_single_gpu",
             "dft_scf_diagnostic",
             "dft_recalculation",
         }
-        stages = {row.get("task_id"): row.get("stage") for row in state.get("tasks") or []}
+        stages = {key: row.get("stage") for key, row in retryable.items()}
         valid_batch = (
             batch_profile
             and len(targets) >= 1
@@ -181,10 +180,7 @@ def validate_tool_action(action: dict, state: dict, session: dict, registry: dic
                 <= (1000 if parameters.get("repair_profile") == "dft_recalculation" else 10)
             )
             and len(targets) == len(set(targets))
-            and all(
-                target in retryable and stages.get(target) in {"dft_single_point", "dft_relax"}
-                for target in targets
-            )
+            and all(stages.get(target) in {"dft_single_point", "dft_relax"} for target in targets)
         )
         if parameters.get("repair_profile") == "dft_scf_diagnostic":
             strategies = parameters.get("strategies")
@@ -200,10 +196,9 @@ def validate_tool_action(action: dict, state: dict, session: dict, registry: dic
             from phase_agent.agents.simulation.dft_recalculation import validate_action
 
             try:
-                validate_action(action, state)
+                validate_action(action, state, before_simulation=before_simulation)
             except (ValueError, TypeError) as error:
                 errors.append(str(error))
-                valid_batch = False
         if parameters.get("repair_profile") == "mc_threshold_recovery":
             from phase_agent.tools.state.mc_threshold_retry import validate_mc_threshold_retry
 
@@ -214,7 +209,8 @@ def validate_tool_action(action: dict, state: dict, session: dict, registry: dic
                 valid_batch = True
             except ValueError as error:
                 errors.append(str(error))
-        if not valid_batch and (len(targets) != 1 or targets[0] not in retryable):
+        valid_scope = valid_batch or (not batch_profile and len(targets) == 1)
+        if not valid_scope or not set(targets).issubset(retryable):
             errors.append("retry_target_not_failed_task")
     task_key = action.get("task_key")
     if tool not in {"check_convergence", "pause_search"} and not task_key:

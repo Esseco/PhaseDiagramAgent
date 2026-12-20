@@ -30,7 +30,7 @@ def prepare_parent_first_dft_handoff(input_dir, result_dir, operation_dir):
             updated = apply_slurm_time(raw, dft_time, overwrite=False)
             if updated != raw:
                 script_file.write_text(updated, encoding="utf8", newline="\n")
-    handoff = prepare_handoff(operation, scripts)
+    handoff = prepare_handoff(operation, scripts, requires_dft_confirmation=True)
     if not handoff or handoff.get("job_count") != prepared["task_count"]:
         raise ValueError("parent_first_dft_handoff_invalid")
     return {

@@ -5,6 +5,12 @@ import hashlib
 import json
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import (
+    resolve_workspace_paths,
+    state_storage,
+    workspace_root_from_state,
+)
+
 
 def inspect_registered_branches(state, action, state_path):
     try:
@@ -19,7 +25,8 @@ def _inspect(state, action, state_path):
     from phase_agent.tools.workflows.generation_artifacts import artifact_path
     from phase_agent.tools.workflows.branch_review_view import raw_record
 
-    root = Path(state_path).resolve().parent.parent
+    state_path = Path(state_path).resolve()
+    root = workspace_root_from_state(state_path)
     path = artifact_path(state, action.get("task_key"), action.get("parameters") or {})
     from phase_agent.policies.region_sampling import is_region
 
@@ -42,14 +49,20 @@ def _inspect(state, action, state_path):
     ):
         if raw.get(key) != expected:
             problems.append("inventory_identity_mismatch:" + key)
-    ledger_path = Path(state_path).resolve().parent / "ledgers/phase_data.json"
+    storage = state_storage(state)
+    if (storage.get("paths") or {}).get("ledger"):
+        paths = resolve_workspace_paths({"storage": storage}, base_directory=root)
+        if paths["workspace_root"] != root or paths["state"] != state_path:
+            problems.append("configured_structure_ledger_state_mismatch")
+            return output
+        ledger_path = paths["ledger"]
+    else:
+        ledger_path = state_path.parent / "ledgers/phase_data.json"
     if not ledger_path.is_file():
         problems.append("missing_structure_ledger")
         return output
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
     if raw.get("status") == "awaiting_approval" and raw.get("actual") is None and not problems:
-        config = state.get("confirmed_config") or {}
-        storage = (config.get("config") or config).get("storage") or {}
         candidates = Path(
             (storage.get("paths") or {}).get("structures", "structures/candidate_structures")
         )

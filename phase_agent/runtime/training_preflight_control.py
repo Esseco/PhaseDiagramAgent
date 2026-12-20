@@ -50,12 +50,12 @@ def regenerate_preflight(control, *, task_id, input_structure_sha256, model_vers
         training, test, holdout = split_independent_holdout(
             records, model_with_training_provenance(current, active), config.get('mlip_finetune') or {}, policy)
         from phase_agent.science.training.training_preflight_selection import group_equivalent_training_records
-        from phase_agent.science.training.prepare_main_model import grouped_folds
+        from phase_agent.science.training.prepare_main_model import split_for_training
         grouped, grouping = group_equivalent_training_records(training, config.get('mlip_finetune') or {})
-        cv_settings = deepcopy(config.get('mlip_finetune') or {})
-        cv_settings['group_keys'] = ['independent_group_id']
-        grouped_folds(grouped, cv_settings)
-        holdout['cv_grouping'] = grouping
+        settings = deepcopy(config.get('mlip_finetune') or {})
+        settings['group_keys'] = ['independent_group_id']
+        splits, _ = split_for_training(grouped, settings, test_records=test, protected_tasks={task_id})
+        holdout['grouping'] = grouping
         plan = plan_finetune_regeneration(current, config)
         if not plan['exists']:
             raise ValueError('training_preflight_old_inputs_missing')
@@ -81,5 +81,6 @@ def regenerate_preflight(control, *, task_id, input_structure_sha256, model_vers
             raise
         return {'status':'prepared', 'old_job_key':expected_job_key, 'backup_directory':str(backup),
                 'training_directory':str(directory), 'included_task_id':task_id,
-                'training_count':len(training), 'test_count':len(test), 'holdout':holdout,
+                'training_count':len(splits['train']), 'validation_count':len(splits['valid']),
+                'test_count':len(test), 'holdout':holdout,
                 'handoffs':result.get('handoffs') or [], 'submitted':False, 'activated':False}

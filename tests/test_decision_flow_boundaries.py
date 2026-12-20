@@ -87,6 +87,7 @@ def test_guidance_explicit_supersession_preserves_original_and_source(tmp_path):
             "decision": "revise",
             "feedback": "Prefer deeper search",
             "supersedes": [g1["guidance_id"]],
+            "compact": False,
         },
     )
     assert v["guidance"] == ["Prefer deeper search"]
@@ -143,6 +144,7 @@ def test_unaccepted_draft_edit_reuses_original_opinions_without_rebinding(tmp_pa
             "action": {"tool": "pause_search"},
             "rationale": "clearer explanation",
             "replace_draft": True,
+            "compact": False,
         },
     )
     assert v2["advice"] == original

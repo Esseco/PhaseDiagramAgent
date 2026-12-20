@@ -6,6 +6,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.state.workflow_control import control_path
 from phase_agent.tools.step_runner.file_protocol import read_json, _write_json
 
@@ -36,11 +37,21 @@ def source_identities(state_path, config_path, ledger_path):
     }
 
 
-def project_overview(state_path, config_path, ledger_path, *, publish=True):
+def project_overview(
+    state_path, config_path, ledger_path, *, publish=True, analysis_directory=None
+):
     """Return a version-checked overview; never use this index as scientific authority."""
     from phase_agent.runtime.turn_process import record_read_metric
 
     state_path = Path(state_path).resolve()
+    root = workspace_root_from_state(state_path)
+    legacy = root != state_path.parent and state_path.parent.name in {
+        ".phase",
+        "runtime",
+        "current",
+    }
+    folder = "outputs" if legacy else "analysis_outputs"
+    analysis = str(Path(analysis_directory).resolve() if analysis_directory else root / folder)
     index_path = state_path.parent / "context_overview.json"
     lock_path = state_path.parent / "langgraph_lifecycle.sqlite.lock"
     lock = FileLock(str(lock_path), timeout=30) if publish else nullcontext()
@@ -54,6 +65,7 @@ def project_overview(state_path, config_path, ledger_path, *, publish=True):
             isinstance(saved, dict)
             and saved.get("schema_version") == 3
             and saved.get("sources") == before
+            and (saved.get("detail_sources") or {}).get("analysis") == analysis
         ):
             if source_identities(state_path, config_path, ledger_path) != before:
                 raise ValueError("overview_sources_changed_during_read")
@@ -86,7 +98,7 @@ def project_overview(state_path, config_path, ledger_path, *, publish=True):
             "detail_sources": {
                 "state": str(state_path),
                 "ledger": str(Path(ledger_path).resolve()) if ledger_path else None,
-                "analysis": str(state_path.parent.parent / "analysis_outputs"),
+                "analysis": analysis,
                 "tasks": {"transport": "HTTP", "entry": "/phase/tasks", "source_field": "tasks"},
                 "pending": {"entry": "phase_pending", "source_field": "pending_execution_policies"},
                 "decision": {"entry": "phase_context", "authority": "verified_state_and_ledger"},

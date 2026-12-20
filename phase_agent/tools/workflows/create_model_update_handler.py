@@ -5,6 +5,7 @@ from copy import deepcopy
 from phase_agent.persistence.models.activate_validated_model import activate_validated_model
 from phase_agent.science.training.update_mlip import update_mlip
 from phase_agent.science.training.validate_mlip import validate_mlip
+from phase_agent.tools.state.training_pending_validation import candidate_jobs, model_update_error
 
 
 def complete_candidate_activation(current, stored, *, approval_reason):
@@ -15,6 +16,16 @@ def complete_candidate_activation(current, stored, *, approval_reason):
     cannot diverge between the two paths.
     """
 
+    if (
+        stored.get("status") != "validated_candidate"
+        or stored.get("old_model_version") != current.get("active_model_version")
+        or stored["model"]["version"] == current.get("active_model_version")
+    ):
+        return {
+            "status": "activation_rejected",
+            "state": current,
+            "reason": "candidate_not_awaiting_review",
+        }
     activation = activate_validated_model(
         current,
         stored["model"],
@@ -25,7 +36,16 @@ def complete_candidate_activation(current, stored, *, approval_reason):
     if activation["status"] != "activated":
         return activation
     activated_state = activation["state"]
-    activated_state["active_model"] = deepcopy(stored["model"])
+    version = stored["model"]["version"]
+    if activated_state.get("remote_finetune_jobs"):
+        jobs = dict(activated_state["remote_finetune_jobs"])
+        for key, job in jobs.items():
+            handoff = job.get("training_handoff") or {}
+            if handoff.get("candidate_model_version") == version:
+                jobs[key] = dict(
+                    job, activated=True, training_handoff=dict(handoff, stage="activated")
+                )
+        activated_state["remote_finetune_jobs"] = jobs
     activated_state["last_trained_dataset_version"] = stored.get("dft_data_version")
     activated_state["new_dft_records"] = []
     _append_model_epoch(
@@ -58,20 +78,31 @@ def create_model_update_handler(
         # changes model-dependent collections.  Training and rejection keep the
         # defensive deep copy used by older callers.
         current = state if trigger.get("action") == "ACTIVATE_CANDIDATE_MODEL" else deepcopy(state)
-        if trigger.get("action") == "REJECT_CANDIDATE_MODEL":
+        decision = trigger.get("action")
+        if error := model_update_error(
+            {"tool": "update_mlip", "parameters": trigger}, current, verify_artifacts=True
+        ):
+            return {
+                "status": {
+                    "ACTIVATE_CANDIDATE_MODEL": "activation_rejected",
+                    "REJECT_CANDIDATE_MODEL": "rejection_rejected",
+                }.get(decision, "rejected")
+                if isinstance(decision, str)
+                else "rejected",
+                "reason": error,
+                "state": current,
+            }
+        if decision in ("ACTIVATE_CANDIDATE_MODEL", "REJECT_CANDIDATE_MODEL"):
             version = trigger.get("candidate_model_version")
-            stored = (current.get("candidate_models") or {}).get(version)
+            stored = current["candidate_models"][version]
+        if decision == "REJECT_CANDIDATE_MODEL":
             reason = str(trigger.get("user_rejection_reason") or "").strip()
-            if not stored:
-                return {
-                    "status": "rejection_rejected",
-                    "reason": "candidate_model_unknown",
-                    "state": current,
-                }
             if not reason:
                 return {"status": "awaiting_rejection_reason", "state": current}
             stored["status"] = "user_rejected"
             stored["user_rejection_reason"] = reason
+            for job in candidate_jobs(current, version):
+                job["training_handoff"].update(stage="candidate_rejected", reason=reason)
             current.setdefault("model_candidate_review_history", []).append(
                 {
                     "candidate_model_version": version,
@@ -87,15 +118,7 @@ def create_model_update_handler(
                 "state": current,
                 "validation": deepcopy(stored.get("validation")),
             }
-        if trigger.get("action") == "ACTIVATE_CANDIDATE_MODEL":
-            version = trigger.get("candidate_model_version")
-            stored = (current.get("candidate_models") or {}).get(version)
-            if not stored:
-                return {
-                    "status": "activation_rejected",
-                    "reason": "candidate_model_unknown",
-                    "state": current,
-                }
+        if decision == "ACTIVATE_CANDIDATE_MODEL":
             activation = complete_candidate_activation(
                 current,
                 stored,
@@ -128,13 +151,18 @@ def create_model_update_handler(
         )
         from phase_agent.science.training.cumulative_training_records import (
             cumulative_training_records,
+            reserved_holdouts,
+            reserved_record,
         )
 
-        historical = (
-            _provide(historical_data_provider, state=current, manager=manager, config=config) or []
-            if callable(historical_data_provider)
-            else cumulative_training_records(current)
-        )
+        holdouts = reserved_holdouts(current)
+        if callable(historical_data_provider):
+            provided = _provide(
+                historical_data_provider, state=current, manager=manager, config=config
+            )
+            historical = [r for r in provided or [] if not reserved_record(r, holdouts)]
+        else:
+            historical = cumulative_training_records(current)
         finetune_config = deepcopy(config.get("mlip_finetune") or {})
         training_parameters = finetune_config.setdefault("training", {})
         if not training_parameters.get("foundation_model"):
@@ -149,7 +177,7 @@ def create_model_update_handler(
         eligible_new = [
             record
             for record in (current.get("new_dft_records") or [])
-            if record.get("task_id") not in excluded_tasks
+            if record.get("task_id") not in excluded_tasks and not reserved_record(record, holdouts)
         ]
         training = update_mlip(
             eligible_new,
@@ -247,23 +275,18 @@ def create_model_update_handler(
         if contract or activation_settings.get("requires_separate_approval"):
             result["status"] = "awaiting_activation_approval"
             return result
-        activation = activate_validated_model(
+        activation = complete_candidate_activation(
             current,
-            candidate_model,
-            validation,
+            current["candidate_models"][candidate_model["version"]],
             approval_reason=trigger.get("user_approval_reason"),
         )
         result["activation"] = activation
         if activation.get("status") != "activated":
             result["status"] = "activation_rejected"
             return result
-        current = activation["state"]
-        current["active_model"] = candidate_model
-        current["last_trained_dataset_version"] = dataset_version
-        _append_model_epoch(current, candidate_model, validation, old_model.get("version"))
-        current["new_dft_records"] = []
-        reevaluation = {"status": "awaiting_refresh_approval"}
-        result.update({"status": "activated", "reevaluation": reevaluation, "state": current})
+        result.update(
+            status="activated", reevaluation=activation["reevaluation"], state=activation["state"]
+        )
         return result
 
     return handler

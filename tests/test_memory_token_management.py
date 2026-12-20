@@ -82,7 +82,8 @@ def test_old_scientific_experience_survives_status_messages():
     assert any(row["record_id"] == "mc" for row in context["recent_experience"]["actions"])
 
 
-def test_soft_coverage_warns_without_replacing_llm_selection():
+def test_soft_coverage_warns_without_replacing_llm_selection(tmp_path):
+    from tests.test_dft_input_preview import add_monitor_evidence
     state = {
         "qbc_candidates": [
             {"candidate_id": "a", "phase": "O3", "atom_count": 48},
@@ -97,6 +98,7 @@ def test_soft_coverage_warns_without_replacing_llm_selection():
             ]
         }
     }
+    add_monitor_evidence(state, tmp_path)
     preview, error = preview_dft_inputs(action, state, config)
     assert error is None
     assert preview["candidate_ids"] == ["a"]
@@ -120,13 +122,31 @@ def test_configured_trigger_rejects_instead_of_changing_action():
     assert decision["action"] == "DEFER"
 
 
-def test_failed_validation_returns_to_llm_and_requires_approval():
-    config = {
-        "agent": {"allowed_tools": ["select_dft_candidates"]},
-        "qbc": default_dft_decision_config(),
-    }
+def test_failed_validation_returns_to_llm_and_requires_approval(tmp_path):
+    from phase_agent.configuration.session.confirm_config_snapshot import confirm_config_snapshot
+    from phase_agent.configuration.session.create_config_draft import create_config_draft
+    from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
+
+    from phase_agent.configuration.defaults.default_layered_search_config import (
+        default_layered_search_config,
+    )
+
+    from hashlib import sha256
+    from tests.test_phase_quality import sample
+
+    path = tmp_path / "candidate.vasp"
+    path.write_text("fixture\n1.0\n5 0 0\n0 5 0\n0 0 5\nCo O\n1 2\nDirect\n0 0 0\n.3 .3 .3\n.7 .7 .7\n")
+    state = sample()
+    state["phase_diagrams"]["mlip"]["entries"][0].update(
+        structure_id="a", structure_path=str(path), structure_sha256=sha256(path.read_bytes()).hexdigest(),
+        atom_count=3, ehull_unit="eV/atom", ehull=0.0,
+    )
+    config = default_layered_search_config()
+    config["agent"]["allowed_tools"] = ["select_dft_candidates"]
+    config["mlip"].update(name="original", version="original")
     action = {
         "tool": "select_dft_candidates",
+        "task_key": "select-a",
         "budget": 1,
         "parameters": {"decisions": [{"candidate_id": "a", "action": "DFT_RELAX"}]},
     }
@@ -159,14 +179,21 @@ def test_failed_validation_returns_to_llm_and_requires_approval():
             return_value=None,
         ),
     ):
+        session = confirm_config_snapshot(create_config_draft(config), user_confirmed=True)
         result = run_tool_step(
-            {"qbc_candidates": [{"candidate_id": "a", "atom_count": 40}]},
-            {"config": config},
-            registry={"select_dft_candidates": {"handler": lambda **kw: None}},
+            {
+                "confirmed_config_version": session["confirmed_snapshot"]["config_version"],
+                **state,
+                "tasks": [{"stage": "deep_search", "model_version": "m1", "status": "completed",
+                           "task_id": "mc", "structure_id": "a", "branch_id": "b",
+                           "outputs": {"structure_path": str(path)}}],
+            },
+            session,
+            registry=create_tool_registry({"select_dft_candidates": lambda **kw: None}),
             agent_client=lambda p: {},
             execution_mode="interactive",
         )
-    assert revise.call_count == 1
+    assert revise.call_count == 1, result.get("reason")
     assert "dft_validation_feedback" in revise.call_args.kwargs["state"]["decision_context"]
-    assert result["status"] == "awaiting_approval"
+    assert result["status"] == "awaiting_approval", result.get("reason")
     assert not result.get("execution_result")

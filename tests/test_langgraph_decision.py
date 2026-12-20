@@ -48,7 +48,7 @@ def test_generation_quota_mismatch_repairs_once_before_returning():
     before = deepcopy(action)
     repaired = deepcopy(action)
     repaired["parameters"]["quotas"]["coverage"] = 2
-    model = Mock(side_effect=[deepcopy(action), deepcopy(repaired)])
+    model = Mock(spec=[], side_effect=[deepcopy(action), deepcopy(repaired)])
     result = request_with_langgraph(model, {"allowed_tools": ["generate_branches"]})
     assert result["parameters"] == repaired["parameters"]
     assert model.call_count == 2
@@ -79,7 +79,7 @@ def test_generation_quota_repair_failure_stops_without_default_allocation():
         "_llm_usage": {"calls": 1, "input_tokens": 11, "output_tokens": 7, "cost": None},
     }
     before = deepcopy(action)
-    model = Mock(side_effect=[deepcopy(action), deepcopy(action)])
+    model = Mock(spec=[], side_effect=[deepcopy(action), deepcopy(action)])
     with pytest.raises(ValueError, match="generation_plan") as failure:
         request_with_langgraph(model, {"allowed_tools": ["generate_branches"]})
     assert model.call_count == 2

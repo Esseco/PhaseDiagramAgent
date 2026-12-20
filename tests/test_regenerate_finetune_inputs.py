@@ -11,7 +11,7 @@ def fixture(tmp_path):
     from phase_agent.tools.workflows.prepare_remote_finetune import prepare_remote_finetune
     state = {}
     for index in range(10):
-        add_result(state, task_id=f"T{index}")
+        add_result(state, task_id=f"T{index}", cell=5 + index / 50)
     settings = default_mace_committee_config()
     settings["labels"]["include_stress"] = False
     config = {"mlip_finetune": settings, "upload_batches_directory": str(tmp_path),

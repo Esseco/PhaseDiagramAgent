@@ -119,11 +119,8 @@ def prepare_parent_first_bundle(
         or not 0 < volume[0] <= 1 <= volume[1]
     ):
         raise ValueError("parent_first_parameters_invalid")
-    if sampling_method == "direct" and (
-        not PurePosixPath(str(feature_model_path or "")).is_absolute()
-        or not re.fullmatch(r"[a-fA-F0-9]{64}", str(feature_model_sha256 or ""))
-    ):
-        raise ValueError("parent_first_feature_model_invalid")
+    if sampling_method not in ("direct", "kmeans_pp"):
+        raise ValueError("parent_first_sampling_method_invalid")
     if initial_direct:
         hull_version = "initial"
         explicit_parents = parameters.get("initial_parents")
@@ -183,6 +180,17 @@ def prepare_parent_first_bundle(
         or not re.fullmatch(r"[a-fA-F0-9]{64}", str(model_sha or ""))
     ):
         raise ValueError("parent_first_mh1_binding_invalid")
+    if sampling_method == "kmeans_pp":
+        # A DIRECT encoder directory cannot be used as a MACE checkpoint.
+        if "feature_model_path" in parameters or "feature_model_sha256" in parameters:
+            feature_model_path = parameters.get("feature_model_path")
+            feature_model_sha256 = parameters.get("feature_model_sha256")
+        else:
+            feature_model_path, feature_model_sha256 = model["model_path"], model_sha
+    if not PurePosixPath(str(feature_model_path or "")).is_absolute() or not re.fullmatch(
+        r"[a-fA-F0-9]{64}", str(feature_model_sha256 or "")
+    ):
+        raise ValueError("parent_first_feature_model_invalid")
     refs = successful_dft_references(state)
     if dft_settings is not None:
         from phase_agent.science.dft.parent_first_settings import validate_parent_first_dft_settings
@@ -240,6 +248,7 @@ def prepare_parent_first_bundle(
             "feature_model_sha256": feature_model_sha256.lower() if feature_model_sha256 else None,
             "target": target,
             "frames_per_parent": frames,
+            "distance_power": parameters.get("distance_power", 2.0),
             "seed": seed,
             "min_distance_A": distance,
             "volume_ratio": list(volume),

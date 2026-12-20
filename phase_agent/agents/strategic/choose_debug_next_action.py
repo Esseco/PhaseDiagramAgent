@@ -18,54 +18,15 @@ def choose_debug_next_action(
         return None
     if "prepare_local_batch_files" not in allowed_tools or manager is None:
         return None
-    dft_pending = [
-        row
-        for row in state.get("tasks") or []
-        if row.get("stage") in {"dft_relax", "dft_single_point"}
-        and row.get("status") == "pending"
-        and not row.get("slurm_batch_id")
-        and row.get("recovery_wait_waived") is not True
-    ]
-    if dft_pending:
-        digest = hashlib.sha256(
-            json.dumps(sorted(row["task_id"] for row in dft_pending)).encode()
-        ).hexdigest()[:16]
-        return {
-            "tool": "prepare_local_batch_files",
-            "task_key": f"prepare-dft-inputs:{digest}",
-            "target_ids": [row["task_id"] for row in dft_pending],
-            "parameters": {"mode": "dft_inputs"},
-            "budget": 0.0,
-            "reason": "为已批准的 DFT 任务准备 Py-Code atomate2 单点或优化输入。",
-            "expected_purpose": "仅准备上传文件，不计算、不提交。",
-            "decision_source": "debug_state_gate",
-        }
-    mc_pending = [
-        row
-        for row in state.get("tasks") or []
-        if row.get("stage") == "deep_search"
-        and row.get("status") == "pending"
-        and not row.get("slurm_batch_id")
-    ]
-    if mc_pending:
-        if any(
-            not row.get("structure_path") or not Path(row["structure_path"]).is_file()
-            for row in mc_pending
-        ):
-            return None
-        digest = hashlib.sha256(
-            json.dumps(sorted(row["task_id"] for row in mc_pending)).encode()
-        ).hexdigest()[:16]
-        return {
-            "tool": "prepare_local_batch_files",
-            "task_key": f"prepare-mc-inputs:{digest}",
-            "target_ids": [row["task_id"] for row in mc_pending],
-            "parameters": {"mode": "mc_inputs"},
-            "budget": 0.0,
-            "reason": "已分配 MC 预算且输入结构已回传；准备器核对 branch 引用并生成对应分配的上传文件。",
-            "expected_purpose": f"为 {len(mc_pending)} 个 MC task 准备最多10个任务一组的上传批次。",
-            "decision_source": "debug_state_gate",
-        }
+    from phase_agent.agents.simulation.program_checks import pending_input_action
+
+    pending = [t for t in state.get("tasks") or [] if t.get("status") == "pending"
+               and not t.get("slurm_batch_id")]
+    dft = [t for t in pending if t.get("stage") in {"dft_relax", "dft_single_point"}
+           and t.get("recovery_wait_waived") is not True]
+    batch = dft or [t for t in pending if t.get("stage") == "deep_search"]
+    if batch:
+        return pending_input_action(batch)
     if (state.get("dedup_gate") or {}).get("status") != "ready":
         return None
     if not (

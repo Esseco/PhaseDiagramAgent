@@ -301,7 +301,7 @@ def test_relax_worker_defaults_to_500_lbfgs_without_loading_a_model(tmp_path, mo
         return {"optimizer_converged": False, "relax_stopped_normally": True}
 
     monkeypatch.setitem(
-        sys.modules, "Process_AL_MC.relax", SimpleNamespace(relax_structure_mace=relax)
+        sys.modules, "mlip_kit.md.relax.mace_relax", SimpleNamespace(relax_structure_mace=relax)
     )
     result = run_mace_worker(
         {
@@ -332,7 +332,7 @@ def test_unconverged_refresh_does_not_spend_more_committee_predictions(tmp_path,
         return {"optimizer_converged": False, "relax_stopped_normally": True}
 
     monkeypatch.setitem(
-        sys.modules, "Process_AL_MC.relax", SimpleNamespace(relax_structure_mace=relax)
+        sys.modules, "mlip_kit.md.relax.mace_relax", SimpleNamespace(relax_structure_mace=relax)
     )
     forbidden = Mock(side_effect=AssertionError("No further predictions after failed Relax"))
     monkeypatch.setattr("phase_agent.science.mlip.predict_structure.predict_structure", forbidden)

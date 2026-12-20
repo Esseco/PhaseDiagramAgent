@@ -83,7 +83,7 @@ def contract(manager, references, config):
                 for x in xs
                 if 0 <= x <= 1
                 and (x == 0 or x * oxygen * size / 2 >= layer_count)
-                and phase in utils.allowed_phases_at_x(boundary["P"], x)
+                and phase in utils.source_phases_at_x(boundary["P"], x)
                 and (roles.get("x") != "fixed" or x == Fraction(str(fixed["x"])))
             ]
             if xs:

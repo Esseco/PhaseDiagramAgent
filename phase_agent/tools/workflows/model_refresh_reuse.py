@@ -62,6 +62,9 @@ def matching_refresh_results(state, plan, prior):
             or published[0].get("source_version") != version
             or published[0].get("structure_sha256") != output.get("structure_checksum")
             or not output.get("structure_checksum")
+            or params.get("refresh_feature_mode") != plan.get("refresh_feature_mode")
+            or params.get("feature_difference_threshold", 20.0)
+            != plan.get("feature_difference_threshold", 20.0)
             or any(params.get(k) != v for k, v in plan.get("relax_parameters", {}).items())
         ):
             continue
@@ -75,11 +78,14 @@ def matching_refresh_results(state, plan, prior):
 
 
 def _relaxation_ok(task, output):
-    return (
-        task.get("converged") is True
-        and output.get("optimizer_converged") is True
-        and (output.get("extrapolation_monitor") or {}).get("extrapolation_failure") is False
-    )
+    if task.get("converged") is not True or output.get("optimizer_converged") is not True:
+        return False
+    monitor = output.get("extrapolation_monitor") or {}
+    if (task.get("parameters") or {}).get("refresh_feature_mode") == "record_only":
+        from phase_agent.agents.reliability.extrapolation_round import valid_endpoint_record
+
+        return valid_endpoint_record(task)
+    return monitor.get("extrapolation_failure") is False
 
 
 def _prediction_ok(row, task, output, version):

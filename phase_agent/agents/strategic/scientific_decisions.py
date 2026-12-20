@@ -15,6 +15,8 @@ class SelectionPurpose(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     candidate_id: str = Field(min_length=1)
     purpose: Literal["hull_verification", "model_improvement", "coverage", "bias_check"]
+    training_only: bool = False
+    risk: Literal["ordinary", "qbc", "extrapolation"] | None = None
 
 
 class ScientificDecision(BaseModel):
@@ -103,6 +105,7 @@ generate_branches and dft_sampling for select_dft_candidates.
 For DFT selection_purposes must contain exactly one entry for each candidate selected
 as DFT_SINGLE_POINT/DFT_RELAX in parameters.decisions; exclude DEFER/REJECT and extra IDs.
 Choose each scientific purpose from the evidence. Do not invent metrics.
+Set training_only=true only for a candidate selected solely to improve training coverage, never for a ground state, endpoint, phase competition or verification. Set risk to ordinary, qbc or extrapolation only when evidence supports it. Unknown fields stay unset. Historical reuse is checked after selection, and approximate matches require calibrated thresholds.
 Set module_execution only for an explicit user bundled/stepwise preference; otherwise omit it.
 Be concise: each assessment is one short sentence, preferably under 80 Chinese characters.
 Do not additionally output decision_review. reason and expected_purpose are brief action

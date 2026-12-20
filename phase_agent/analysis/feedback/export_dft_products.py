@@ -21,7 +21,7 @@ from phase_agent.analysis.feedback.dft_export_reuse import (
     report_version,
     reusable_metrics,
 )
-from phase_agent.analysis.feedback.output_paths import analysis_metadata_directory
+from phase_agent.analysis.feedback.output_paths import analysis_metadata_directory, clean_output_root
 from phase_agent.evidence.model_epoch import model_epoch
 
 
@@ -227,7 +227,7 @@ def export_dft_products(state, directory, *, check_reuse_only=False):
             ),
         )
     state["dft_result_exports"] = exports
-    if Path(directory).name == "analysis_outputs":
+    if Path(directory).name == "analysis_outputs" or clean_output_root(directory):
         _write_round_parity_index(state, directory, exports)
     from phase_agent.evidence.summarize_model_rounds import (
         summarize_model_rounds,
@@ -238,7 +238,7 @@ def export_dft_products(state, directory, *, check_reuse_only=False):
     summary_path = analysis_metadata_directory(directory) / "round_summary.csv"
     _publish_csv(summary_path, ROUND_SUMMARY_FIELDS, state["model_round_summary"])
     state["round_summary_csv_path"] = str(summary_path)
-    if Path(directory).name == "analysis_outputs":
+    if Path(directory).name == "analysis_outputs" or clean_output_root(directory):
         from phase_agent.analysis.feedback.round_error_trend import publish_round_error_trend
 
         publish_round_error_trend(state, directory)
@@ -250,7 +250,10 @@ def _write_round_parity_index(state, directory, exports):
     from os.path import relpath
     from phase_agent.evidence.model_epoch import model_epoch
 
+    from phase_agent.analysis.feedback.output_paths import summary_paths
+
     root = Path(directory)
+    reports, _ = summary_paths(root)
     active = state.get("active_model_version")
     lines = [
         "# 本轮 MLIP 与 DFT 同帧对比",
@@ -268,9 +271,9 @@ def _write_round_parity_index(state, directory, exports):
         epoch = model_epoch(state, model) or "轮次未登记"
         plot = item.get("parity_plots") or {}
         path = Path(item["directory"])
-        prefix = Path(relpath(path, root)).as_posix()
+        prefix = Path(relpath(path, reports)).as_posix()
         target = None
-        if epoch != "轮次未登记":
+        if epoch != "轮次未登记" and (root / epoch / "Round_Error").is_dir():
             group = scope.get("search_group_index")
             group_name = (
                 f"Search-group-{int(group):04d}" if group is not None else "Search-group-unassigned"
@@ -294,13 +297,13 @@ def _write_round_parity_index(state, directory, exports):
                     f"# 本轮 MLIP 与 DFT 同帧比较\n\n模型：{model}\n\n数据来源：{path}\n\nDFT 弛豫使用最终帧。\n"
                 ).encode("utf8"),
             )
-            prefix = Path(relpath(target, root)).as_posix()
+            prefix = Path(relpath(target, reports)).as_posix()
         lines.append(f"## {epoch} · {path.name}")
         lines.append(
             f"模型：`{model or '未登记'}`；已配对 {item.get('matched_structures', 0)} / 已回收 {item.get('records', 0)}；待回收 {item.get('pending_tasks', 0)}。"
         )
         if plot.get("status") == "completed":
-            plot_prefix = prefix if epoch != "轮次未登记" else prefix + "/comparisons/plots"
+            plot_prefix = prefix if target is not None else prefix + "/comparisons/plots"
             lines.append(
                 f"[能量图](<{plot_prefix}/energy_parity.png>) · [受力图](<{plot_prefix}/force_parity.png>)"
             )
@@ -309,7 +312,55 @@ def _write_round_parity_index(state, directory, exports):
         lines.append("")
     if not exports:
         lines.append("尚无登记的 DFT 结果；需要先回收已完成结果和同帧模型预测。")
-    _publish_bytes(root / "round_dft_parity.md", ("\n".join(lines) + "\n").encode("utf8"))
+    _publish_bytes(reports / "round_dft_parity.md", ("\n".join(lines) + "\n").encode("utf8"))
+
+
+def ensure_output_catalog(state, directory, *, changed=False):
+    """Reuse verified figures on idle turns, including waits for model approval."""
+    if directory is None:
+        return
+    root = Path(directory)
+    if not changed and (root / "README.md").is_file():
+        try:
+            if _plots_current(state, root):
+                return
+        except (OSError, KeyError, ValueError):
+            pass  # Restore a missing latest copy through its immutable archive.
+    publish_output_catalog(state, root)
+
+
+def _plots_current(state, root):
+    from phase_agent.analysis.feedback.versioned_products import validate_bundle
+
+    publications = state.get("analysis_publications") or {}
+    if (state.get("phase_diagrams") or {}).get("mlip") and not publications.get("phase_diagram"):
+        return False
+    for kind, row in publications.items():
+        if row.get("model_version") != state.get("active_model_version"):
+            return False
+        if row.get("status") == "completed":
+            manifest = validate_bundle(root / "latest" / kind)
+            if manifest["version"] != row["version"]:
+                return False
+    jobs = state.get("remote_finetune_jobs") or {}
+    if not jobs or not (root.name == "analysis_outputs" or clean_output_root(root)):
+        return True
+    from phase_agent.analysis.feedback.output_paths import summary_paths
+
+    reports, _ = summary_paths(root)
+    index = json.loads((reports / "training_parity_index.json").read_text(encoding="utf8"))
+    rows = {row["job_id"]: row for row in index["jobs"]}
+    for key, job in jobs.items():
+        expected = (job.get("returned_results") or {}).get("fingerprint")
+        row = rows.get(key, {})
+        if expected != row.get("fingerprint"):
+            return False
+        if expected and not all(
+            (Path(row["directory"]) / name).is_file()
+            for name in ("energy_parity.png", "force_parity.png")
+        ):
+            return False
+    return index["latest"].get("model_version") == state.get("active_model_version")
 
 
 def publish_output_catalog(state, directory, *, action="refresh", epoch=None):
@@ -319,7 +370,7 @@ def publish_output_catalog(state, directory, *, action="refresh", epoch=None):
     from phase_agent.analysis.feedback.analysis_publication import publish_analysis_products
 
     publish_analysis_products(state, directory)
-    if Path(directory).name == "analysis_outputs":
+    if Path(directory).name == "analysis_outputs" or clean_output_root(directory):
         from phase_agent.analysis.feedback.training_parity import publish_training_parity
 
         publish_training_parity(state, directory)
@@ -342,21 +393,21 @@ def publish_output_catalog(state, directory, *, action="refresh", epoch=None):
     from phase_agent.analysis.feedback.workspace_guide import publish_epoch_guides
 
     publish_epoch_guides(directory, state)
-    organization_path = analysis_metadata_directory(directory) / "analysis_organization.json"
-    if organization_path.is_file():
-        from phase_agent.analysis.feedback.analysis_output_organization import write_latest_guide
-
-        try:
-            saved = json.loads(organization_path.read_text(encoding="utf8"))
-            write_latest_guide(directory, state, saved.get("dft_selections") or {})
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
     _publish_bytes(
         path,
         catalog_markdown(
             output_catalog(state), Path(directory), state=state, index_directory=path.parent
         ).encode("utf-8"),
     )
+    organization_path = analysis_metadata_directory(directory) / "analysis_organization.json"
+    if organization_path.is_file() or clean_output_root(directory):
+        from phase_agent.analysis.feedback.analysis_output_organization import write_latest_guide
+
+        try:
+            saved = json.loads(organization_path.read_text(encoding="utf8")) if organization_path.is_file() else {}
+            write_latest_guide(directory, state, saved.get("dft_selections") or {})
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
     state.pop("output_index_csv_path", None)
     state["output_index_path"] = str(path)
     from phase_agent.analysis.feedback.folder_navigation import publish_folder_navigation

@@ -106,4 +106,7 @@ def recover_available_parent_first(state, *, manager, state_path):
                 manager.data = fresh.data
                 for attr in ("_ledger_path", "_ledger_identity", "_ledger_data_digest"):
                     setattr(manager, attr, getattr(fresh, attr))
+        from phase_agent.analysis.feedback.analysis_events import sampling_event
+
+        sampling_event(current, analysis_root, parent_batch=batch_id)
     return current

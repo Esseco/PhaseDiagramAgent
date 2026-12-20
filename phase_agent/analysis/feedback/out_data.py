@@ -136,15 +136,16 @@ def _training_rows(state):
         if job.get("status") == "abandoned" or not job.get("directory"):
             continue
         results = Path(job["directory"]) / "results"
-        csv_path = results / "kfold_metrics.csv"
         report = job.get("report") or {}
+        holdout = (report.get("main_model") or {}).get("evaluation_type") == "grouped_holdout"
+        csv_path = results / ("test_metrics.csv" if holdout else "kfold_metrics.csv")
         source_model = job.get("original_model_version") or report.get("original_model_version")
         epoch_name = report.get("epoch") or _epoch(state, source_model)
         if not csv_path.is_file():
-            metric = report.get("kfold_metrics") or {}
+            metric = report.get("test_metrics" if holdout else "kfold_metrics") or {}
             if not metric:
                 continue
-            metric_rows = [dict(metric, fold="all_out_of_fold")]
+            metric_rows = [dict(metric, split="test") if holdout else dict(metric, fold="all_out_of_fold")]
             source_path = str(results)
             status = "reported_without_csv"
         else:
@@ -157,7 +158,9 @@ def _training_rows(state):
             status = "completed"
         for metric in metric_rows:
             fold = metric.get("fold") or ""
-            if fold == "all_out_of_fold":
+            if holdout:
+                scope = "main_model_test"
+            elif fold == "all_out_of_fold":
                 scope = "kfold_all_out_of_fold"
             elif fold == "current_round_out_of_fold":
                 scope = "kfold_current_round_out_of_fold"
@@ -249,6 +252,13 @@ def _mev(value):
     return None if value is None else value * 1000.0
 
 
+def _put_unique(entries, key, entry):
+    if key in entries and entries[key] != entry:
+        entries[key] = None
+    else:
+        entries[key] = entry
+
+
 def _phase_entries(state):
     entries = {}
     snapshots = dict(state.get("phase_diagrams_by_model") or {})
@@ -264,7 +274,7 @@ def _phase_entries(state):
             keys = [entry.get("structure_id"), entry.get("record_id"), entry.get("structure_sha256"), entry.get("structure_path")]
             for key in keys:
                 if key:
-                    entries[(version, str(key))] = entry
+                    _put_unique(entries, (version, str(key)), entry)
     return entries
 
 
@@ -276,7 +286,7 @@ def _candidate_entries(state):
                 continue
             for key in (entry.get("structure_id"), entry.get("candidate_id"), entry.get("structure_sha256"), entry.get("structure_path")):
                 if key:
-                    entries[str(key)] = entry
+                    _put_unique(entries, str(key), entry)
     return entries
 
 
@@ -287,7 +297,7 @@ def _feature_entries(state):
             continue
         for key in (entry.get("structure_id"), entry.get("task_id"), entry.get("structure_sha256"), entry.get("structure_path")):
             if key:
-                entries[str(key)] = entry
+                _put_unique(entries, str(key), entry)
     return entries
 
 
@@ -295,17 +305,22 @@ def _lookup(mapping, *keys):
     for key in keys:
         if key is None:
             continue
-        if key in mapping:
+        if key in mapping and mapping[key] is not None:
             return mapping[key]
-        if str(key) in mapping:
+        if str(key) in mapping and mapping[str(key)] is not None:
             return mapping[str(key)]
     return {}
 
 
 def _structure_rows(state):
+    from collections import Counter
+
     phase_entries = _phase_entries(state)
     candidate_entries = _candidate_entries(state)
     feature_entries = _feature_entries(state)
+    counts = Counter((task.get("model_version") or state.get("active_model_version"), task.get("structure_id"))
+                     for task in state.get("tasks") or []
+                     if task.get("stage") in {"relax_and_feature", "deep_search"} and task.get("status") == "completed")
     selected = {}
     for task in state.get("tasks") or []:
         if task.get("stage") not in {"relax_and_feature", "deep_search"} or task.get("status") != "completed":
@@ -313,11 +328,16 @@ def _structure_rows(state):
         version = task.get("model_version") or state.get("active_model_version")
         output = task.get("outputs") or {}
         path = _first(output.get("structure_path"), output.get("final_structure_path"), task.get("structure_path"))
-        checksum = _first(output.get("structure_checksum"), task.get("structure_checksum"))
+        checksum = _first(output.get("structure_checksum"), task.get("structure_checksum"), task.get("input_structure_sha256"))
         structure_id = _first(task.get("structure_id"), output.get("structure_id"), task.get("task_id"))
-        entry = _lookup(phase_entries, (version, structure_id), (version, checksum), (version, path))
-        candidate = _lookup(candidate_entries, structure_id, checksum, path)
-        feature = _lookup(feature_entries, structure_id, task.get("task_id"), checksum, path)
+        unique_id = structure_id if counts[(version, structure_id)] <= 1 else None
+        entry = _lookup(phase_entries, (version, checksum), (version, path), (version, unique_id))
+        candidate = _lookup(candidate_entries, checksum, path, unique_id)
+        feature = _lookup(feature_entries, checksum, path, task.get("task_id"), unique_id)
+        def compatible(row):
+            row_sha = row.get("structure_sha256") or row.get("structure_checksum")
+            return {} if checksum and row_sha and checksum != row_sha else row
+        entry, candidate, feature = map(compatible, (entry, candidate, feature))
         composition = _first(output.get("composition"), task.get("composition"), entry.get("composition"), candidate.get("composition")) or {}
         phase_identification = output.get("phase_identification") or task.get("phase_identification") or {}
         phase = _first(output.get("actual_phase"), task.get("actual_phase"), phase_identification.get("phase"), entry.get("phase"), candidate.get("actual_phase"))

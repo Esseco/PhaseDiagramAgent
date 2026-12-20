@@ -155,7 +155,11 @@ def prerequisite_errors(action, context):
     """Read-only known gates shared by ordinary and native new proposals."""
     from phase_agent.tools.dispatch.scientific_operations import new_operation_errors
 
+    from phase_agent.policies.branch_conditions import operation_blocker
+
     errors = new_operation_errors(action)
+    if error := operation_blocker(action, context.get("branch_conditions") or {}):
+        errors.append(error)
     tool = action.get("tool") or action.get("action_type")
     mc = context.get("mc_entry_conditions") or {}
     if (

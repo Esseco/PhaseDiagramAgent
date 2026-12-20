@@ -11,10 +11,10 @@ from phase_agent.runtime.runtime_config_io import (
     _has_history,
     _resolve_path,
     _load_json_object,
-    _import_reference,
     _reject_secrets,
     _session_from_state,
     runtime_base_directory,
+    runtime_phase_references,
 )
 
 
@@ -82,6 +82,11 @@ def compose_runtime(
     if missing:
         raise ValueError(f"运行时配置缺少 {missing}；请编辑 {config_file}")
 
+    isolated_paths = None
+    if settings.get("source_runtime_config"):
+        from phase_agent.runtime.isolated_run_paths import validate_run_paths
+
+        isolated_paths = validate_run_paths(settings, base)
     state_path = _resolve_path(settings["state_path"], base)
     ledger_path = _resolve_path(settings["ledger_path"], base)
     phase_path = (
@@ -226,7 +231,9 @@ def compose_runtime(
     if "storage" not in effective_config:
         # Older confirmed snapshots retain their original local workspace by default.
         effective_config["storage"] = workspace_defaults
-    resolved_storage = resolve_workspace_paths(effective_config, base_directory=base)
+    resolved_storage = isolated_paths or resolve_workspace_paths(
+        effective_config, base_directory=base
+    )
     selected_state_path = resolved_storage["state"]
     selected_ledger_path = resolved_storage["ledger"]
     for label, previous, selected in (
@@ -275,17 +282,7 @@ def compose_runtime(
             state = migration["state"]
             write_json(state_path, state)
 
-    configured_references = (effective_config.get("system") or {}).get("phase_references") or {}
-    if phase_path and phase_path.is_file():
-        phase_references = _load_json_object(phase_path, "相图参考")
-    else:
-        phase_references = deepcopy(configured_references)
-    if not isinstance(phase_references, dict):
-        raise ValueError("相图参考必须是映射")
-    phase_references = {
-        key: (str(_resolve_path(value, base)) if isinstance(value, str) else value)
-        for key, value in phase_references.items()
-    }
+    phase_references = runtime_phase_references(settings, effective_config, base, phase_path)
 
     from phase_agent.persistence.ledger.phase_data_manager import PhaseDataManager
     from phase_agent.runtime.default_run_config import default_run_config
@@ -323,6 +320,12 @@ def compose_runtime(
         manager.save(ledger_path)
 
     runtime_config = default_run_config()
+    if isolated_paths:
+        runtime_config["workspace_layout"] = {
+            "workspace_root": str(base),
+            "state_path": str(state_path),
+            "paths": deepcopy(effective_config["storage"]["paths"]),
+        }
     if settings.get("shared_dft"):
         runtime_config["shared_dft"] = deepcopy(settings["shared_dft"])
     runtime_config["system_config"] = deepcopy(effective_config["system"])
@@ -412,15 +415,9 @@ def compose_runtime(
             "confirmed_config_version": snapshot["config_version"],
         }
         write_json(new_state, initial_state)
-        from phase_agent.runtime.isolated_run_paths import (
-            isolate_runtime_outputs,
-            publish_run_descriptor,
-        )
+        from phase_agent.runtime.isolated_run_paths import publish_run_descriptor
 
-        _, fresh_storage = isolate_runtime_outputs(runtime_config, run_dir)
-        descriptor = publish_run_descriptor(
-            settings, session, fresh_storage, source_config=config_file
-        )
+        descriptor = publish_run_descriptor(settings, session, run_dir, source_config=config_file)
         return reload_runtime(descriptor)
 
     configured_mode = settings.get("execution_mode", "debug")

@@ -25,9 +25,11 @@ NEGATIVE = [[-1, 0, 0], [0, 1, 0], [0, 0, 1]]
 def imported_project(tmp_path, matrices=None, tm_ratio=None):
     runtime_path = create_project(tmp_path / "new", registry=tmp_path / "registry.json")
     root = runtime_path.parent
+    settings = json.loads(runtime_path.read_text(encoding="utf-8"))
+    reference_dir = root / "inputs/references"
     references = {}
     for phase in ("O3", "P3"):
-        path = root / f"structures/reference_structures/{phase}.vasp"
+        path = reference_dir / f"{phase}.vasp"
         write(
             path,
             Atoms(
@@ -39,7 +41,7 @@ def imported_project(tmp_path, matrices=None, tm_ratio=None):
             format="vasp",
         )
         references[phase] = str(path)
-    session_path = root / "parameters/config_session.json"
+    session_path = root / settings["config_session_path"]
     session = json.loads(session_path.read_text(encoding="utf-8"))
     boundary = {
         "P": {"at_x": {"0": ["P3"], "1": ["O3"]}, "intermediate": ["O3", "P3"]},
@@ -49,7 +51,7 @@ def imported_project(tmp_path, matrices=None, tm_ratio=None):
         },
         "TM_ratio": tm_ratio if tm_ratio is not None else {"Fe": 1, "Mn": 1},
     }
-    source = root / "parameters/search_config.project.json"
+    source = root / settings["editable_config_draft_path"]
     write_project_config_patch(
         source,
         {
@@ -57,7 +59,7 @@ def imported_project(tmp_path, matrices=None, tm_ratio=None):
             "system.H_generation.enabled": False,
             "system.configuration_space.roles.T": "branch",
             "system.phase_references": references,
-            "system.phase_reference_directory": str(root / "structures/reference_structures"),
+            "system.phase_reference_directory": str(reference_dir),
             "mlip.model_path": "/remote/fake/m0.model",
             "python_environments.remote_python": "fake-python",
             "python_environments.remote_mlip": "fake-mlip",
@@ -73,7 +75,7 @@ def imported_project(tmp_path, matrices=None, tm_ratio=None):
 
     handler = ConfigurationChatHandler(
         {
-            "state_path": str(root / "workflow_state/state.json"),
+            "state_path": str(root / settings["state_path"]),
             "config_session": session,
             "config_session_path": str(session_path),
         },

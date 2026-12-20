@@ -17,7 +17,7 @@ from phase_agent.science.structures.boundary_utils import (
     load_structure,
     normalize_H,
     normalize_fraction,
-    allowed_phases_at_x,
+    source_phases_at_x,
 )
 from phase_agent.science.structures.identify_branch import identify_branch_parameters
 
@@ -175,7 +175,7 @@ def _inherited_parameters(candidate, manager, references):
         or candidate["P"] != parent_branch["P"]
         or normalize_H(candidate["H"]) != normalize_H(parent_branch["H"])
         or list(candidate["T"]) != list(parent_branch["T"])
-        or candidate["P"] not in allowed_phases_at_x(manager.boundary["P"], candidate["x"])
+        or candidate["P"] not in source_phases_at_x(manager.boundary["P"], candidate["x"])
     ):
         raise ValueError("near_hull_child_branch_mismatch")
     parent = verify_parent_matches_branch(source, parent_branch, manager.boundary, references)

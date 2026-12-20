@@ -8,16 +8,8 @@ the successful subset, or prepare a retry for the failed task IDs only.
 from copy import deepcopy
 
 from phase_agent.evidence.dft_round_status import dft_recovery_rounds
-from phase_agent.evidence.task_failure_facts import task_failure_facts
+from phase_agent.evidence.task_failure_facts import retryable_tasks
 from phase_agent.tools.state.task_waiting import awaiting_task_result
-
-
-def _retryable_ids(state):
-    return {
-        row.get("task_id")
-        for row in (task_failure_facts(state).get("actionable_failures") or [])
-        if row.get("task_id")
-    }
 
 
 def _fact(*, kind, identity, stage, expected, successful, failed_ids, waiting_ids, scope=None):
@@ -49,7 +41,7 @@ def partial_recovery_facts(state):
     """Return verified current-model partial batches that need a human choice."""
 
     model = state.get("active_model_version")
-    retryable = _retryable_ids(state)
+    retryable = retryable_tasks(state).keys()
     facts = []
 
     dft_groups = {}

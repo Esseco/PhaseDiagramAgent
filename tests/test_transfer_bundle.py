@@ -36,6 +36,20 @@ def test_input_archive_keeps_inputs_and_portable_layout_only(tmp_path):
         assert json.loads(archive.read(MANIFEST))["kind"] == "inputs"
 
 
+def test_bundle_refuses_self_inclusion_and_outside_files_before_replacing(tmp_path):
+    root = tmp_path / "inputs"
+    root.mkdir()
+    archive = root / "inputs.zip"
+    archive.write_bytes(b"prior")
+    outside = tmp_path / "unrelated"
+    outside.write_bytes(b"outside")
+    with pytest.raises(ValueError, match="Archive cannot include itself"):
+        create_bundle(root, [archive], archive, kind="inputs")
+    with pytest.raises(ValueError):
+        create_bundle(root, [outside], archive, kind="inputs")
+    assert archive.read_bytes() == b"prior"
+
+
 def test_result_archive_is_scoped_and_preserves_resume_and_final_structure(tmp_path):
     root = tmp_path / "remote/results"
     task = root / "MC-1"

@@ -440,7 +440,10 @@ def test_default_collector_reuse_only_with_verified_scientific_evidence(
         assert len(loads) == 2
 
 
-def test_round_reuse_keeps_feedback_cycle_and_incomplete_assessment_rechecks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reusable", [False, True])
+def test_round_reuse_keeps_feedback_cycle_and_incomplete_assessment_rechecks(
+    monkeypatch, reusable
+):
     from phase_agent.tools.workflows.lifecycle_recovery import _assess_workflow_round
     from phase_agent.evidence import post_dft_assessment as module
 
@@ -454,9 +457,14 @@ def test_round_reuse_keeps_feedback_cycle_and_incomplete_assessment_rechecks(tmp
         "phase_agent.tools.workflows.lifecycle_recovery._save_runner_state",
         lambda *a, **k: calls.append("save"),
     )
+    def export(state, directory, *, check_reuse_only=False):
+        if check_reuse_only:
+            calls.append("check_reuse")
+            return reusable
+        calls.append("export")
+
     monkeypatch.setattr(
-        "phase_agent.analysis.feedback.export_dft_products.export_dft_products",
-        lambda *a: calls.append("export"),
+        "phase_agent.analysis.feedback.export_dft_products.export_dft_products", export
     )
     monkeypatch.setattr(
         "phase_agent.tools.workflows.refresh_dft_comparisons.refresh_dft_comparisons",
@@ -477,7 +485,10 @@ def test_round_reuse_keeps_feedback_cycle_and_incomplete_assessment_rechecks(tmp
         module, "post_dft_assessment", lambda *a: {"status": "evaluation_incomplete"}
     )
     _assess_workflow_round(frame)
-    assert calls == ["compare", "export", "cycle", "save"]
+    expected = ["compare", "check_reuse"]
+    if not reusable:
+        expected.append("export")
+    assert calls == [*expected, "cycle", "save"]
 
 
 def test_checkpoint_preserves_reuse_and_recovery_facts():

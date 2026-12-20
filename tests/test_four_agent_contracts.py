@@ -139,7 +139,7 @@ def test_ordering_export_and_import_are_minimal_and_checksummed(tmp_path, monkey
     from phase_agent.tools.workflows.run_tool_step import run_tool_step
     from phase_agent.tools.local.prepare_ordering_search import recover_ordering_results
     from phase_agent.tools.remote.export_ordering_result import export_ordering_result
-    from Process_AL_MC import run_ordering_search
+    from mlip_kit.layered_mc import run_ordering_search
 
     session, context, action, registry = fixture(tmp_path)
     class OrderingClient(SimulationModel):
@@ -176,7 +176,7 @@ def test_ordering_export_and_import_are_minimal_and_checksummed(tmp_path, monkey
 
     # Exercise repackaging independently of the backend's plan-reuse policy.
     monkeypatch.setattr(
-        "Process_AL_MC.prepare_ordering_search", lambda plan, directory: {"status": "reused"}
+        "mlip_kit.layered_mc.prepare_ordering_search", lambda plan, directory: {"status": "reused"}
     )
     reused = prepare_ordering_inputs(
         action=first["agent_proposal"]["raw_action"],

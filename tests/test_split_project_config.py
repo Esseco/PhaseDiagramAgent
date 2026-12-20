@@ -8,6 +8,7 @@ from phase_agent.configuration.session.project_config_json import (
 from phase_agent.configuration.session.load_editable_config_json import load_editable_config_json
 from phase_agent.configuration.session.split_project_config import (
     split_project_file,
+    run_config_path,
     read_document,
     editable_project_hash,
     write_document,
@@ -53,6 +54,30 @@ def test_agent_routes_policy_without_changing_initial_file(tmp_path):
     assert editable_project_hash(initial) != identity
     with pytest.raises(ValueError, match="其他编辑"):
         write_project_config_patch(initial, {"run.batch_size": 18}, expected_hash=identity)
+
+
+def test_history_direct_report_path_resolves_in_legacy_and_split_config(tmp_path):
+    source = tmp_path / "search_config.project.json"
+    create_project_config_json(source)
+    document = read_document(source)
+    document["config"]["history_dft"]["initial_batch"] = "reports/direct.json"
+    write_document(source, document)
+    defaults = default_layered_search_config()
+    expected = str(tmp_path / "reports" / "direct.json")
+    assert load_editable_config_json(source, defaults)["history_dft"]["initial_batch"] == expected
+    split_project_file(source)
+    assert load_editable_config_json(source, defaults)["history_dft"]["initial_batch"] == expected
+
+
+def test_full_legacy_draft_can_omit_history_direct_report(tmp_path):
+    from phase_agent.configuration.session.create_editable_config_json import FORMAT_ID
+
+    source = tmp_path / "draft.json"
+    baseline = default_layered_search_config()
+    prior = default_layered_search_config()
+    prior["history_dft"].pop("initial_batch")
+    write_document(source, {"_format": FORMAT_ID, "config": prior})
+    assert load_editable_config_json(source, baseline)["history_dft"]["initial_batch"] == ""
 
 
 def test_manual_run_edit_invalidates_review_and_initial_edit_is_separate(tmp_path):
@@ -174,13 +199,14 @@ def test_new_project_leaves_unknown_chemistry_and_hpc_model_for_user(tmp_path):
     from phase_agent.runtime.local_project_launcher import create_project
 
     target = create_project(tmp_path / "project", registry=tmp_path / "registry.json")
-    initial = target.parent / "parameters/search_config.project.json"
+    runtime = json.loads(target.read_text(encoding="utf-8"))
+    initial = target.parent / runtime["editable_config_draft_path"]
     doc = read_document(initial)
     assert doc["config"]["mlip"]["model_path"] is None
     assert doc["config"]["system"]["boundary"]["TM_ratio"] == {}
     assert doc["config"]["python_environments"]["local_python"] == "py1"
     assert doc["config"]["python_environments"]["remote_mlip"] is None
-    assert (initial.parent / "run_config.project.json").is_file()
+    assert run_config_path(initial, doc).is_file()
 
 
 def test_split_template_migration_keeps_saved_defaults_and_independent_edits(tmp_path):

@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from filelock import FileLock
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.persistence.ledger.phase_data_manager import _ledger_identity, refresh_if_changed
 from phase_agent.persistence.state.read_versions import read_identity
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json_if_version
@@ -18,6 +19,7 @@ def _saved_context(control, state, runtime_config_path):
         _load_json_object,
         _resolve_path,
         runtime_base_directory,
+        runtime_phase_references,
     )
     from phase_agent.tools.remote.integrity import file_checksum
 
@@ -45,17 +47,7 @@ def _saved_context(control, state, runtime_config_path):
     reference_digest = (
         file_checksum(reference_file) if reference_file and reference_file.is_file() else None
     )
-    references = (
-        _load_json_object(reference_file, "phase references")
-        if reference_digest
-        else (config.get("system") or {}).get("phase_references") or {}
-    )
-    if not isinstance(references, dict):
-        raise ValueError("refresh_repair_phase_references_invalid")
-    references = {
-        key: str(_resolve_path(value, base)) if isinstance(value, str) else value
-        for key, value in references.items()
-    }
+    references = runtime_phase_references(settings, config, base, reference_file)
     paths = [runtime, session_path]
     if reference_file and reference_file.is_file():
         paths.append(reference_file)
@@ -117,7 +109,7 @@ def repair(control, source_sha256, task_count, *, runtime_config_path=None):
             ledger_version = _ledger_identity(ledger)
         result = rebuild_refresh_handoff(
             state,
-            path.parent.parent,
+            workspace_root_from_state(path),
             source_sha256,
             task_count,
             manager,

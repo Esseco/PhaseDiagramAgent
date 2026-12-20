@@ -87,7 +87,11 @@ def test_approval_preview_shows_paths_for_relax_mc_dft_and_finetuning(tmp_path):
         text = "\n".join(planned_handoff_lines({"raw_action": action}, state, state_path))
         assert str(upload) in text
         assert str(returned) in text
-        assert "sbatch submit_all.sh" in text
+        if action["tool"] == "select_dft_candidates":
+            assert "逐批确认范围和预算" in text
+            assert "sbatch" not in text
+        else:
+            assert "sbatch submit_all.sh" in text
         assert "不提交超算" in text
 
 

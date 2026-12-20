@@ -5,7 +5,7 @@ from math import isfinite
 
 from phase_agent.science.structures.boundary_utils import (
     allowed_phases,
-    allowed_phases_at_x,
+    source_phases_at_x,
     allowed_supercells,
     det_H,
     load_structure,
@@ -51,7 +51,7 @@ def generation_framework_costs(manager, phase_references, config, state):
                 float(Fraction(2 * n, oxygen * size))
                 for n in range(sodium * size + 1)
                 if Fraction(2 * n, oxygen * size) <= 1
-                and phase in allowed_phases_at_x(boundary["P"], Fraction(2 * n, oxygen * size))
+                and phase in source_phases_at_x(boundary["P"], Fraction(2 * n, oxygen * size))
             ]
             if not xs:
                 continue

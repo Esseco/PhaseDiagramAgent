@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 INITIAL_ROOTS = {
+    "history_dft",
+    "mp_competing_phases",
     "python_environments",
     "system",
     "mlip",
@@ -181,7 +183,7 @@ def normalized_patch_value(dotted_path, value, source):
         return str(path if path.is_absolute() else (Path(source).parent / path).resolve())
 
     if (
-        dotted_path in {"remote_training_validation.data_path", "remote_training_job_template"}
+        dotted_path in {"remote_training_validation.data_path", "remote_training_job_template", "history_dft.manifest", "history_dft.initial_batch", "history_dft.features.model_path", "history_dft.features.cache_dir"}
         and expected
     ):
         expected = local_path(expected)

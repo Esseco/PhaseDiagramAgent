@@ -14,8 +14,10 @@ def test_relax_uses_selected_path_and_gga_none(tmp_path):
         directory.mkdir()
         (directory / "workflow.py").write_text("pass")
         (directory / "workflow.json").write_text("{}")
+        (directory / "submit_gpu.sh").write_bytes(b"#!/bin/bash\n#SBATCH --mem=12G\n")
     output = prepare_pycode_relax({"stage": "dft_relax", "structure_path": str(source),
         "work_directory": str(target)}, manager=SimpleNamespace(data={}), generator=generator)
+    assert (target / "submit_gpu.sh").read_bytes() == b"#!/bin/bash\n#SBATCH --mem=12G\n"
     assert received["calculation"] == "relax"
     assert received["incar_settings"]["relax"]["GGA"] is None
     settings = received["incar_settings"]["relax"]
@@ -102,3 +104,35 @@ def test_relax_nelm_default_and_explicit_override():
     assert layered_oxide_incar({}, static=False)["NELM"] == 200
     assert layered_oxide_incar({"NELM": 180}, static=False)["NELM"] == 180
     assert layered_oxide_incar({"NELM": 180}, static=True)["NELM"] == 180
+
+
+@pytest.mark.parametrize("repeat", [1, 3])
+@pytest.mark.parametrize("stage", ["relax", "static"])
+def test_sampling_inputs_use_mp_mesh_density_and_scaled_ediff(tmp_path, repeat, stage):
+    import json
+
+    from pymatgen.core import Lattice, Structure
+    from pymatgen.io.vasp.sets import MPRelaxSet, MPStaticSet
+    from phase_agent.science.dft.incar_policy import mp_sampling_parameters
+
+    source = tmp_path / "selected.vasp"
+    structure = Structure(Lattice.cubic(4), ["Na", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    structure.make_supercell([repeat, 1, 1])
+    structure.to(filename=source, fmt="poscar")
+    target = tmp_path / "task"
+    input_set = MPStaticSet(structure) if stage == "static" else MPRelaxSet(structure)
+    prepare_pycode_relax(
+        {
+            "stage": "dft_single_point" if stage == "static" else "dft_relax",
+            "structure_path": str(source),
+            "work_directory": str(target),
+            "parameters": mp_sampling_parameters({}),
+        },
+        manager=SimpleNamespace(data={}),
+    )
+    config = json.loads((target / "workflow.json").read_text(encoding="utf-8"))
+    settings = config["incar_settings"][stage]
+    assert settings["EDIFF"] == pytest.approx(input_set.incar["EDIFF"])
+    density = input_set.reciprocal_density if stage == "static" else 64
+    assert config["kpoints_settings"][stage] == {"reciprocal_density": density}
+    assert "EDIFF_PER_ATOM" not in settings

@@ -94,25 +94,30 @@ def test_codex_proposal_rejects_digest_mismatch_before_run():
     assert called == []
 
 
-def test_codex_scientific_proposal_adds_required_round_budget_review():
-    seen = []
+def test_codex_scientific_proposal_adds_required_round_budget_review(tmp_path):
+    from unittest.mock import Mock
 
-    def run(*args):
-        action = control_handler.workflow_kwargs["agent_client"]({})
-        seen.append(action)
-        return {"status": "awaiting_approval", "record_id": "p1"}
+    from phase_agent.runtime.codex.context import build_codex_rule_audit
 
-    control_handler = SimpleNamespace(
-        state_path=Path(TemporaryDirectory().name) / "state.json",
-        workflow_kwargs={},
-        lock=__import__("threading").RLock(),
-        _run=run,
+    run = Mock(side_effect=AssertionError("No Simulation plan, no dispatch"))
+    control = LocalAgentControl(
+        SimpleNamespace(
+            state_path=tmp_path / "state.json",
+            workflow_kwargs={},
+            lock=__import__("threading").RLock(),
+            _run=run,
+        )
     )
-    control = LocalAgentControl(control_handler)
     snapshot = _snapshot()
     snapshot["allowed_tools"] = ["select_dft_candidates"]
     snapshot["decision_context"] = {"round_budget_evidence": {"required": True}}
-    with patch("phase_agent.runtime.codex.context.build_codex_context", return_value=snapshot):
+    with (
+        patch("phase_agent.runtime.codex.context.build_codex_context", return_value=snapshot),
+        patch(
+            "phase_agent.runtime.codex.context.build_codex_rule_audit", wraps=build_codex_rule_audit
+        ) as audit,
+        pytest.raises(ValueError, match="codex_simulation_plan_required"),
+    ):
         control.propose_codex(
             {
                 "tool": "select_dft_candidates",
@@ -123,7 +128,8 @@ def test_codex_scientific_proposal_adds_required_round_budget_review():
             context_digest="D1",
         )
 
-    review = seen[0]["round_budget_review"]
+    run.assert_not_called()
+    review = audit.call_args.args[0]["round_budget_review"]
     assert review["choice"] == "supplement_dft"
     assert {row["path"] for row in review["alternatives"]} == {
         "supplement_dft",

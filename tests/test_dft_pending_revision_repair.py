@@ -40,7 +40,7 @@ def revised(ids, key="human-revision"):
     }
 
 
-def run_revision(monkeypatch, responses, tmp_path):
+def run_revision(monkeypatch, responses, tmp_path, *, ambiguous_sampling=False):
     import phase_agent.tools.workflows.tool_proposal_revision as module
 
     monkeypatch.setattr(module, "update_state_snapshot", lambda state, **kwargs: deepcopy(state))
@@ -77,6 +77,13 @@ def run_revision(monkeypatch, responses, tmp_path):
     from tests.dft_plot_fixture import add_dft_plot_evidence
 
     add_dft_plot_evidence(current, tmp_path)
+    if ambiguous_sampling:
+        from tests.test_remote_dft_sampling import _sample
+
+        current["remote_dft_sampling"] = {
+            key: {**_sample(key), "hull_version": current["phase_diagrams"]["mlip"]["version"]}
+            for key in ("f", "a")
+        }
     before = deepcopy(current)
     revision_client = Mock(side_effect=responses)
     from tests.test_role_permissions_and_research_plan import SimulationModel
@@ -126,6 +133,14 @@ def run_revision(monkeypatch, responses, tmp_path):
     handler.assert_not_called()
     assert result["state"]["tasks"] == before["tasks"]
     return result, before, revision_client
+
+
+def test_ambiguous_sampling_preserves_pending_proposal_without_a_model_call(monkeypatch, tmp_path):
+    result, before, client = run_revision(monkeypatch, [], tmp_path, ambiguous_sampling=True)
+    assert result["status"] == "rejected"
+    assert "ambiguous_post_mc_dft_sampling" in result["reason"]
+    assert result["state"] == before
+    client.assert_not_called()
 
 
 def test_missing_audit_candidate_is_revised_once_by_fake_agent(monkeypatch, tmp_path):

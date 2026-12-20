@@ -270,30 +270,17 @@ def _initialize_tool_step(
 
 
 def _refresh_graph_gate(frame):
-    current = frame["current"]
-    mode = frame["mode"]
-    config = frame["config"]
-    explicit_mode = frame["explicit_mode"]
-    session = frame["session"]
-    registry = frame["registry"]
-    agent_client = frame["agent_client"]
-    context = frame["context"]
-    execute = frame["execute"]
-    invocation_id = frame["invocation_id"]
-    human_feedback = frame["human_feedback"]
-    replay_record = frame["replay_record"]
     from phase_agent.tools.workflows.model_refresh_gate import run_model_refresh_gate
 
-    direct_scope = getattr(agent_client, "_explicit_direct_scope", None)
-    gate_context = {**(context or {}), "explicit_direct_scope": direct_scope}
+    direct_scope = getattr(frame["agent_client"], "_explicit_direct_scope", None)
     refresh_result = run_model_refresh_gate(
-        current,
-        session,
-        registry=registry,
-        context=gate_context,
-        human_feedback=human_feedback,
-        mode=mode,
-        pending_key=invocation_id or "__single_interactive_action__",
+        frame["current"],
+        frame["session"],
+        registry=frame["registry"],
+        context={**(frame["context"] or {}), "explicit_direct_scope": direct_scope},
+        human_feedback=frame["human_feedback"],
+        mode=frame["mode"],
+        pending_key=frame["invocation_id"] or "__single_interactive_action__",
     )
     if refresh_result is not None:
         return refresh_result
@@ -301,15 +288,15 @@ def _refresh_graph_gate(frame):
 
 
 def _prepare_tool_proposal(frame):
+    if (frame.get("context") or {}).get("unified_dialogue"):
+        from phase_agent.tools.workflows.react_proposal import prepare_react_proposal
+
+        return prepare_react_proposal(frame)
     from phase_agent.tools.workflows.mc_coverage_choice import resolve
 
     resolved = resolve(frame)
     if resolved is not None:
         return resolved
-    if (frame.get("context") or {}).get("unified_dialogue"):
-        from phase_agent.tools.workflows.react_proposal import prepare_react_proposal
-
-        return prepare_react_proposal(frame)
     current = frame["current"]
     mode = frame["mode"]
     config = frame["config"]
@@ -359,18 +346,14 @@ def _prepare_tool_proposal(frame):
         current["pending_execution_policies"].pop(pending_key, None)
         stored = None
         human_feedback = None
-    from phase_agent.tools.state.training_pending_validation import training_pending_validation
+    from phase_agent.tools.state.training_pending_validation import model_update_error
 
-    if (
-        stored
-        and training_pending_validation(current)
-        and (previous.get("tool") or previous.get("action_type")) == "update_mlip"
-    ):
+    if stored and not rejecting and (error := model_update_error(previous, current)):
         current.setdefault("superseded_training_proposals", []).append(
             {
                 "record_id": pending_key,
                 "record": deepcopy(stored),
-                "reason": "Training already recovered; duplicate proposal blocked.",
+                "reason": error,
             }
         )
         current["pending_execution_policies"].pop(pending_key, None)
@@ -714,6 +697,11 @@ def _prepare_tool_proposal(frame):
         ):
             return pairing_block
 
+    if mode == "interactive" and not stored:
+        from phase_agent.tools.workflows.react_proposal import review_blocker
+
+        if blocked := review_blocker(frame, current, proposal, before_simulation=True):
+            return blocked
     if mode == "interactive" and proposal.get("recommended_action") == "select_dft_candidates":
         from phase_agent.tools.workflows.dft_template_review import gate_template
 
@@ -827,10 +815,14 @@ def _approval_graph_node(frame):
     from phase_agent.agents.strategic.human_review import policy_auto_approved, review_reasons
 
     effective_config = (frame.get("context") or {}).get("effective_config") or frame["config"]
-    automatic = (
+    can_resume = (
         mode == "interactive"
+        and not (frame.get("context") or {}).get("proposal_only")
         and not stored
         and human_feedback is None
+    )
+    automatic = (
+        can_resume
         and policy_auto_approved(
             proposal["raw_action"],
             frame["config"],
@@ -847,14 +839,9 @@ def _approval_graph_node(frame):
         previously_approved_recovery_action,
     )
 
-    inherited_recovery = (
-        mode == "interactive"
-        and not stored
-        and human_feedback is None
-        and (
-            previously_approved_direct(current, proposal["raw_action"])
-            or previously_approved_recovery_action(current, proposal["raw_action"])
-        )
+    inherited_recovery = can_resume and (
+        previously_approved_direct(current, proposal["raw_action"])
+        or previously_approved_recovery_action(current, proposal["raw_action"])
     )
     policy = apply_execution_policy(
         proposal,
@@ -991,14 +978,18 @@ def _simulation_plan_node(frame):
             frame.get("mode") == "interactive"
             and getattr(frame.get("agent_client"), "supports_strategic_review", False) is True
         ):
-            from phase_agent.agents.strategic.human_review import direction_review, review_reasons
+            from phase_agent.agents.strategic.human_review import (
+                direction_review, fixed_input_review, review_reasons,
+            )
 
             reasons = review_reasons(
                 proposal["raw_action"],
                 frame["config"],
                 estimated_cost=(proposal.get("estimated_cost") or {}).get("estimated_total_cost"),
             )
-            if reasons:
+            if reasons and not fixed_input_review(
+                proposal["raw_action"], frame["session"]["confirmed_snapshot"]
+            ):
                 proposal["strategic_review"] = {
                     **direction_review(proposal["raw_action"]),
                     "reasons": reasons,
@@ -1044,6 +1035,7 @@ def _validation_graph_node(frame):
     if (
         not validation["valid"]
         and mode != "interactive"
+        and getattr(frame.get("agent_client"), "_decision_source", None) != "codex"
         and (config.get("agent") or {}).get("rule_fallback", True)
     ):
         allowed = list((config.get("agent") or {}).get("allowed_tools") or [])
@@ -1052,8 +1044,7 @@ def _validation_graph_node(frame):
         validation = validate_tool_action(action, current, session, registry)
         action = validation.pop("canonical_action", action)
 
-    from phase_agent.tools.state.approved_direction import direction_action_errors
-
+    from phase_agent.tools.workflows.react_proposal import check_execution_conditions
     from phase_agent.policies.workflow_policy import needs_human
 
     effective = (frame.get("context") or {}).get("effective_config") or config
@@ -1066,25 +1057,10 @@ def _validation_graph_node(frame):
     ):
         validation["valid"] = False
         validation.setdefault("errors", []).append("strategic_human_review_required")
-    if action.get("_training_handoff_authorization"):
-        from phase_agent.policies.training_handoff_scope import proposed_scope
-
-        if action["_training_handoff_authorization"] != proposed_scope(action, effective):
-            validation["valid"] = False
-            validation["errors"].append("training_handoff_scope_changed")
-    from phase_agent.configuration.schema.python_environments import dft_environment_error
-
-    environment_error = dft_environment_error(action, effective)
-    if environment_error:
-        validation["valid"] = False
-        validation.setdefault("errors", []).append(environment_error)
+    check_execution_conditions(validation, action, current, effective)
     if needs_human(action, effective) and mode not in {"interactive", "dry_run"}:
         validation["errors"].append("sensitive_action_requires_human_approval")
         validation["valid"] = False
-    direction_errors = direction_action_errors(action, current)
-    if direction_errors:
-        validation["valid"] = False
-        validation.setdefault("errors", []).extend(direction_errors)
     should_execute = policy["execute"] if explicit_mode else bool(execute)
     ready, status = False, "planned_only"
     if not validation["valid"]:
@@ -1142,6 +1118,13 @@ def _dispatch_graph_node(frame):
             "approval_record_id": record_id,
             "config_version": validation["config_version"],
             "execution_mode": mode,
+            "activation_approval_comment": (
+                policy["human_feedback"].get("comment")
+                if mode == "interactive"
+                and action.get("operation") == "activate_mlip_candidate"
+                and (policy.get("human_feedback") or {}).get("decision") == "approve"
+                else None
+            ),
             "human_approved_mc_full_plan": (
                 mode == "interactive"
                 and (policy.get("human_feedback") or {}).get("decision") == "approve"

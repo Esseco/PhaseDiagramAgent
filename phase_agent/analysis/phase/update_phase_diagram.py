@@ -208,6 +208,13 @@ def update_phase_diagram(
                         raise ValueError("DFT quality/spin standard not passed")
                 if item.get("energy_unit") != "eV":
                     raise ValueError("相图记录 energy_unit 必须为 'eV'")
+                if phase_rule and not item.get("source_phase"):
+                    task = tasks.get(item.get("source_task_id")) or {}
+                    branch_id = item.get("branch_id") or task.get("branch_id")
+                    branch = ((output_state or {}).get("branches") or {}).get(branch_id) or {}
+                    source = branch.get("P") or task.get("source_phase")
+                    if source:
+                        item = {**item, "source_phase": source}
                 if outside_phase_boundary(item, phase_rule):
                     raise ValueError("phase_outside_composition_boundary")
                 composition = Composition(item["composition"])
@@ -222,18 +229,19 @@ def update_phase_diagram(
                 )
             except (KeyError, TypeError, ValueError) as error:
                 rejected.append({"record_id": item.get("record_id"), "reason": str(error)})
-        if method == "mlip" and latest_mode:
-            latest_normalized.extend(normalized)
-            if latest_only:
-                continue
         if method == "mlip":
             from phase_agent.persistence.ledger.mc_energy_repair import (
                 superseded_mc_energy_record_ids,
             )
 
+            # Filter only verified replacements before both hulls and the read-only preview.
             superseded = superseded_mc_energy_record_ids(normalized, tasks.values())
             if superseded:
                 normalized = [row for row in normalized if row.get("record_id") not in superseded]
+            if latest_mode:
+                latest_normalized.extend(normalized)
+                if latest_only:
+                    continue
         snapshot = _build_snapshot(
             method,
             normalized,
@@ -559,6 +567,14 @@ def _build_snapshot(method, records, rejected, basis, parent, *, phase_rule=None
     }
     if phase_rule is not None:
         snapshot["phase_boundary_rule"] = phase_rule
+    from phase_agent.analysis.phase.phase_boundary import o1_only_endpoint
+
+    if method == "mlip" and o1_only_endpoint(phase_rule) and not any(
+        not float(r["composition"].get("Na", 0)) and (r.get("source_phase") or r.get("phase")) == "O1"
+        for r in records
+    ):
+        snapshot.update({"status": "unknown", "reason": "missing_na0_o1_endpoint"})
+        return snapshot
     if not records:
         snapshot.update({"status": "unknown", "reason": "no_identified_energy_records"})
         return snapshot

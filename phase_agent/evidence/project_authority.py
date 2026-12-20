@@ -3,6 +3,7 @@
 from copy import deepcopy
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.step_runner.file_protocol import content_id
 from phase_agent.evidence.model_epoch import model_epoch
 from phase_agent.runtime.pending_plan_state import visible_pending
@@ -51,12 +52,12 @@ def current_project(state, session=None, *, state_path=None):
     config = confirmed_configuration(state, session)
     snapshot = session.get("confirmed_snapshot") or {}
     version = state.get("confirmed_config_version") or snapshot.get("config_version")
-    root = (config.get("storage") or {}).get("workspace_root")
+    root = (state.get("workspace_layout") or {}).get("workspace_root") or (
+        config.get("storage") or {}
+    ).get("workspace_root")
     if state_path is not None:
-        # workflow_state can be a junction to diagrams/<name>/workflow_state.
-        # Its lexical project path remains the workspace identity shown to users.
-        path = Path(state_path).absolute()
-        root = str(path.parent.parent if path.parent.name == "workflow_state" else path.parent)
+        # State directories can be junctions. Preserve the lexical workspace path.
+        root = str(workspace_root_from_state(state_path))
     initial = (config.get("calculation") or {}).get("mlip_version")
     active = deepcopy(state.get("active_model") or {})
     active_version = state.get("active_model_version") or active.get("version")

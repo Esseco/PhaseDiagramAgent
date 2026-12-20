@@ -2,15 +2,27 @@
 
 本入口实现方案 A：当前 Codex 是 Strategic Agent，Codex 原生子 Agent 提供探索、可靠性意见及 Simulation 执行计划/诊断。MCP 负责提供任务和核对意见，不负责创建原生子 Agent，不调用项目配置的 DeepSeek。原有 LangGraph 主图继续负责科学动作的校验、审批、执行、收据和恢复。
 
+## 项目 Codex 接手已有 run
+
+打开目标运行目录下的 `agent_runtime.json`。如果曾在对话中选择“新建”，使用当时返回的独立运行目录。项目根配置仍指向原来的运行。核对配置版本、当前模型、待审动作和回执后再继续。
+
+- 本地离线接手可复用一个 [`CodexOffline`](../../phase_agent/runtime/codex/offline.py) 实例。先用 `pending()` 读原审批单，用 `context()` 核对科学依据。有待审单时，`advance_round()` 停在审批处。没有待审单时，这个调用可能推进流程。
+- 同意一项动作前核对原单的 `plan_id`、`state_version` 和 `proposal_hash`。摘要失配就重读，遇到 `already_processed` 查原记录。提交状态不明时先核对回执。每批 DFT 提交仍需单独确认。
+- 独立运行共用原项目的母结构输入。确认母结构相对路径时，从来源运行配置所在的项目目录解析。台账、审批和结果写入目标运行目录。
+
+[接手与交还的合成回归](../../tests/test_codex_agent_handoff.py)
+
 ## 连接与使用
 
-仍使用仓库的 codex-mcp.cmd。客户端启动命令的参数为：
+客户端通过仓库里的 `codex-mcp.cmd` 启动服务。例如在 PowerShell 中可使用以下参数。
 
 ~~~powershell
 & 'E:\jupyter notebook\1-AL_for_PhaseDiagram\Process_PhaseDiagram\codex-mcp.cmd' --repo-root 'E:\jupyter notebook\1-AL_for_PhaseDiagram\Process_PhaseDiagram' --project-root 'E:\0-PhaseDiagram'
 ~~~
 
-stdio 命令由 MCP 客户端拉起；单独运行终端进程不会自动连接对话。选择项目后向 Codex 说：
+命令行默认使用 `--tool-view standard`，列出项目状态、证据、团队协作、审批、回收、绘图和记忆入口。需要专项修复、旧接口或维护工具时，在同一启动命令后加 `--tool-view all`。视图只影响工具列表，已知工具的直接调用仍需通过原权限检查。只读和分析模式各自保留专用列表。Python 直接构造 `CodexMcpServer` 时默认兼容完整列表。
+
+由 MCP 客户端拉起 stdio 服务，单独启动终端进程不会自动连接对话。选择项目后，可以向 Codex 说明协作边界。
 
 > 以四 Agent 方式接管这个项目。你担任Strategic，按需调用探索、可靠性子 Agent，并将计算草案交给 Simulation 子 Agent 规划。先读取当前讨论和项目记忆；新方案先给我看方向和取舍，允许我补充约束，接受方向后再生成独立待审批方案。现在只讨论，不执行计算。
 
@@ -30,10 +42,13 @@ Codex 在提出科学方向前读取当前项目配置、`region_sampling_policy
 
 ## 一次决策
 
-1. 有已回传结果时，先 `phase_recover` 完成原流程回收及训练交接，再 `phase_context` 读取事实、合法动作与 codex_team_workflow；用 `phase_team_read` 恢复已有讨论。尚无讨论时用 phase_team_start(question, consult) 开始，consult 可以为两个专家、一个专家或空列表，由 Strategic按实际需要选择。已返回的训练结果缺少正式交接时，start 返回 `training_recovery_required`，不创建讨论或浪费专家调用。回收不包含模型激活、项目模型咨询或作业提交；只读和 analysis-only 连接不提供该能力。
-2. 返回 requests 中每个角色的完整任务、同一 snapshot_id、记忆与 JSON 契约。Strategic把请求交给对应原生子 Agent。专家只返回意见，不执行项目操作。两位专家可并行。
-3. Strategic用 phase_team_advise(team_id, revision, advice) 登记意见。角色、证据、允许的候选动作和事实身份均被检查，重复相同意见幂等；不同内容需要修订讨论。
-4. Strategic比较意见并作出取舍，用 phase_team_draft 保存一个 action、rationale 和实际采用的 memory_ids。缺少必要专家时，draft 返回 missing_roles、原因和对应 requests，不保存可执行草案；先登记真实意见再提交草案。新探索需要 Exploration，DFT选点/训练/可靠性需要 Reliability，收敛或结构化跨领域路线需要两者；未知动作保守要求两者。按明确已登记待办清单准备 DFT 输入可由程序完成 Simulation 预检，记录 _simulation_program，不返回模型任务；参数、版本或任务状态不满足固定协议时阻断或保守处理。其他计算动作进入 planning_simulation，返回 requests.simulation。将该请求交给原生 Simulation 子 Agent，用 phase_team_simulate(team_id, revision, plan) 登记输出，再根据确认配置进入 awaiting_human_input 或 ready_to_propose。只读检查/暂停可直接审阅。也可在 draft 时传 simulation_plan；不会创建科学待审方案。
+1. 要求回收并继续时，调用一次 `phase_recover(advance=true)`。每次最多推进一个科学动作。仅观察回传时省略 `advance`。已有审批直接展示，已有讨论用 `phase_team_read` 读取。需要科学复核时用 `phase_context` 查事实、可用动作和 `codex_team_workflow`。若返回 `training_recovery_required`，先补全训练交接。回收不授予提交或切换模型的权限。
+2. 新讨论用 `phase_team_start`。已知动作时设置 `target_tool`，省略 `consult` 让程序按需选择角色。用户明确指定范围时设置 `human_directed=true`。首轮覆盖与采样规模、跨阶段取舍和收敛判断要求 Exploration 与 Reliability 独立评估同一 `snapshot_id`。前者查覆盖，后者查排序与模型风险。只传各自的 `requests.<role>`，不转发另一方的首轮意见。
+3. Strategic 用 phase_team_advise(team_id, revision, advice) 登记意见。检查 remaining_roles，遇到 handoff_roles 补请尚未回答的专家，同一角色不重复发起。重复登记相同意见有效，修改已登记的意见需按修订或定向澄清流程处理。Strategic 直接评估取舍，说明关键证据、为何暂缓另一项和什么结果会改变决定。
+4. Strategic 用 `phase_team_draft` 保存一个动作、理由及实际使用的 `memory_ids`。缺少必要意见时按 `missing_roles` 和 `requests` 补齐，空的 `consult` 不会免除已知风险审查。固定协议由程序检查并记录 `_simulation_program`。需要执行规划时，将 `requests.simulation` 交给 Simulation，再用 `phase_team_simulate` 登记计划。
+
+   用户已指定范围、配置已确认且预检通过时，固定 DFT 输入、指定分支 Relax、冻结的 Relax+MC 打包及指定单个合格候选的激活可直接进入执行审批。已有匹配的模型审阅时复用原 `plan_id`。收到 `awaiting_approval` 后展示原方案，不再发起方向反馈或第二次提案。仅讨论用 `single_review=false`。范围变更、成本超限、明确复核要求或新科学判断仍保留方向审阅。
+
 5. awaiting_human_input 时向用户说明动作、理由、路线与风险，等待明确意见，不能自行接受自己的方向。只有已确认 workflow.auto_approved_operations 明确允许且没有重大/高成本/敏感风险的动作，程序才可标注 policy_authorized 并进入 ready_to_propose；Codex 不自行增加授权。
 6. phase_team_feedback 仅转达用户明确意见：
    - revise：加入本次指导，递增 revision，清除旧意见与草案，用新快照重新咨询。附带新条件的“同意”应按 revise 处理。
@@ -49,7 +64,7 @@ Codex 在提出科学方向前读取当前项目配置、`region_sampling_policy
 - 完成回收和训练交接后才固定专家事实快照。两位专家可并行；回收期间不提前发出即将失效的咨询。事实真正变化仍须 revise 和重新核对，不能为加速关闭绑定检查。
 - 每次加锁团队操作只构建一份新上下文，校验与响应复用它；下一次操作重新读取校验，未增加跨调用的缓存或放宽配置、模型、记忆失效规则。
 - MCP stdin/stdout 均为 UTF-8。人工离线交接 JSON 使用 `Path(...).read_text(encoding="utf-8")`，或在输出时用 `ensure_ascii=True`；避免把中文 JSON 通过采用 GBK 解码的临时管道传入。交接文件登记后删除；不要把整个项目状态复制给专家。
-- 候选切换草案缺少 `user_approval_reason` 时，适配器只从当前 revision 的真实 `human_accept` 反馈绑定原因，不从“继续”、旧 revision 或程序自动策略生成。该绑定不改变科学目标，不授予执行权；原独立执行审批和 Simulation 意图校验仍保留。
+- 候选激活只使用当前修订的真实接受反馈或执行审批时的明确意见。单次审阅不伪造 `human_accept`。训练文件、评估报告、候选版本或在途任务发生变化时，先核对证据。批准激活不包含刷新文件或提交计算。
 
 Strategic 可在 action 中附 research_plan 与 human_review_request；前者只有 active_step 对应本次动作，后续步骤没有执行权。严重冲突与重大决策必须说明审核理由；权限矩阵和确认策略可从 phase_context.decision_context 读取。
 
@@ -68,9 +83,11 @@ Strategic和专家共享这些信息。草案中的 memory_ids 必须确实存�
 
 ## 恢复与旧入口
 
+常规回传用 `phase_recover`。历史控制器失败且已登记分批结果时，按[分批外部执行验收](../maintenance/external-execution.md)区分探索验收、FT 标签继承和正式刷新。DFT 重算另见[失败 DFT 的补算审阅](dft.md#失败-dft-的补算审阅)。
+
 讨论只在 workflow_state/codex_team.json 和 codex_teams/<team_id>.json 保存咨询与人机交互；科学事实仍在原 state/ledger 和检查点。每个项目独立；讨论恢复无需重跑专家。事实、配置、模型或已审核记忆变化后，旧讨论会标记 stale，必须 revise 并重新咨询。
 
-人工修改使用 revision 检查，旧子 Agent 迟到的回复不能混入新讨论。草案接受后不得换 action；活跃讨论期间直接 phase_propose 也不能绕过人工介入。前置校验拒绝可以修订；实际进入工作流前记录 submitting。明确零执行的校验拒绝也允许修订；其他响应不确定时阻止重试，先核对 phase_pending 与原有回执。仅当原动作记录与冻结草案精确匹配时，才能登记已提交并开始后续讨论；不得删除讨论或收据绕过保护。已有待审批科学方案时先处理它，不另起讨论覆盖。
+人工修订会改变 `revision`，原专家回复不能用于新的事实版本。已接受的草案在派发前记录 `submitting`。遇到 `submission_uncertain` 先查 `phase_pending`、原检查点与执行回执。不得绕过活跃讨论、删除收据或覆盖待审方案。
 
 未启用讨论的历史 Codex 调用保留原接口；项目模型的新四 Agent LangGraph 路径增加按风险触发的持久方向审阅及 Simulation 计划；旧冻结方案保留历史契约；普通 callable 的提案接口保留，但新的科学选择同样不得绕过必要专家，能力不足会明确阻断。只有显式项目接管的科学决策使用本原生流程，源码开发任务不自动触发科研 Agent。
 
@@ -110,9 +127,9 @@ Strategic和专家共享这些信息。草案中的 memory_ids 必须确实存�
 
 
 ## 提案校验失败的零执行核销
-`phase_team_reconcile(team_id, revision, checkpoint_id, request_id, checkpoint_sha256, evidence_note)` 只处理原流程预算提案校验失败导致的 `submission_uncertain`。程序核对本项目最新根检查点的SHA256、终态、请求身份、精确失败原因及唯一校验失败事件，并拒绝已有科学记录或任何执行收据。成功仅将讨论标为 `validation_rejected`，保留原证据，之后必须 revise；不会重放、批准或执行。未知、非终态、实际执行失败或不匹配的检查点继续阻塞。旧调用缺少派发请求ID时仍要求最新检查点、原失败原因与缺失预算契约三者吻合。预算说明现在在所有Codex动作派发前校验，减少进入主流程后才拒绝的情况。
+新派发把请求身份和冻结动作绑定到 `proposal_rejection`。在项目锁内核对最新终态检查点，只有唯一拒绝事件、零执行步、没有提交且没有执行回执时，讨论才会进入 `validation_rejected`。退回保留审计证据，不增加科学任务或替换原科学快照。错误文案不能证明未执行。
 
-本次针对核销、身份/摘要/终态/执行事件/执行收据拒绝以及原生团队的合成回归35项通过；没有重启真实服务。
+证据不完整、执行已经开始或请求身份不符时保留 `submission_uncertain`，禁止自动重试。维护视图中的 `phase_team_reconcile(team_id, revision, checkpoint_id, request_id, checkpoint_sha256, evidence_note)` 用于人工核对。旧记录沿用原证据规则。核对通过后只能修订，不能自动批准或执行。
 
 ## 采样规模偏好
 
@@ -125,11 +142,18 @@ Codex 接管的离线和 MCP 运行时禁止调用项目模型；已有方案的
 
 ## 上下文投影与响应读取
 
-普通专家和原生专家复用 evidence.snapshot.role_context。原始 state/ledger 仍是唯一事实权威；snapshot_id 在角色投影前计算，角色视图不创建独立记忆或事实版本。共同身份、事实/模型/配置版本、用户限制、预算、审批、审核记忆和跨阶段风险保留；完整候选指标不按行数或字符数截断。context_projection 记录角色关注字段、严格相等的重复字段去向、略去的其他角色协议和操作契约。不同值或不同 JSON 类型不合并，未知已传入字段保留。
+普通专家和原生专家复用 `evidence.snapshot.role_context`。先绑定事实、模型、配置和用户目标，再投影各自的上下文。候选指标、预算、审批、已审核记忆、跨阶段风险和相互冲突的来源共同保留。Strategic 可查完整事实。
+
+| 角色 | 优先使用的明细 |
+|---|---|
+| Exploration | 可用分支、候选分支、近期分配、已有分支表。没有覆盖矩阵时，已有分支表也保留给 Reliability |
+| Reliability | DFT 候选成本、数据记录、训练排除清单。只使用当前请求实际提供的明细 |
+
+`context_projection.omitted_detail_counts` 标出交给对方的表和行数。缺失明细表示未读取，不代表没有风险或任务已经完成。来源值或类型不一致时保留双方证据。较大的原生证据若标为 `deferred_evidence_v1`，按原快照用 `phase_team_evidence` 分页读取。
 
 原生咨询从当前 state 复用 build_decision_context 补齐摘要中没有的证据；读取前后校验强 state/control 身份，变化则拒绝本次读取。控制层从当前台账得到的 branch_pool_facts 继续优先。该读取不运行项目模型，但比原摘要读取增加本地解析、派生事实及校验开销；没有新增跨调用事实缓存。
 
-有待办请求时，默认顶层 snapshot 只含身份、snapshot_id 和引用键；每个 requests.<role> 自带完整角色任务、事实、限制与契约，可直接独立交给子 Agent。原生任务包复用现有无损表格编码，所有行、列、公共值、字典和分组索引都在该请求内，evidence_encoding 说明解读方法；不依赖子 Agent 无法读取的外部路径。程序需要原始行时使用 models.transport_tables.expand_evidence_tables。
+有待办请求时，默认顶层 snapshot 只含身份、snapshot_id 和引用键。每个 requests.<role> 自带角色任务、事实视图、限制与契约，可独立交给对应子 Agent。原生任务包复用无损表格编码，evidence_encoding 说明解读方法。包内编码的表可用 models.transport_tables.expand_evidence_tables 还原，需分页的证据按上述索引单独取回。
 
 phase_team_read 新增可选参数：request_role="strategic" 返回完整当前战略事实且不重复返回专家任务；指定 exploration/reliability/simulation 只返回该角色当前仍待办的任务。没有待办任务时，默认响应也包含完整当前战略事实。请求角色已完成时不会制造新任务。include_history=true 返回全部持久事件；默认仅显示当前 revision 的事件元数据，略去与 advice/草案重复的意见和计划正文。event_count 是持久事件总数。磁盘中的历史、旧草案和审批记录不因响应裁剪而删除。
 
@@ -144,15 +168,13 @@ phase_team_advise 现在默认 compact=true：只返回绑定本轮身份的登�
 
 每次只读咨询优先复用经完整验证的字段索引，在同一请求内复用字段、检查状态和快照；旧格式/索引失效/不兼容访问及未转移初始状态仍完整回退。前后强 state/control 校验保留，没有跨请求完整状态缓存。角色包中的所有科学候选、预算、用户约束、审批边界及未知风险继续保留。Simulation 新计划绑定和旧冻结方案恢复不变。
 
-按实际问题显式选择 consult=[]、一个或两个角色；默认双角色保持兼容。客户端支持时给原生子 Agent 新上下文，只传该独立请求及角色指令，不复制协调者长聊天；能力不可保证时如实报告。不能因此跳过必要专家或事实核验。
-
 详细测量方法、进程内存、耗时、响应字节、来源读取次数与限制见 [原生团队性能审查](../architecture/native-team-performance-review.md)。这些是源码及隔离合成验证，不代表运行中 MCP 已加载新版本，也不意味着真实大项目或模型/客户端延迟已经解决。不得以超时或取消为由自动重放有副作用动作。
 
 
 ## 未接受草案修改、指导替代和缺口澄清
 
 - start 的 question 是共同目标；role_tasks 可按角色指定 question 和 completion_criteria。原生任务与普通团队共用此契约，初次分析保持独立。
-- 事实、目标、指导和子问题不变，仅修改尚未接受的草案：phase_team_draft(replace_draft=true)。保留原始专业意见，动作和 Simulation 计划重新绑定；已接受或提交中的草案必须按原流程处理。
+- 事实、目标、指导和子问题未变时，可用 `phase_team_draft(replace_draft=true)` 修正未接受或已证实未执行的退回草案。原专家意见可复用，动作和 Simulation 计划需重新绑定，不继承原审批。事实变化时用 `revise`。
 - 用户明确替代旧要求时，用 phase_team_feedback(decision="revise", supersedes=[当前 guidance_id])。默认 guidance/effective_guidance 为当前要求；include_history=true 查看全部原文。未明确替代的要求仍有效，不自动解释文本、不升级长期规则。revise 总是清空当前意见及计划，旧子问题归档；可同时传新 role_tasks。
 - 专家用 insufficient_evidence 和 evidence_gaps 声明缺口；phase_team_clarify(role, gap_index) 仅允许同快照下每角色每修订一次定向澄清。新结果必须 revise；未知不能靠反复讨论变成事实，也不授权补算。
 - operation_readiness 的已注册和已知门槛通过不代表完整输入就绪或获准执行。Simulation 的 checks 是计划文字；程序前检、结构校验、实际执行检查及科学完成各自独立。
@@ -163,3 +185,20 @@ phase_team_advise 现在默认 compact=true：只返回绑定本轮身份的登�
 MCP phase_team_read 不带选项时只读取已保存的团队会话，返回当前状态、修订号、剩余角色、草案目标数和已有选点图。stale=null 表示本次没有重新核验科学事实。需要某个角色的任务包时传 request_role。include_details=true 或 include_history=true 走完整视图。Python CodexTeam.read 保留完整行为。
 
 MCP 登记 Simulation 后以及接受方向、暂缓后默认只返回回执。需要完整视图时传 compact=false。修订返回新版本的专家任务包，按新角色任务生成证据绑定。接受方向仍核验当前事实并保持原执行审批门槛。
+
+
+### DFT 提交前确认
+
+可以自动完成选点、生成输入和检查。每次提交 DFT 前向用户列明体系、Epoch、集群、批次、结构数量、资源预算、最多两轮计算及例外情况，等待明确同意。常规继续、打包审批和历史确认不授权提交。补交、换包、重新提交均重新询问。同一作业内的自动补算包含在该批说明中。
+
+`dft_confirmation_required` 的确认码只用于绑定本批范围。实际 Slurm 提交按站点规范核对本地脚本、上传后文件和控制器子任务，使用 Electerm 的 `hpc_preflight` 与 `hpc_submit`。缺少子任务检查、预检失败或提交状态不明时先停止。启动情况用 `hpc_status` 和实际日志核对。
+
+### DFT 回收后的固定判据
+
+同一模型、上传、母帧轮次和重试次数内合并搜索组。基态均有可信同帧能量和力，能量 MAE 或力 RMSE 超过确认阈值，且新增有效数据达到配置下限时，启用微调的项目直接准备训练提案。已存在当前模型训练时不重复准备。原因明确的普通失败可排除。失败率达到 20% 时统计本轮计划相和归一化组分组合的有效覆盖，保留科学复核。取消项不计入分母，未回传项不算失败，基态失败和身份不明的失败均需复核。误差严格低于阈值后还要核对覆盖、凸包稳定性和独立终验，保留最终接受步骤。
+
+## DFT 磁矩验收与补算
+
+新生成的单点和弛豫任务最多执行两轮 atomate2 工作流。首轮通过即结束。计算失败、未收敛、训练标签无效或磁矩验收失败时，从原始结构在 magnetic_retry/ 补算一次。atomate2 内部纠错可能多次启动 VASP。
+
+层状氧化物默认检查 Fe、Mn。其他元素需在 system_config.dft_magnetic_abs_ranges 配置绝对磁矩范围（μB）。补算降低 AMIX_MAG，允许重设初始磁矩时使用目标区间中点。两轮均失败时标记 dft_discarded，排除训练，保留 atomate_attempts.json 和失败统计。基态缺失仍阻止自动放行。旧冻结包需重新生成。

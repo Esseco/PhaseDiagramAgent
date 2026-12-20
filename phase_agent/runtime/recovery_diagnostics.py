@@ -4,6 +4,7 @@ import json
 from pathlib import Path, PurePosixPath
 import zipfile
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
 
 
@@ -92,8 +93,7 @@ def _dispatch_failure_summary(batch_id, error):
 
 
 def project_root(state_path):
-    parent = Path(state_path).resolve().parent
-    return parent.parent if parent.name == "workflow_state" else parent
+    return workspace_root_from_state(state_path).resolve()
 
 
 def compact_recovery_failure(response, state_path=None):

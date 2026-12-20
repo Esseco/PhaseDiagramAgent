@@ -73,6 +73,9 @@ def project_progress(state, state_path, *, session=None):
     if isinstance(tasks, dict):
         tasks = list(tasks.values())
     pending_ids = {row.get("task_id") for row in tasks if row.get("status") == "pending"}
+    from phase_agent.analysis.feedback.review_recovery import externally_finished
+
+    recovered_ids = {tid for ids in externally_finished(state).values() for tid in ids}
     prepared_batches = {
         task_id: batch
         for batch in (state.get("slurm_batches") or [])
@@ -157,6 +160,12 @@ def project_progress(state, state_path, *, session=None):
         status, label, action = (
             "refresh_blocked", "模型刷新结果需审查",
             f"已回收失败 {failed} 项，未收敛已排除 {discarded} 项，{evidence}；外推证据不完整，灾难性遗忘和微调需进一步判断。",
+        )
+    elif recovered_ids and pending_ids == recovered_ids:
+        status, label, action = (
+            "result_verification",
+            f"外部计算已完成 {len(recovered_ids)} 项，待正式验收",
+            "查看 outputs 的轮次复核记录，核对原始回执。不要重新提交旧任务。",
         )
     elif prepared_not_submitted:
         status, label, action = (

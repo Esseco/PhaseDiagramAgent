@@ -116,7 +116,8 @@ def new_project(root, ratio, frames=1):
 
 
 @pytest.mark.parametrize(
-    "ratio,frames", [({"Ni": 1}, 5), ({"Ti": 1, "V": 1}, 5), ({"Ni": 1, "Ti": 1, "V": 1}, 5)]
+    "ratio,frames",
+    [({"Ni": 1}, 5), ({"Ni": 1}, 10), ({"Ti": 1, "V": 1}, 10), ({"Ni": 1, "Ti": 1, "V": 1}, 10)],
 )
 def test_heldout_structure_closed_loop_without_mocking_recognition(
     tmp_path, monkeypatch, ratio, frames
@@ -201,8 +202,9 @@ def test_heldout_structure_closed_loop_without_mocking_recognition(
     assert not new.get("scientific_feedback_errors")
     assert new["phase_diagrams"]["mlip"]["status"] == "completed"
     assert any(t["stage"] == "deep_search" for t in new["tasks"])
-    if frames == 5:
-        assert {index for stage, index, _ in calls if stage == "deep_search"} == {0, 1, 2}
+    # Each H contributes just one mobile branch. The two continuation waves require ten.
+    expected = {0} if frames == 5 else {0, 1, 2}
+    assert {index for stage, index, _ in calls if stage == "deep_search"} == expected
     na0 = [
         t
         for t in new["tasks"]

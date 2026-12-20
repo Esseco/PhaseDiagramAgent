@@ -30,11 +30,19 @@ def publish_analysis_products(state, directory):
         and model
         and model == recovery.get("invalid_model_version")
     )
-    for kind, builder in (("phase_diagram", _phase), ("dft_error", _dft)):
+    from phase_agent.analysis.feedback.thermodynamic_publication import (
+        KIND as THERMODYNAMIC_KIND, publish_thermodynamic_stability,
+    )
+
+    for kind, builder in (("phase_diagram", _phase), ("dft_error", _dft),
+                          (THERMODYNAMIC_KIND, publish_thermodynamic_stability)):
         if kind == "phase_diagram" and invalid_active:
             continue  # Keep the verified previous latest until the replacement model is ready.
         try:
-            publications[kind] = builder(state, root)
+            result = builder(state, root)
+            if result is None:
+                continue
+            publications[kind] = result
             if kind == "phase_diagram":
                 state.setdefault("phase_epoch_publications", {})[model] = publications[kind]
                 # A completed Relax/MC import is published under its own receipt below,
@@ -143,6 +151,7 @@ def _phase(state, root, *, current=True):
         "model_sha256": _model_digest(state, model),
         "plot_rule": PLOT_RULE_VERSION,
         "quality_rule": RULE_VERSION,
+        "ehull_plot_rule": 1,
         "voltage_rule": VOLTAGE_RULE_VERSION,
         "voltage_reference": voltage_reference(state)[0],
     }
@@ -170,6 +179,14 @@ def _phase(state, root, *, current=True):
             source.rename(folder / name)
         write_json(folder / "phase_diagram.json", snapshot)
         export_phase_diagram_csv(snapshot, folder / "phase_diagram.csv")
+        try:
+            from phase_agent.analysis.phase.ehull_plot import write_ehull_plot
+
+            ehull_note = write_ehull_plot(folder, epoch, model, snapshot["version"])
+        except Exception as error:
+            # Only discard an unfinished derivative in this private staging directory.
+            (folder / "ehull.png").unlink(missing_ok=True)
+            ehull_note = f"Ehull unavailable ({type(error).__name__}: {error})."
         write_voltage_outputs(
             snapshot,
             state,
@@ -182,6 +199,7 @@ def _phase(state, root, *, current=True):
             f"# MLIP phase diagram | {epoch} | {model}\n\nHull: {snapshot.get('version')}\n\n"
             "[Main](main.png) · [HD comparison](hd_cross.png) · [Data](phase_diagram.csv) · "
             "[Voltage](voltage_curve.png) · [Voltage data](voltage_curve.csv)\n\n"
+            f"{ehull_note}\n\n"
             "HD crosses are a counterfactual review; they do not remove formal records.\n\n"
             + review_markdown(report, bundle_id=f"{epoch}:{snapshot.get('version')}"),
             encoding="utf-8",
@@ -295,8 +313,11 @@ def _dft(state, root):
                 fingerprints and frozen_digest and fingerprints != {frozen_digest}
             ):
                 raise ValueError("Conflicting model fingerprints within one epoch")
+            from phase_agent.analysis.feedback.qbc_calibration import paired_errors, publish_qbc
+
+            pairs = paired_errors(state, model, forces)
             identity = {
-                "input_digest": digest([records, comparisons]),
+                "input_digest": digest([records, comparisons, pairs]),
                 "plot_rule": PLOT_VERSION,
                 "model_sha256": frozen_digest or next(iter(fingerprints), None),
                 "evaluation_type": "original_round_model_same_frame",
@@ -317,35 +338,8 @@ def _dft(state, root):
                 write_json(folder / "metrics.json", metrics)
                 _publish_csv(folder / "energy_comparison.csv", ENERGY_FIELDS, energies)
                 _publish_csv(folder / "force_comparison.csv", FORCE_FIELDS, forces)
-                competing = state.get("mp_competing_dft_entries") or []
-                if not competing and state.get("mp_competing_repo_path"):
-                    from phase_agent.analysis.phase.mp_global_ehull import CompetingPhaseRepo
-
-                    elems = {str(el) for rec in records for el in (rec.get("composition") or {})}
-                    if elems:
-                        try:
-                            competing = CompetingPhaseRepo(state["mp_competing_repo_path"]).lookup(
-                                elems, state.get("mp_competing_dft_parameters") or {}
-                            )
-                        except (OSError, ValueError):
-                            competing = []
-                if competing:
-                    from phase_agent.analysis.phase.mp_global_ehull import (
-                        compute_gs_global_dft_ehull,
-                        export_gs_global_dft_ehull_csv,
-                    )
-
-                    gs_recs = [
-                        r
-                        for r in records
-                        if r.get("is_ground_state") is True
-                        or r.get("selection_mode") == "phase_diagram_gs"
-                    ] or records
-                    ehull_res = compute_gs_global_dft_ehull(gs_recs, competing)
-                    if ehull_res.get("status") == "evaluated":
-                        export_gs_global_dft_ehull_csv(
-                            ehull_res, folder / "gs_global_dft_ehull.csv"
-                        )
+                if pairs:
+                    publish_qbc(folder, pairs)
                 plots = export_parity_plots(energies, forces, folder, f"{epoch} ({model})")
                 if plots.get("status") != "completed":
                     raise ValueError(plots.get("reason", "DFT parity plots unavailable"))
@@ -363,7 +357,9 @@ def _dft(state, root):
                     f"Matched structures: {metrics['matched_structures']}; pending/unmatched: {len(metrics['not_evaluated'])}; excluded confirmed extrapolation failures: {len(excluded_ids)}.\n\n"
                     "Cumulative verified pairs, deduplicated by dataset identity. Energy uses equal structure weights; forces pool atomic Cartesian components.\n\n"
                     "This is an original-round frozen-model diagnostic. Independent-test status requires separate training-membership evidence.\n\n"
-                    "[Energy](energy_parity.png) · [Forces](force_parity.png) · [Metrics](metrics.json)\n",
+                    "[Energy](energy_parity.png) · [Forces](force_parity.png) · [Metrics](metrics.json)\n"
+                    + (f"[QBC vs force MAE](qbc_error.png) · {len(pairs)} pairs · [CSV](qbc_error.csv)\n"
+                       if pairs else "No matched committee QBC available.\n"),
                     encoding="utf-8",
                 )
 
@@ -380,6 +376,7 @@ def _dft(state, root):
                     "force_comparison.csv",
                     "energy_parity.png",
                     "force_parity.png",
+                    *(("qbc_error.csv", "qbc_error.png") if pairs else ()),
                     "report.md",
                 ),
                 build=build,

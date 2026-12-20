@@ -36,7 +36,8 @@ def setup_fakes(tmp_path, monkeypatch, *, save_error=False, changed_identity=Fal
     monkeypatch.setattr(select, 'selected_records', lambda current, policy: ['all'])
     monkeypatch.setattr(select, 'split_independent_holdout', lambda *a: (['train'], ['test'], {'groups': ['g']}))
     monkeypatch.setattr(select, 'group_equivalent_training_records', lambda *a: (['train'], {'independent_group_count': 5}))
-    monkeypatch.setattr(main, 'grouped_folds', lambda *a: ([], []))
+    monkeypatch.setattr(main, 'split_for_training', lambda *a, **kw: (
+        {'train': ['train'], 'valid': ['valid'], 'test': kw['test_records']}, []))
     monkeypatch.setattr(regen, 'plan_finetune_regeneration', lambda *a: {'job_key': 'job', 'exists': True})
     def regenerate(current, config, plan):
         folder.rename(backup)
@@ -127,7 +128,7 @@ def test_full_agent_regeneration_keeps_old_and_reserves_real_test(tmp_path, monk
     state = old['state']
     key, job = next(iter(state['remote_finetune_jobs'].items()))
     original = Path(job['directory']) / 'inputs' / '_shared_data' / 'train.xyz'
-    assert len(read(original, index=':')) == 19
+    assert len(read(original, index=':')) == 15
     old_sha = hashlib.sha256(original.read_bytes()).hexdigest()
     state_path = tmp_path / 'state.json'
     state_path.write_text('{}')
@@ -145,15 +146,14 @@ def test_full_agent_regeneration_keeps_old_and_reserves_real_test(tmp_path, monk
     plan = json.loads((root / 'training_plan.json').read_text(encoding='utf8'))
     train = read(root / '_shared_data/train.xyz', index=':')
     test = read(root / '_shared_data/test.xyz', index=':')
-    assert len(train) == 18 and len(test) == 2
+    assert len(train) == 16 and len(test) == 2
     assert 'T0' in {a.info['task_id'] for a in train}
     hold = {a.info['data_id'] for a in test}
     assert hold.isdisjoint(a.info['data_id'] for a in train)
     assert set(plan['training_snapshot']['training_data_ids']).isdisjoint(hold)
-    for i in range(1, 6):
-        for split in ('train', 'valid'):
-            cv = read(root / f'main_cv_{i}' / f'{split}.xyz', index=':')
-            assert hold.isdisjoint(a.info['data_id'] for a in cv)
+    validation = read(root / '_shared_data/valid.xyz', index=':')
+    assert len(validation) == 2 and hold.isdisjoint(a.info['data_id'] for a in validation)
+    assert not list(root.glob("main_cv_*"))
     old_backup = Path(result['backup_directory']) / 'inputs' / '_shared_data' / 'train.xyz'
     assert hashlib.sha256(old_backup.read_bytes()).hexdigest() == old_sha
     assert saved and 'training_preflight_policy' not in saved[0]

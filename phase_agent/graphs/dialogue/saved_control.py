@@ -2,6 +2,7 @@
 
 import json
 import os
+from phase_agent.policies.recovery_transition import RETURN_NOTICES
 
 
 def active_task_wait_reply(facts):
@@ -304,13 +305,7 @@ def semantic_recovery_intent(handler, facts, message, *, pending=True):
         "回收分析",
         "approve recovery",
         "recover",
-        "已回收",
-        "回收完毕",
-        "回收完成",
-        "已回传",
-        "结果已回传",
-        "回传完成",
-    }:
+    } or normalized in RETURN_NOTICES:
         return "approve"
     if normalized in {"拒绝回收", "暂不回收", "不回收", "不再回收", "reject recovery"}:
         return "reject"

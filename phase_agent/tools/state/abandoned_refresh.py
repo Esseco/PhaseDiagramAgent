@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.remote.integrity import payload_checksum, file_checksum
 from phase_agent.tools.state.execution_receipts import execution_events
 from phase_agent.tools.workflows.model_refresh_state import fingerprint
@@ -87,7 +88,7 @@ def inspect_abandoned_refresh(state_path, state, issue):
         if k.startswith("model-refresh:" + checksum + ":")
     ):
         raise ValueError("refresh_staging_has_budget_reservations")
-    project_root = Path(state_path).resolve().parent.parent
+    project_root = workspace_root_from_state(state_path)
     roots = (project_root / "submissions", project_root / "runs")
     batch_dirs = set()
     file_hashes = []

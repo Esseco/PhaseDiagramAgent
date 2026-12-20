@@ -32,7 +32,10 @@ def prepare_relax_upload_batches(*, action, context):
     if (state.get("dedup_gate") or {}).get("status") != "ready":
         return {"status": "not_configured", "reason": "structure_dedup_not_ready", "state": state}
     model = config.get("mlip") or {}
-    if (action.get("parameters") or {}).get("selection_scope") == "candidate_ids":
+    from phase_agent.agents.simulation.program_checks import is_bound_branch_relax
+
+    bound_branch_relax = is_bound_branch_relax(action)
+    if exact or bound_branch_relax:
         active = state.get("active_model") or {}
         if active.get("version") != state.get("active_model_version"):
             return {"status": "rejected", "reason": "active_model_identity_mismatch", "state": state}
@@ -126,6 +129,10 @@ def prepare_relax_upload_batches(*, action, context):
             "state": state,
         }
     settings = deepcopy(model.get("relax_parameters") or {})
+    if bound_branch_relax:
+        for field in ("mace_head", "mace_default_dtype"):
+            if model.get(field):
+                settings[field] = model[field]
     settings_id = hashlib.sha256(
         json.dumps(settings, sort_keys=True, default=str).encode()
     ).hexdigest()[:12]

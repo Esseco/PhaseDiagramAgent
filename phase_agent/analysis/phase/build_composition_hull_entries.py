@@ -76,6 +76,7 @@ def build_composition_hull_entries(records, *, layer_cache=None):
                 "structure_id": row.get("structure_id"),
                 "structure_path": row.get("structure_path"),
                 "phase": row.get("phase"),
+                "source_phase": row.get("source_phase"),
                 "structure": row.get("structure"),
                 "phase_identification_status": row.get("phase_identification_status"),
                 "unidentified_valid": row.get("unidentified_valid", False),

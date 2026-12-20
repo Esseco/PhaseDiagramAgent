@@ -60,7 +60,10 @@ def evaluate(plan):
             raise ValueError("Model hash mismatch: " + label)
         options = {"head": model["mace_head"]} if model.get("mace_head") else {}
         calc = MACECalculator(
-            model_paths=model["model_path"], device="cuda", default_dtype="float64", **options
+            model_paths=model["model_path"],
+            device="cuda",
+            default_dtype=model.get("mace_default_dtype", "float64"),
+            **options,
         )
         predicted_e, errors_f = [], []
         # Any failed structure fails the job; never silently drop difficult points.

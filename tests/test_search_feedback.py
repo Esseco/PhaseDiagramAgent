@@ -25,6 +25,8 @@ class SearchFeedbackTest(unittest.TestCase):
              "composition": {"Na": 2, "O": 1}, "energy": -3.0,
              "energy_unit": "eV", "source_version": "m1"},
         ]
+        for row in records:
+            row["phase"] = row["record_id"]
         with tempfile.TemporaryDirectory() as directory:
             result = update_phase_diagram(records, output_directory=directory)
             snapshot = result["diagrams"]["mlip"]
@@ -69,6 +71,8 @@ class SearchFeedbackTest(unittest.TestCase):
                     },
                 ]
             )
+        for row in records:
+            row["phase"] = row["record_id"].split("-")[-1]
         diagrams = update_phase_diagram(records, include_dft=True)
         self.assertEqual(diagrams["diagrams"]["mlip"]["status"], "completed")
         self.assertEqual(diagrams["diagrams"]["dft"]["status"], "completed")

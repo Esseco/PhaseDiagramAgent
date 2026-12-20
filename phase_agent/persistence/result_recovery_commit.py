@@ -27,18 +27,26 @@ def _atomic_restore(path, content):
         Path(temporary).unlink(missing_ok=True)
 
 
+def _recovery_ledger_path(path, base):
+    return path.is_relative_to(base / "ledgers") or (path.parent == base and path.suffix == ".json")
+
+
 def commit_result_recovery(
-    state_path, desired_state, files, *, expected_hashes, evidence, config_transition=None
+    state_path,
+    desired_state,
+    files,
+    *,
+    expected_hashes,
+    evidence,
+    config_transition=None,
+    model_transition=None,
 ):
     state_path = Path(state_path).resolve()
     base = state_path.parent
     if not evidence or state_path.name != "state.json":
         raise ValueError("recovery_commit_requires_evidence_and_canonical_state")
     payloads = {Path(k).resolve(): v for k, v in files.items()}
-    if state_path in payloads or any(
-        not (p.is_relative_to(base / "ledgers") or (p.parent == base and p.suffix == ".json"))
-        for p in payloads
-    ):
+    if state_path in payloads or any(not _recovery_ledger_path(p, base) for p in payloads):
         raise ValueError("recovery_commit_requires_project_ledgers")
     revision = uuid4().hex
     desired_state = {**desired_state, FIELD: revision}
@@ -56,7 +64,39 @@ def commit_result_recovery(
                 raise ValueError("recovery_commit_source_changed:" + str(path))
         current = json.loads(state_path.read_text(encoding="utf-8"))
         if current.get("active_model_version") != desired_state.get("active_model_version"):
-            raise ValueError("recovery_commit_binding_changed")
+            old = current.get("active_model_version")
+            new = desired_state.get("active_model_version")
+            candidate = (current.get("candidate_models") or {}).get(new) or {}
+            intake = candidate.get("external_trial_intake") or {}
+            if (
+                model_transition != {"from": old, "to": new}
+                or evidence.get("operation") != "adopt_formal_relax_mc_trial"
+                or evidence.get("from_model") != old
+                or evidence.get("to_model") != new
+                or candidate.get("old_model_version") != old
+                or candidate.get("status") != "validated_candidate"
+                or intake.get("trial_id") != evidence.get("trial_id")
+                or (intake.get("refresh_evidence") or {}).get("archive_sha256")
+                != evidence.get("refresh_archive_sha256")
+                or desired_state.get("active_model") != candidate.get("model")
+                or (desired_state.get("model_registry") or {}).get(new, {}).get("status")
+                != "active"
+                or desired_state.get("model_refresh", {}).get("status") != "completed"
+                or not str(evidence.get("approval") or "").strip()
+            ):
+                raise ValueError("recovery_commit_binding_changed")
+        if evidence.get("operation") == "user_approved_initial_relax_mc_threshold":
+            expected = {**deepcopy(current), FIELD: revision}
+            expected["confirmed_config"]["mlip"]["collapse_monitor"]["initial_relax_threshold"] = 1000.0
+            expected["active_model"]["collapse_monitor"]["initial_relax_threshold"] = 1000.0
+            expected["confirmed_config_version"] = desired_state.get("confirmed_config_version")
+            expected["config_migrations"] = [*(current.get("config_migrations") or []), evidence]
+            if (
+                desired_state != expected
+                or evidence.get("initial_relax_threshold") != 1000.0
+                or expected["confirmed_config_version"] == current.get("confirmed_config_version")
+            ):
+                raise ValueError("recovery_commit_binding_changed")
         if current.get("confirmed_config_version") != desired_state.get("confirmed_config_version"):
             if (
                 not isinstance(config_transition, dict)
@@ -65,7 +105,11 @@ def commit_result_recovery(
                     "from": current.get("confirmed_config_version"),
                     "to": desired_state.get("confirmed_config_version"),
                 }
-                or (evidence or {}).get("operation") != "user_approved_dft_nelm"
+                or evidence.get("operation") not in {
+                    "user_approved_initial_relax_mc_threshold",
+                    "user_approved_dft_nelm",
+                    "user_approved_model_refresh_threshold",
+                }
             ):
                 raise ValueError("recovery_commit_binding_changed")
         previous = read_control(state_path)
@@ -198,9 +242,7 @@ def resume_result_recovery(state_path, *, revision):
             for row in journal["targets"]
             if (state_path.parent / row["relative_path"]).resolve() != state_path
         )
-        if any(
-            not target.is_relative_to(state_path.parent / "ledgers") for target in ledger_targets
-        ):
+        if any(not _recovery_ledger_path(target, state_path.parent) for target in ledger_targets):
             raise ValueError("recovery_transaction_unsafe_target")
         with ExitStack() as locks:
             for target in ledger_targets:
@@ -214,7 +256,7 @@ def _resume_locked(state_path, revision, journal_path, journal):
         target = (state_path.parent / row["relative_path"]).resolve()
         prepared = (journal_path.parent / row["prepared_path"]).resolve()
         if (
-            target != state_path and not target.is_relative_to(state_path.parent / "ledgers")
+            target != state_path and not _recovery_ledger_path(target, state_path.parent)
         ) or not prepared.is_relative_to(journal_path.parent / "prepared"):
             raise ValueError("recovery_transaction_unsafe_target")
         if hashlib.sha256(prepared.read_bytes()).hexdigest() != row["desired_sha256"]:

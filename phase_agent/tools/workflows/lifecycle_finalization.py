@@ -110,9 +110,11 @@ def _finalize_workflow(frame):
         result["status"] = "awaiting_manual_submission"
         result["manual_wait"] = manual_wait
     result["recovered_count"] = recovered_count
-    from phase_agent.analysis.feedback.export_dft_products import export_dft_products
+    # Observation already published the results. Only an executed action can change them here.
+    if action_executed or result.get("completed_refresh") or result.get("execution"):
+        from phase_agent.analysis.feedback.export_dft_products import export_dft_products
 
-    export_dft_products(result["state"], effective_config.get("phase_diagram_directory"))
+        export_dft_products(result["state"], effective_config.get("phase_diagram_directory"))
     resolved_state_path = state_path or effective_config.get("state_path")
     _save_runner_state(result["state"], resolved_state_path)
     # Once the approved DIRECT action is durable, atomically quarantine its

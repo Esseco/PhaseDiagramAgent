@@ -1,5 +1,6 @@
 """Activation barrier using the existing approval, task and budget interfaces."""
 
+from collections import Counter
 from copy import deepcopy
 from phase_agent.tools.budget.release_budget import release_budget
 from phase_agent.policies.execution_policy import (
@@ -11,6 +12,7 @@ from phase_agent.tools.dispatch.execute_tool_action import execute_tool_action
 from phase_agent.tools.workflows.model_refresh_state import (
     refresh_active,
     refresh_preview,
+    first_refresh_scope,
     fingerprint,
 )
 
@@ -60,6 +62,39 @@ def review_saved_input_authorization(state, human_feedback, *, pending_key=None)
             + "\n下一步：核对需要修改的设置后重新展示范围与预算；继续只会提出新方案，须另行批准。",
         }
     return None
+
+
+def _recheck_refresh_task(task):
+    """Apply the approved legacy 1 to 3 transition without losing jump evidence."""
+    from phase_agent.tools.relax_mc_batch.threshold_transition import reassess_legacy_monitor
+
+    output = task.get("outputs") or {}
+    monitor = output.get("extrapolation_monitor") or {}
+    if (monitor.get("feature_difference_threshold", 1.0) != 1.0
+            or task.get("quality_rejection_reasons") or task.get("converged") is not True
+            or output.get("optimizer_converged") is False):
+        return False
+    try:
+        review = reassess_legacy_monitor(monitor)
+    except ValueError:
+        return False
+    if not review["original_failure"] or review["effective_failure"]:
+        return False
+    task.update(
+        checks_passed=True,
+        relaxation_quality={
+            "status": "accepted", "reason": "epoch_refresh_feature_threshold_3.0",
+            "original_monitor": monitor,
+        },
+    )
+    task.pop("result_disposition", None)
+    output["extrapolation_monitor"] = dict(
+        monitor, feature_difference_threshold=review["effective_threshold"],
+        extrapolation_failure=False, failures=[], failure_count=0,
+    )
+    if observation := output.get("relaxation_observation"):
+        output["relaxation_observation"] = dict(observation, extrapolation_failure=False)
+    return True
 
 
 def advance_refresh(state, user_message="", *, _owned=False, manager=None):
@@ -117,8 +152,9 @@ def advance_refresh(state, user_message="", *, _owned=False, manager=None):
     if len(set(task_ids)) != len(task_ids):
         return current, "刷新任务清单存在重复ID，需核对登记；尚未完成刷新。"
     registered = current.get("tasks") or []
+    task_counts = Counter(task.get("task_id") for task in registered)
     for tid in task_ids:
-        if sum(task.get("task_id") == tid for task in registered) > 1:
+        if task_counts[tid] > 1:
             return current, f"刷新任务{tid}存在重复登记，需核对结果；尚未完成刷新。"
     tasks = {t["task_id"]: t for t in registered}
     rows = [tasks.get(tid, {}) for tid in task_ids]
@@ -174,65 +210,7 @@ def advance_refresh(state, user_message="", *, _owned=False, manager=None):
         if fraction >= 0.1 or facts["direct_sampling_required"]:
             return current, "外推失败率达到10%，须按项目规则进入恢复采样决策；不能结束刷新。"
         if current.get("epoch_refresh_feature_threshold") == 3.0:
-            still_excluded = set()
-            reaccepted = []
-            for tid in excluded:
-                task = tasks.get(tid) or {}
-                outputs = task.get("outputs") or {}
-                monitor = outputs.get("extrapolation_monitor") or {}
-                score = monitor.get("final_feature_difference")
-                if isinstance(score, (int, float)) and not isinstance(score, bool) and score <= 3.0:
-                    updated_monitor = {
-                        **monitor,
-                        "feature_difference_threshold": 3.0,
-                        "extrapolation_failure": False,
-                        "failures": [],
-                    }
-                    task["checks_passed"] = True
-                    task.pop("result_disposition", None)
-                    task["relaxation_quality"] = {
-                        "status": "accepted",
-                        "reason": "epoch_refresh_feature_threshold_3.0",
-                    }
-                    outputs["extrapolation_monitor"] = updated_monitor
-                    reaccepted.append(
-                        {
-                            "task_id": tid,
-                            "structure_id": task.get("structure_id"),
-                            "branch_id": task.get("branch_id"),
-                            "stage": task.get("stage"),
-                            "model_version": task.get("model_version"),
-                            "status": "completed",
-                            "converged": task.get("converged", True),
-                            "checks_passed": True,
-                            "outputs": {
-                                **outputs,
-                                "extrapolation_monitor": updated_monitor,
-                            },
-                        }
-                    )
-                else:
-                    still_excluded.add(tid)
-            excluded = still_excluded
-            if reaccepted:
-                from phase_agent.tools.workflows.apply_scientific_feedback import (
-                    apply_scientific_feedback,
-                )
-
-                reaccepted_ids = {item["task_id"] for item in reaccepted}
-                current["feedback_processed_task_ids"] = [
-                    tid
-                    for tid in (current.get("feedback_processed_task_ids") or [])
-                    if tid not in reaccepted_ids
-                ]
-                current = apply_scientific_feedback(
-                    current,
-                    reaccepted,
-                    manager=manager,
-                    active_model_version=current["model_refresh"]["new_model_version"],
-                )["state"]
-                tasks = {t.get("task_id"): t for t in current.get("tasks", [])}
-                refresh = current["model_refresh"]
+            excluded = {tid for tid in excluded if not _recheck_refresh_task(tasks[tid])}
         refresh["extrapolation_excluded_task_ids"] = sorted(excluded)
     missing = [
         tid
@@ -274,56 +252,28 @@ def advance_refresh(state, user_message="", *, _owned=False, manager=None):
             r.get("source_task_id")
             for r in current.get("phase_records") or []
             if r.get("source_version") == refresh["new_model_version"]
+            and r.get("status") != "excluded_extrapolation_failure"
         }
-        missing_feedback = []
-        for tid in task_ids:
-            task = tasks.get(tid) or {}
-            if (
-                tid not in recorded_ids
-                and accepted(task)
-                and (task.get("relaxation_quality") or {}).get("reason")
-                == "epoch_refresh_feature_threshold_3.0"
-            ):
-                outputs = task.get("outputs") or {}
-                monitor = outputs.get("extrapolation_monitor") or {}
-                updated_monitor = {
-                    **monitor,
-                    "feature_difference_threshold": 3.0,
-                    "extrapolation_failure": False,
-                    "failures": [],
-                }
-                outputs["extrapolation_monitor"] = updated_monitor
-                missing_feedback.append(
-                    {
-                        "task_id": tid,
-                        "structure_id": task.get("structure_id"),
-                        "branch_id": task.get("branch_id"),
-                        "stage": task.get("stage"),
-                        "model_version": task.get("model_version"),
-                        "status": "completed",
-                        "converged": task.get("converged", True),
-                        "checks_passed": True,
-                        "outputs": {**outputs, "extrapolation_monitor": updated_monitor},
-                    }
-                )
-        if missing_feedback:
-            from phase_agent.tools.workflows.apply_scientific_feedback import (
-                apply_scientific_feedback,
-            )
+        rechecked = [
+            task for task in rows
+            if task.get("task_id") not in recorded_ids and accepted(task)
+            and (task.get("relaxation_quality") or {}).get("reason")
+            == "epoch_refresh_feature_threshold_3.0"
+        ]
+        if rechecked:
+            if manager is None:
+                return current, "刷新阈值复核已通过，需加载结构台账补齐相图记录。"
+            from phase_agent.tools.workflows.apply_scientific_feedback import apply_scientific_feedback
 
-            missing_ids = {item["task_id"] for item in missing_feedback}
-            current["feedback_processed_task_ids"] = [
-                tid
-                for tid in (current.get("feedback_processed_task_ids") or [])
-                if tid not in missing_ids
-            ]
-            current = apply_scientific_feedback(
-                current,
-                missing_feedback,
-                manager=manager,
-                active_model_version=refresh["new_model_version"],
-            )["state"]
-            tasks = {t.get("task_id"): t for t in current.get("tasks", [])}
+            feedback = apply_scientific_feedback(
+                current, rechecked, manager=manager, active_model_version=refresh["new_model_version"],
+                _revalidated_task_ids={task["task_id"] for task in rechecked}, _owned=True,
+            )
+            current = feedback["state"]
+            if feedback["rejected"]:
+                return current, "刷新复核结果未通过科学校验，需核对原任务及结构台账。"
+            tasks = {t["task_id"]: t for t in current["tasks"]}
+            rows = [tasks.get(tid, {}) for tid in task_ids]
             refresh = current["model_refresh"]
     diagram = (current.get("phase_diagrams") or {}).get("mlip") or {}
     if (
@@ -343,8 +293,9 @@ def advance_refresh(state, user_message="", *, _owned=False, manager=None):
         for record in current.get("phase_records") or []
         if record.get("source_version") == refresh["new_model_version"]
     ]
+    record_counts = Counter(record.get("source_task_id") for record in new_records)
     for tid in task_ids:
-        if sum(record.get("source_task_id") == tid for record in new_records) > 1:
+        if record_counts[tid] > 1:
             return (
                 current,
                 f"刷新任务{tid}存在多个相图记录，需核对唯一结果；尚未完成刷新。",
@@ -352,8 +303,7 @@ def advance_refresh(state, user_message="", *, _owned=False, manager=None):
     entries = {e["record_id"]: e for e in diagram_entries}
     phases = {
         r.get("source_task_id"): entries.get(r.get("record_id"))
-        for r in current.get("phase_records") or []
-        if r.get("source_version") == refresh["new_model_version"]
+        for r in new_records
     }
     superseded_tasks = set()
     if (
@@ -398,8 +348,6 @@ def advance_refresh(state, user_message="", *, _owned=False, manager=None):
         if accepted(task) and phases.get(task["task_id"]) is None and task["task_id"] not in outside
     ]
     if missing_phases:
-        from collections import Counter
-
         reasons = Counter(
             ((task.get("outputs") or {}).get("phase_identification") or {}).get("reason")
             or task.get("phase_identification_reason")
@@ -620,9 +568,9 @@ def advance_refresh(state, user_message="", *, _owned=False, manager=None):
     )
     diagram["refresh_coverage"] = {k: refresh[k] for k in ("refreshed", "deferred", "partial")}
     current["phase_diagrams"]["mlip"]["refresh_coverage"] = deepcopy(diagram["refresh_coverage"])
-    current.setdefault("phase_diagrams_by_model", {}).setdefault(refresh["new_model_version"], {})[
-        "refresh_coverage"
-    ] = deepcopy(diagram["refresh_coverage"])
+    independent = (current.get("phase_diagrams_by_model") or {}).get(refresh["new_model_version"])
+    if independent:
+        independent["refresh_coverage"] = deepcopy(diagram["refresh_coverage"])
     recovery = current.get("extrapolation_recovery_cycle") or {}
     if recovery.get("status") == "awaiting_new_model_refresh" and recovery.get(
         "replacement_model_version"
@@ -768,6 +716,13 @@ def run_model_refresh_gate(
             "reason": str(error),
             "submitted": False,
         }
+    first = refresh.pop("approved_first_inputs", None)
+    if (
+        first and refresh.get("status") == "approval_required" and refresh.get("wave") == 0
+        and not authorization and not pending and human_feedback is None and mode == "interactive"
+        and first == first_refresh_scope(plan, session["confirmed_snapshot"])
+    ):
+        resume_approved = True
     expected_reopened_preview = refresh.get("reopened_preview_checksum")
     if expected_reopened_preview and plan.get("checksum") != expected_reopened_preview:
         return {

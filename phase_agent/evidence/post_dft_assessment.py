@@ -1,10 +1,42 @@
 """Round-scoped evidence for the decision after DFT recovery, not a retrain rule."""
 
+import math
+
+from phase_agent.evidence.dft_failure_policy import TECHNICAL_FAILURES, failure_kind, needs_failure_review
 from phase_agent.evidence.dft_round_status import dft_recovery_rounds
 from phase_agent.analysis.feedback.dft_comparison_tables import (
     build_comparison_tables,
     comparison_metrics,
 )
+
+
+def _sampling_coverage(state, tasks, row, eligible):
+    """Compare intended phase/composition groups with usable labels in this round."""
+    from fractions import Fraction
+
+    branches = {b["branch_id"]: b for b in state.get("branch_candidates") or []
+                if isinstance(b, dict) and b.get("branch_id")}
+    usable = {r.get("task_id") for r in eligible}
+    expected, retained, unknown = set(), set(), []
+    for tid in row["recovered_task_ids"]:
+        branch = branches.get(tasks[tid].get("branch_id")) or {}
+        phase = branch.get("P")
+        try:
+            counts = [(el, Fraction(str(n))) for el, n in sorted(branch["composition"].items()) if n]
+            total = sum(n for _, n in counts)
+            if not phase or total <= 0 or any(n < 0 for _, n in counts):
+                raise ValueError
+        except (KeyError, AttributeError, ValueError, TypeError, ZeroDivisionError):
+            unknown.append(tid)
+            continue
+        key = (str(phase), tuple((el, str(n / total)) for el, n in counts if n))
+        expected.add(key)
+        if tid in usable:
+            retained.add(key)
+    return {"expected_groups": len(expected), "retained_groups": len(retained),
+            "missing_groups": [{"phase": p, "atomic_fractions": dict(c)}
+                               for p, c in sorted(expected - retained)],
+            "unknown_task_ids": sorted(unknown)}
 
 
 def post_dft_assessment(state, config=None):
@@ -21,49 +53,73 @@ def post_dft_assessment(state, config=None):
     consumed = set(state.get("post_dft_decided_rounds") or [])
     rounds = [
         row
-        for row in dft_recovery_rounds(state)
+        for row in dft_recovery_rounds(state, by_upload=True)
         if row["recovered_tasks"]
         and not row["pending_task_ids"]
         and not row["waived_task_ids"]
         and row["resolved_tasks"] == row["expected_tasks"]
         and row["scope_key"] not in consumed
+        and not consumed.intersection(row.get("group_keys", []))
         and (not version or row["scope"].get("model_version") == version)
     ]
     if not rounds:
         return None
     row = rounds[-1]
-    ids = set(row["recovered_task_ids"])
+    ids = set(row["recovered_task_ids"]) | set(row["cancelled_task_ids"])
+    successful = set(row["successful_task_ids"])
     records = [
-        item for item in state.get("dft_dataset_records") or [] if item.get("task_id") in ids
+        item for item in state.get("dft_dataset_records") or [] if item.get("task_id") in successful
     ]
     comparisons = [
-        item for item in state.get("dft_mlip_comparisons") or [] if item.get("task_id") in ids
+        item for item in state.get("dft_mlip_comparisons") or [] if item.get("task_id") in successful
     ]
     energies, forces = build_comparison_tables(records, comparisons, round_name=row["scope_key"])
     metrics = comparison_metrics(energies, forces, row["scope"])
 
-    tasks_by_id = {t.get("task_id"): t for t in state.get("tasks") or [] if t.get("task_id")}
-    gs_hashes = {
-        item.get("structure_sha256")
-        for batch in (state.get("remote_dft_sampling") or {}).values()
-        for item in batch.get("selected") or []
-        if item.get("selection_mode") == "phase_diagram_gs" and item.get("structure_sha256")
+    # Task/record labels describe this DFT round. Use a verified snapshot only
+    # for older tasks lacking a selection label, never the union of past models.
+    tasks = {t["task_id"]: t for t in state.get("tasks") or [] if t.get("task_id") in ids}
+    labelled = {}
+    sampling_conflict = None
+    for item in [*tasks.values(), *records]:
+        if type(item.get("is_ground_state")) is bool or item.get("selection_mode") in {
+            "phase_diagram_gs", "direct", "weighted_kmeans_pp",
+        }:
+            is_gs = (
+                item.get("is_ground_state") is True
+                or item.get("selection_mode") == "phase_diagram_gs"
+            )
+            if labelled.setdefault(item["task_id"], is_gs) != is_gs:
+                sampling_conflict = "conflicting_ground_state_labels"
+    gs_ids = {tid for tid, is_gs in labelled.items() if is_gs}
+    unlabeled = {
+        tid: task["input_structure_sha256"]
+        for tid, task in tasks.items()
+        if tid not in labelled and task.get("input_structure_sha256")
     }
+    if unlabeled:
+        from phase_agent.tools.workflows.post_mc_dft_policy import (
+            SamplingConflict,
+            current_sampling,
+        )
 
-    def _is_gs_task(task_id):
-        task = tasks_by_id.get(task_id) or {}
-        if task.get("is_ground_state") is True or task.get("selection_mode") == "phase_diagram_gs":
-            return True
-        sha = task.get("input_structure_sha256")
-        return bool(sha and sha in gs_hashes)
-
-    gs_ids = {
-        item.get("task_id")
-        for item in records
-        if _is_gs_task(item.get("task_id"))
-        or item.get("is_ground_state") is True
-        or item.get("selection_mode") == "phase_diagram_gs"
-    }
+        try:
+            sampling = current_sampling(state)
+        except SamplingConflict as error:
+            sampling, sampling_conflict = None, str(error)
+        if sampling and sampling["model_version"] == row["scope"].get("model_version"):
+            gs_hashes = {
+                item["structure_sha256"]
+                for item in sampling["selected"]
+                if item.get("selection_mode") == "phase_diagram_gs"
+            }
+            selected = {item["structure_sha256"] for item in sampling["selected"]}
+            for tid, sha in unlabeled.items():
+                if sha not in selected:
+                    continue
+                labelled[tid] = sha in gs_hashes
+                if labelled[tid]:
+                    gs_ids.add(tid)
     gs_records = [item for item in records if item.get("task_id") in gs_ids]
     gs_comparisons = [item for item in comparisons if item.get("task_id") in gs_ids]
     sample_records = [item for item in records if item.get("task_id") not in gs_ids]
@@ -90,6 +146,9 @@ def post_dft_assessment(state, config=None):
     from phase_agent.policies.workflow_policy import settings
 
     minimum = settings(config)["finetune_min_new_dft"]
+    from phase_agent.science.dft.spin_acceptance import spin_standard_passed
+
+    excluded = set(row["failed_task_ids"]) | set(row["cancelled_task_ids"])
     untrained_valid_ids = {
         item.get("task_id") or item.get("structure_id")
         for item in state.get("dft_dataset_records") or []
@@ -98,11 +157,15 @@ def post_dft_assessment(state, config=None):
         and item.get("converged") is True
         and item.get("checks_passed") is True
         and item.get("training_ready") is True
+        and item.get("task_id") not in excluded
+        and spin_standard_passed(item)
         and (not version or item.get("model_version") == version)
     } - {None}
-    conv = config.get("convergence") or {}
-    energy_tol = float(conv.get("final_energy_mae_tolerance") or 0.005)
-    force_tol = float(conv.get("final_force_rmse_tolerance") or 0.05)
+    from phase_agent.analysis.convergence.check_global_convergence import feedback_rules
+
+    conv = feedback_rules(config.get("convergence") or {})
+    energy_tol = float(conv["final_energy_mae_tolerance"])
+    force_tol = float(conv["final_force_rmse_tolerance"])
 
     def _metric_val(metric_dict, name, stat):
         entry = (metric_dict or {}).get(name)
@@ -122,42 +185,44 @@ def post_dft_assessment(state, config=None):
     )
     untrained_count = len(untrained_valid_ids)
     data_sufficient = untrained_count >= minimum
-    urgent_gs_finetune = bool(gs_error_high and untrained_count >= min(minimum, 20))
-    gs_converged = bool(gs_paired > 0 and not gs_error_high)
+    kinds = {tid: failure_kind(tasks[tid]) for tid in row["failed_task_ids"]}
+    high_loss = needs_failure_review(row["failed_tasks"], row["recovered_tasks"])
+    failure_review = any(kind not in TECHNICAL_FAILURES for kind in kinds.values())
+    role_review = any(labelled.get(tid) is not False for tid in kinds)
+    ordinary_failures = sorted(tid for tid in row["failed_task_ids"] if labelled.get(tid) is False)
+    gs_complete = (
+        gs_paired > 0 and gs_paired == len(gs_ids)
+        and {item["task_id"] for item in gs_e if item["comparison_status"] == "completed"} == gs_ids
+        and all(value is not None and math.isfinite(value) for value in (gs_e_mae, gs_f_rmse))
+        and not sampling_conflict
+    )
     gs_only_mode = bool(conv.get("gs_only_convergence_mode", True))
-    if urgent_gs_finetune or (
-        (gs_error_high or (sample_error_high and not gs_only_mode)) and data_sufficient
-    ):
-        route_hint = "finetune"
-    elif gs_converged and gs_only_mode:
+    gs_converged = gs_complete and gs_e_mae < energy_tol and gs_f_rmse < force_tol
+    if high_loss or failure_review or role_review or not gs_complete:
+        route_hint = "review"
+    elif gs_error_high or (sample_error_high and not gs_only_mode):
+        route_hint = "finetune" if data_sufficient else "accumulate_dft_or_explore"
+    elif gs_converged and (gs_only_mode or (
+        sample_f_rmse is not None and sample_f_rmse < force_tol
+        and sample_e_mae is not None and sample_e_mae < energy_tol
+    )):
         route_hint = "explore_or_converge"
-    elif gs_error_high or sample_error_high:
-        route_hint = "accumulate_dft_or_explore"
     else:
-        route_hint = "explore_or_converge"
+        route_hint = "accumulate_dft_or_explore"
     from phase_agent.analysis.phase.mp_global_ehull import (
-        CompetingPhaseRepo,
         compute_gs_global_dft_ehull,
+        reference_entries,
     )
 
-    mp_cfg = config.get("mp_competing_phases") or {}
-    competing_entries = list(state.get("mp_competing_dft_entries") or [])
-    repo_path = mp_cfg.get("shared_repo_path")
-    if not competing_entries and mp_cfg.get("enabled", True) and repo_path:
-        elements = {str(el) for rec in gs_records for el in (rec.get("composition") or {})}
-        if elements:
-            try:
-                competing_entries = CompetingPhaseRepo(repo_path).lookup(
-                    elements,
-                    (config.get("dft") or {}).get("parameters") or {},
-                    max_arity=int(mp_cfg.get("max_arity", 2)),
-                )
-            except (OSError, ValueError):
-                competing_entries = []
-    if competing_entries and gs_records:
-        gs_global_dft_ehull = compute_gs_global_dft_ehull(gs_records, competing_entries)
-    else:
-        gs_global_dft_ehull = {"status": "not_configured_or_missing_competing_phases"}
+    elements = {el for rec in gs_records for el in (rec.get("composition") or {})}
+    competing_entries, reference_status = reference_entries(state, config, elements)
+    gs_global_dft_ehull = (
+        {**compute_gs_global_dft_ehull(gs_records, competing_entries),
+         "reference_scope": reference_status}
+        if competing_entries and gs_records
+        else {"status": "no_gs_dft_records", "reference_scope": reference_status}
+        if not gs_records else reference_status
+    )
     export = next(
         (
             item
@@ -197,21 +262,28 @@ def post_dft_assessment(state, config=None):
             "gs_converged": gs_converged,
             "gs_only_convergence_mode": gs_only_mode,
             "data_sufficient_for_finetune": data_sufficient,
-            "urgent_gs_finetune": urgent_gs_finetune,
+            "gs_complete": gs_complete,
             "recommended_route_hint": route_hint,
-            "sampling_buffer_target": "60_to_100_frames_kmeans_pp_fps",
-            "convergence_rule": "本轮GS基态能量与受力误差均低于阈值且给定边界探索充分即可触发终验静态计算并收敛，减少不必要迭代。",
+            "convergence_rule": "基态误差均低于阈值后检查覆盖、稳定性和独立终验，不直接判定全局收敛。",
         },
         "failure_review": {
+            "requires_diagnosis": failure_review,
+            "failure_kinds": kinds,
+            "coverage_review": high_loss,
+            "sampling_coverage": _sampling_coverage(state, tasks, row, eligible) if high_loss else None,
+            "role_review": role_review,
+            "ordinary_failed_ids": ordinary_failures,
             "failure_fraction": row["failed_tasks"] / row["recovered_tasks"]
             if row["recovered_tasks"]
             else None,
             "majority_failed": row["failed_tasks"] > row["recovered_tasks"] * 0.5,
-            "instruction": "少量DFT失败直接排除；单批失败超过10个或占已回传计算超过20%时交由Simulation调查并报告，不自动重试或修改参数。未回传不算失败。",
+            "instruction": "仅自动排除原因明确的普通失败。未知原因、磁性、基态或身份不明需复核。失败率达到20%另查采样覆盖。",
         },
         "paired_structures": paired,
         "metrics": metrics,
+        "gs_expected_structures": len(gs_ids),
         "gs_paired_structures": gs_paired,
+        **({"gs_sampling_conflict": sampling_conflict} if sampling_conflict else {}),
         "gs_metrics": gs_metrics,
         "gs_global_dft_ehull": gs_global_dft_ehull,
         "sample_paired_structures": sample_paired,
@@ -229,6 +301,6 @@ def post_dft_assessment(state, config=None):
             )
         },
         "finetune_enabled": (config.get("mlip_finetune") or {}).get("enabled") is True,
-        "decision_requirement": "比较直接微调、已有结构池补DFT、新branch、收敛/停止四路，给出首选和其他方向暂不选的理由。人工经验将过大的受力误差视为重要微调依据；数据不足仍比较两条路径，补DFT与新branch按包含后续计算的预期增量收益和成本比较，覆盖和误差不作硬门槛。微调未启用只是执行条件。",
-        "instruction": "根据本轮与历史结果、原模型能量/力MAE及RMSE、相图变化、覆盖、收益、代表性、预算和记忆决策；不硬编码科学结论。区分科学收敛与预算/条件暂停，无新稳定相不等于收敛。参数错误不丢弃有效分析，不重复派发旧DFT，不自动训练或激活模型。",
+        "decision_requirement": "基态全部配对、误差超标且数据充足时准备微调。基态不完整或失败超限时复核，误差达标后仍需检查覆盖和终验。",
+        "instruction": "只处理未决的科学问题。区分预算暂停和收敛，不重复派发已计算任务。",
     }

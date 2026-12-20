@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
 
-from phase_agent.science.mlip.mace_worker import run_mace_worker
+from phase_agent.science.mlip.mace_worker import initial_feature_threshold, run_mace_worker
 
 
 def remote_model_references(model):
@@ -42,7 +42,9 @@ def remote_model_references(model):
                 for m in members
                 if str(m.get("remote_model_path") or m.get("model_path") or "") == name
             ),
-            model if name == main else {},
+            model
+            if name == main or (len(selected) == 1 and name == model.get("model_path"))
+            else {},
         )
         evidence.append(
             {"model_path": name, "sha256": row.get("sha256"), "size_bytes": row.get("size_bytes")}
@@ -108,6 +110,19 @@ def create_mlip_task_preparer(manager, phase_references, config):
             base_parameters["max_duplicate_trials"] = (config.get("mc_policy") or {}).get(
                 "max_duplicate_trials", 100
             )
+        monitor = model.get("collapse_monitor") or {}
+        params = current.get("parameters") or {}
+        threshold = monitor.get("feature_difference_threshold")
+        if params.get("refresh_feature_mode") == "record_only":
+            threshold = None
+        elif params.get("model_refresh_operation"):
+            threshold = monitor.get("hull_refresh_threshold", threshold if threshold is not None else 20.0)
+        elif current.get("relax_mc_bundle_id") or current["stage"] == "deep_search":
+            threshold = monitor.get("initial_relax_threshold", threshold)
+            if threshold is None:
+                threshold = initial_feature_threshold(
+                    model_path, model_paths, model.get("version"), base_parameters["mace_head"]
+                )
         current.update(
             {
                 "structure_id": structure_id,
@@ -146,29 +161,13 @@ def create_mlip_task_preparer(manager, phase_references, config):
                             if current["stage"] == "deep_search"
                             else {}
                         ),
-                        **deepcopy(current.get("parameters") or {}),
                         **(
-                            {
-                                "feature_difference_threshold": float(
-                                    (model.get("collapse_monitor") or {}).get(
-                                        "hull_refresh_threshold", 20.0
-                                    )
-                                )
-                            }
-                            if (current.get("parameters") or {}).get("model_refresh_operation")
-                            else {
-                                "feature_difference_threshold": float(
-                                    (model.get("collapse_monitor") or {}).get(
-                                        "initial_relax_threshold", 50.0
-                                    )
-                                )
-                            }
-                            if (
-                                current.get("relax_mc_bundle_id")
-                                or current["stage"] == "deep_search"
-                            )
+                            {"mace_default_dtype": model["mace_default_dtype"]}
+                            if model.get("mace_default_dtype")
                             else {}
                         ),
+                        **({"feature_difference_threshold": threshold} if threshold is not None else {}),
+                        **deepcopy(params),
                     },
                     "segment_budget": int(segment_budget) if segment_budget is not None else None,
                     **(
@@ -307,6 +306,10 @@ def execute_mlip_task(task):
         reject_relaxation,
     )
 
+    if job["operation"] == "relax" and task.get("initial_feature_warning") is True:
+        from phase_agent.science.mlip.initial_feature_warning import initial_relax_view
+
+        response = initial_relax_view(task, response)
     reason = relaxation_failure({**task, **response}, require_optimizer=job["operation"] == "relax")
     if reason:
         reject_relaxation(response, reason)

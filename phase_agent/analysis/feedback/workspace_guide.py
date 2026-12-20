@@ -148,6 +148,9 @@ def publish_epoch_guides(root, state):
                     pass
             version_list = "、".join(f"`{version}`" for version in versions)
             text = f"# {epoch}\n\n模型版本：{version_list}。任务和批次编号保持原登记。\n\n"
+            if root.name == "outputs":
+                _publish_bytes(directory / "README.md", text.encode("utf-8"))
+                continue
             template = (
                 root.name
                 if root.name in {"submissions", "analysis_outputs", "interaction_records"}

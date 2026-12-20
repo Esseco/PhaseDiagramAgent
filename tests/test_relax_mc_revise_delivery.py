@@ -1,4 +1,5 @@
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,9 +82,10 @@ def test_revise_unsent_delivery_keeps_task_identity_and_original_archive(tmp_pat
     )
 
 
-def test_minimal_revision_preserves_original_tasks_history_and_budget(tmp_path):
+@pytest.mark.parametrize("gpu_partition", [None, "v100m3"])
+def test_minimal_revision_preserves_original_tasks_history_and_budget(tmp_path, gpu_partition):
     _, _, config, context, action = fixture(tmp_path, count=3)
-    config["upload_batches_directory"] = str(tmp_path / "submissions")
+    config["upload_batches_directory"] = str(tmp_path / ("runs" if gpu_partition else "submissions"))
     plan_action = plan.attach_preview(action, context["event_state"], context, config)
     result = prepare_batch(action=plan_action, context=context)
     assert result["status"] == "prepared"
@@ -97,7 +99,7 @@ def test_minimal_revision_preserves_original_tasks_history_and_budget(tmp_path):
     control = SimpleNamespace(state_path=path, chat_handler=SimpleNamespace(lock=RLock()))
     from phase_agent.tools.relax_mc_batch.revise_delivery import minimize_registered_delivery
 
-    args = {"bundle_id": result["bundle_id"], "source_sha256": original_hash}
+    args = {"bundle_id": result["bundle_id"], "source_sha256": original_hash, "gpu_partition": gpu_partition}
     with pytest.raises(ValueError, match="remote_unsubmitted"):
         minimize_registered_delivery(control, confirmed_unsubmitted=False, **args)
     with pytest.raises(ValueError, match="original_delivery_conflict"):
@@ -106,6 +108,7 @@ def test_minimal_revision_preserves_original_tasks_history_and_budget(tmp_path):
         )
     revision = minimize_registered_delivery(control, confirmed_unsubmitted=True, **args)
     assert revision["status"] == "revised"
+    assert revision["gpu_partition"] == gpu_partition
     updated = read_json(path)
     assert updated["tasks"] == tasks
     assert checksum(original) == original_hash
@@ -116,6 +119,13 @@ def test_minimal_revision_preserves_original_tasks_history_and_budget(tmp_path):
             a["initial_state"]["budget_reservations"] == b["initial_state"]["budget_reservations"]
         )
         assert a["plan_checksum"] == b["plan_checksum"]
+        if gpu_partition:
+            assert b["stage_profiles"]["mlip_gpu"]["partition_pool"] == [gpu_partition]
+            assert b["stage_profiles"]["relax_mc_cpu"] == a["stage_profiles"]["relax_mc_cpu"]
+            assert b["workload"] == a["workload"]
+            assert b["runtime_source_checksums"]["run.py"] == sha256(
+                after.read("runtime/phase_agent/tools/relax_mc_batch/run.py")
+            ).hexdigest()
         assert [x["task_id"] for x in a["initial_state"]["tasks"]] == [
             x["task_id"] for x in b["initial_state"]["tasks"]
         ]

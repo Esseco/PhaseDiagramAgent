@@ -74,6 +74,22 @@ def _attach_legacy_staging(
         actions = [
             row["payload"].get("action") or {} for row in events if row["event"] == "claimed"
         ]
+        from phase_agent.tools.state.partial_refresh_staging import INCOMPLETE_ERROR, inspect
+
+        failures = [
+            row["payload"] for row in events
+            if row["event"] == "tool_returned" and row["payload"].get("outcome") == "failed"
+        ]
+        if (
+            len(actions) == len(failures) == 1
+            and failures[0].get("identity") == identity
+            and (failures[0].get("evidence") or {}).get("error") == INCOMPLETE_ERROR
+        ):
+            checks["abandoned_staging"] = inspect(
+                state_path, state, identity, actions[0], failures[0]["evidence"],
+                (attestation or {}).get("staging_directory"),
+            )
+            return checks
         if len(actions) == 1 and (
             ((actions[0].get("parameters") or {}).get("refresh_preview") or {}).get("refresh_scope")
             in {"frozen_baseline_hull_vertices", "trusted_baseline_hd_and_all_far"}
@@ -98,6 +114,19 @@ def _validate_checks(checks, resolution, attestation):
     if attestation.get("external_jobs") not in {"none_found", "registered_only", "not_applicable"}:
         raise ValueError("需核对外部作业；未知作业不能解除阻塞")
     staging = checks.get("abandoned_staging") or {}
+    if resolution == "verified_abandoned_staging" and staging.get("kind") == "abandoned_incomplete_refresh_staging":
+        if (
+            staging.get("submitted") is not False
+            or checks.get("task_count")
+            or checks.get("unregistered_returned_task_ids")
+            or checks.get("budget_reservations")
+            or attestation.get("external_jobs") != "not_applicable"
+            or attestation.get("output_inventory") != "abandoned_local_staging"
+            or type(attestation.get("external_cost")) not in (int, float)
+            or attestation.get("external_cost") != 0
+        ):
+            raise ValueError("incomplete_refresh_requires_verified_local_only_evidence")
+        return
     if (
         resolution == "verified_abandoned_staging"
         and staging.get("kind") == "abandoned_unsubmitted_refresh_staging"
@@ -368,6 +397,8 @@ def apply_reconciliation(state_path, state, plan_id, decision, *, reviewer_comme
         recovered_status = "reconciled_no_effect"
     elif plan["resolution"] == "verified_abandoned_staging":
         # Preserve old files and audit; no science output is registered or reused.
+        if (checks.get("abandoned_staging") or {}).get("kind") == "abandoned_incomplete_refresh_staging":
+            updated["model_refresh"].pop("input_authorization")
         if (checks.get("abandoned_staging") or {}).get(
             "kind"
         ) == "abandoned_region_generation_staging":

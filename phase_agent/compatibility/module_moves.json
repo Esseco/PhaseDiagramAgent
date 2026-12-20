@@ -61,7 +61,6 @@
   "phase_agent.decisions.calculation.decide_next_calculation": "phase_agent.tools.state.decide_next_calculation",
   "phase_agent.decisions.qbc_selection": "phase_agent.agents.reliability.selection",
   "phase_agent.decisions.qbc_selection.check_mlip_retrain_trigger": "phase_agent.agents.reliability.selection.check_mlip_retrain_trigger",
-  "phase_agent.decisions.qbc_selection.create_qbc_fixed_decisions": "phase_agent.agents.reliability.selection.create_qbc_fixed_decisions",
   "phase_agent.decisions.qbc_selection.decide_dft_actions": "phase_agent.agents.reliability.selection.decide_dft_actions",
   "phase_agent.decisions.qbc_selection.dft_round_policy": "phase_agent.agents.reliability.selection.dft_round_policy",
   "phase_agent.decisions.qbc_selection.recommend_post_mc_dft": "phase_agent.agents.reliability.selection.recommend_post_mc_dft",

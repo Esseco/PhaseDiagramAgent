@@ -33,6 +33,8 @@ def review(state, target_ids, client=None):
         target_ids
     ):
         raise ValueError("dft_recalculation_target_missing_or_duplicate")
+    if any(t.get("dft_discarded") for t in selected):
+        raise ValueError("dft_recalculation_attempts_exhausted")
     selected.sort(key=lambda t: t["task_id"])
     if any(
         t.get("stage") not in {"dft_single_point", "dft_relax"}
@@ -40,8 +42,13 @@ def review(state, target_ids, client=None):
         for t in selected
     ):
         raise ValueError("dft_recalculation_requires_failed_terminal_dft")
+    legacy_ids = {t["retry_task_id"] for t in selected if t.get("retry_task_id")}
     attempts = sorted(
-        [deepcopy(t) for t in tasks if t.get("retry_of") in selected_ids],
+        [
+            deepcopy(t)
+            for t in tasks
+            if t.get("retry_of") in selected_ids or t.get("task_id") in legacy_ids
+        ],
         key=lambda t: str(t.get("task_id")),
     )
     evidence = {
@@ -164,7 +171,7 @@ def review(state, target_ids, client=None):
     }
 
 
-def validate_action(action, state):
+def validate_action(action, state, *, before_simulation=False):
     params = action.get("parameters") or {}
     targets = action.get("target_ids") or []
     if params.get("repair_profile") != PROFILE:
@@ -198,17 +205,23 @@ def validate_action(action, state):
         and type(params["prepare_inputs_after_approval"]) is not bool
     ):
         raise ValueError("dft_recalculation_prepare_inputs_must_be_boolean")
-    from phase_agent.agents.simulation.contracts import SimulationDiagnosis
-
-    diagnosis = SimulationDiagnosis.model_validate(params.get("diagnosis"))
-    if "execution.operation_outcome" not in diagnosis.evidence:
-        raise ValueError("dft_recalculation_diagnosis_missing_evidence")
     result = review(state, targets)
-    if params.get("failure_evidence_digest") != result["review"]["failure_evidence_digest"]:
-        raise ValueError("dft_recalculation_evidence_changed")
-    if result["review"]["prior_attempts"]:
+    # Simulation binds both fields after the first scope and budget check.
+    if not before_simulation or {"diagnosis", "failure_evidence_digest"}.intersection(params):
+        from phase_agent.agents.simulation.contracts import SimulationDiagnosis
+
+        diagnosis = params.get("diagnosis")
+        evidence = SimulationDiagnosis.model_validate(diagnosis).evidence if diagnosis else ()
+        if "execution.operation_outcome" not in evidence:
+            raise ValueError("dft_recalculation_diagnosis_missing_evidence")
+        if params.get("failure_evidence_digest") != result["review"]["failure_evidence_digest"]:
+            raise ValueError("dft_recalculation_evidence_changed")
+    from phase_agent.evidence.task_failure_facts import retryable_tasks
+
+    eligible = retryable_tasks(state, max_retries=maximum)
+    if result["review"]["prior_attempts"] or not set(targets).issubset(eligible):
         raise ValueError("dft_recalculation_existing_retry_requires_review")
-    tasks = {t["task_id"]: t for t in state.get("tasks") or [] if t.get("task_id") in targets}
+    tasks = {target: eligible[target] for target in targets}
     if any(
         t.get("model_version") != state.get("active_model_version")
         or t.get("config_version") != state.get("confirmed_config_version")

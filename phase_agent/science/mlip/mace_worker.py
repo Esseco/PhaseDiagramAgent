@@ -1,4 +1,4 @@
-"""在 py-mace 环境中执行 MACE Relax 或 Process_AL_MC。"""
+"""在 py-mace 环境中执行 MACE Relax 或 mlip_kit.layered_mc。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,75 @@ import gzip
 import inspect
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+
+
+class RelaxedNaGeometry:
+    '''Use the accepted geometry for Na proposals, keeping the backend's site keys.'''
+
+    def _na_mapping(self):
+        from scipy.optimize import linear_sum_assignment
+
+        current = self.current_structure
+        sites = [self.na_template[i].frac_coords for i in self.na_site_indices]
+        atoms = [i for i, site in enumerate(current) if site.specie.symbol == "Na"]
+        if len(atoms) != self.na_occupation.count("Na") or len(sites) != len(self.na_occupation):
+            raise ValueError("relaxed_na_site_count_mismatch")
+        distances = self.na_template.lattice.get_all_distances(
+            sites, [current[i].frac_coords for i in atoms]
+        )
+        rows, cols = linear_sum_assignment(distances)
+        return {int(row): atoms[col] for row, col in zip(rows, cols)}
+
+    def _trial_na(self):
+        # A relaxed Na can change sites. Keep visited keyed by attempted inputs,
+        # but draw the next swap from the accepted geometry, never a rejected trial.
+        mapping = self._na_mapping()
+        actual = ["Na" if i in mapping else "Vac" for i in range(len(self.na_occupation))]
+        if actual != self.na_occupation:
+            print("MC Na remap", self.na_occupation, "->", actual, flush=True)
+            self.na_occupation = actual
+            self.current_key = self._na_key(actual)
+        return super()._trial_na()
+
+    def _structure_from_na_occ(self, occ):
+        if self.current_structure is None:
+            return self.structure.copy()
+
+        trial = self.current_structure.copy()
+        mapping = self._na_mapping()
+        sites = [self.na_template[i].frac_coords for i in self.na_site_indices]
+        occupied = {i for i, value in enumerate(self.na_occupation) if value == "Na"}
+        proposed = {i for i, value in enumerate(occ) if value == "Na"}
+        if set(mapping) != occupied:
+            raise ValueError("relaxed_na_occupation_mismatch")
+        removed, added = occupied - proposed, proposed - occupied
+        if len(removed) != 1 or len(added) != 1:
+            raise ValueError("expected_one_na_vacancy_swap")
+        atom = mapping[removed.pop()]
+        trial.replace(atom, trial[atom].species, sites[added.pop()],
+                      properties=trial[atom].properties, label=trial[atom].label)
+        return trial
+
+
+def preflight_mace_relax():
+    """Import the worker's actual dependencies without loading model weights."""
+    from mlip_kit.md.relax.mace_relax import relax_structure_mace
+    from mlip_kit.md.calculators import create_mace_calculator
+    from mlip_kit.md.dynamics._md_support import _copy_structure
+    from mlip_kit.layered_mc.engine import LayeredOxide_MCOrderingClass
+
+    if not callable(LayeredOxide_MCOrderingClass):
+        raise TypeError("layered_mc_backend_unavailable")
+    inspect.signature(relax_structure_mace).bind(
+        "structure", "model", output_path=None, device="cuda", head=None,
+        default_dtype="float64", fmax=0.05, steps=500, relax_cell=True, step_callback=None,
+    )
+    inspect.signature(create_mace_calculator).bind(
+        "model", device="cuda", head=None, default_dtype="float64"
+    )
+    if not callable(_copy_structure):
+        raise TypeError("mlip_kit_structure_adapter_unavailable")
 
 
 def _read_json(path: Path, default=None):
@@ -114,8 +182,8 @@ def _extrapolation_monitor_factory():
         Path(next(iter(spec.submodule_search_locations)))
         / "describers/data/m3gnet_models/matbench_mp_e_form/0/m3gnet"
     )
-    from Process_MLIP.direct_sampling.features import M3GNetEmbedding
-    from Process_MLIP.collapse_monitor import CollapseMonitor
+    from mlip_kit.al.monitoring.collapse_monitor import CollapseMonitor
+    from phase_agent.science.mlip.m3gnet_features import M3GNetEmbedding
     import tensorflow as tf
 
     tf.config.set_visible_devices([], "GPU")
@@ -128,8 +196,21 @@ def _extrapolation_monitor_factory():
     return lambda atoms: CollapseMonitor(atoms, encoder, stop_on_extrapolation=False)
 
 
-MACE_FEATURE_THRESHOLDS = (20.0, 50.0)
-VALID_FEATURE_THRESHOLDS = (1.0, 3.0, 20.0, 50.0)
+def initial_feature_threshold(model_path, model_paths, version, head):
+    """Only stock MH-1/omat_pbe uses the wider initial Relax and MC range."""
+    paths = model_paths or [model_path]
+    if len(paths) != 1 or head not in (None, "", "omat_pbe"):
+        return 50.0
+    name = PureWindowsPath(paths[0] or "").name.lower()
+    if name in {"mace-mh-1.model", "mh-1.model", "mh_1.model"}:
+        return 500.0
+    if not name and str(version).lower() in {"mace-mh-1", "mh-1", "mh_1"}:
+        return 500.0
+    return 50.0
+
+
+MACE_FEATURE_THRESHOLDS = (20.0, 30.0, 50.0, 500.0, 1000.0)
+VALID_FEATURE_THRESHOLDS = (1.0, 3.0, *MACE_FEATURE_THRESHOLDS)
 
 
 def _mace_monitor_factory(
@@ -146,7 +227,7 @@ def _mace_monitor_factory(
     from phase_agent.science.mlip.mace_collapse_monitor import mace_collapse_monitor_factory
 
     def load_calculator():
-        from Process_MLIP import create_mace_calculator
+        from mlip_kit.md.calculators import create_mace_calculator
 
         return create_mace_calculator(
             str(model_path), device=device, head=head, default_dtype=default_dtype
@@ -158,7 +239,7 @@ def _mace_monitor_factory(
 
 
 def _threshold_monitor_factory(threshold, *, model_path=None, mace_head=None, device="cpu"):
-    """Apply a scope-specific threshold (MACE 20/50 or legacy M3GNet 1/3)."""
+    """Apply a scope-specific threshold (MACE 20/30/50/500/1000 or legacy M3GNet 1/3)."""
     if isinstance(threshold, bool) or threshold not in VALID_FEATURE_THRESHOLDS:
         raise ValueError("invalid_feature_difference_threshold")
     if threshold in MACE_FEATURE_THRESHOLDS:
@@ -208,15 +289,21 @@ def run_mace_worker(job: dict) -> dict:
     operation = job["operation"]
     framework_name = str(parameters.get("framework") or "mace").lower()
     default_threshold = (
-        (20.0 if parameters.get("model_refresh_operation") else 50.0)
+        (20.0 if parameters.get("model_refresh_operation") else initial_feature_threshold(
+            job.get("model_path"), job.get("model_paths"), job.get("model_version"),
+            parameters.get("mace_head"),
+        ))
         if framework_name == "mace"
         else 1.0
     )
     feature_threshold = parameters.pop("feature_difference_threshold", default_threshold)
     if isinstance(feature_threshold, bool) or feature_threshold not in VALID_FEATURE_THRESHOLDS:
         raise ValueError("invalid_feature_difference_threshold")
-    if parameters.get("model_refresh_operation") and feature_threshold not in (1.0, 20.0):
+    is_refresh = bool(parameters.get("model_refresh_operation"))
+    if is_refresh and feature_threshold not in (1.0, 20.0, 30.0, 500.0, 1000.0):
         raise ValueError("model_refresh_feature_threshold_must_be_one")
+    if feature_threshold == 30.0 and not is_refresh:
+        raise ValueError("invalid_feature_difference_threshold")
     if operation == "predict":
         from phase_agent.science.mlip.predict_structure import predict_structure
 
@@ -226,6 +313,16 @@ def run_mace_worker(job: dict) -> dict:
             return run_inline_refresh(job, predict_structure, run_mace_worker)
         return predict_structure(job)
     if operation == "relax":
+        save_relax_traj = parameters.pop("save_relax_traj", False)
+        trajectory = []
+
+        def capture_step(atoms, monitor):
+            if save_relax_traj:
+                from pymatgen.io.ase import AseAtomsAdaptor
+
+                trajectory.append({"structure": AseAtomsAdaptor.get_structure(atoms).as_dict()})
+            return monitor(atoms)
+
         optimizer = parameters.pop("optimizer", "LBFGS")
         if optimizer != "LBFGS":
             raise ValueError("Standalone Relax requires LBFGS")
@@ -241,7 +338,7 @@ def run_mace_worker(job: dict) -> dict:
             raise ValueError("Relax task requires model_path or model_paths")
         framework = str(parameters.get("framework") or "mace").lower()
         if framework != "mace":
-            # Generic ASE path for the selectable local Process_MLIP factory.
+            # Generic ASE relaxation for non-MACE Joey calculators.
             from ase.io import read, write
             from ase.optimize import BFGS
             from phase_agent.science.mlip.model_interface import create_calculator
@@ -255,13 +352,12 @@ def run_mace_worker(job: dict) -> dict:
                     **parameters,
                     "framework": framework,
                     "model_name": parameters.get("model_name") or job.get("model_version"),
-                    "local_repo_path": parameters.get("local_repo_path"),
                 },
                 model_path=model_path,
             )
             optimizer = BFGS(atoms, logfile=None)
             monitor = _threshold_monitor_factory(feature_threshold)(atoms)
-            optimizer.attach(lambda: monitor(atoms), interval=1)
+            optimizer.attach(lambda: capture_step(atoms, monitor), interval=1)
             optimizer.run(
                 fmax=float(parameters.pop("fmax", 0.05)),
                 steps=int(parameters.pop("relax_steps", 500)),
@@ -269,6 +365,8 @@ def run_mace_worker(job: dict) -> dict:
             structure_path = output / "initial_relaxed.vasp"
             write(structure_path, atoms, format="vasp", direct=True)
             final_difference = monitor.check_final(atoms)
+            if trajectory:
+                _write_json_gzip(output / "initial_relax_traj.json", trajectory)
             from phase_agent.science.mlip.mace_collapse_monitor import compact_monitor_failures
             from phase_agent.tools.remote.integrity import file_checksum
 
@@ -295,7 +393,7 @@ def run_mace_worker(job: dict) -> dict:
                 "qbc": {"status": "not_available_single_model", "member_count": 1},
             }
 
-        from Process_AL_MC.relax import relax_structure_mace
+        from mlip_kit.md.relax.mace_relax import relax_structure_mace
 
         mace_head = parameters.pop("mace_head", None)
         if mace_head is None:
@@ -312,9 +410,29 @@ def run_mace_worker(job: dict) -> dict:
             source, format="vasp" if source.suffix.lower() == ".vasp" else None
         )
         device = parameters.pop("device", "cuda")
-        monitor = _call_threshold_monitor_factory(
-            feature_threshold, model_path=model_path, mace_head=mace_head, device=device
-        )(initial_atoms)
+        record_only = is_refresh and parameters.get("refresh_feature_mode") == "record_only"
+        if record_only:
+            from phase_agent.science.mlip.mace_collapse_monitor import RefreshFeatureRecorder
+
+            monitor = RefreshFeatureRecorder(initial_atoms)
+        else:
+            monitor = _call_threshold_monitor_factory(
+                feature_threshold, model_path=model_path, mace_head=mace_head, device=device
+            )(initial_atoms)
+        step_callback = monitor
+        if save_relax_traj:
+            class TrajectoryMonitor:
+                def __call__(self, atoms):
+                    return capture_step(atoms, monitor)
+
+                def check_final(self, atoms):
+                    return monitor.check_final(atoms)
+
+                @property
+                def failures(self):
+                    return monitor.failures
+
+            step_callback = TrajectoryMonitor()
         result = relax_structure_mace(
             job["structure_path"],
             model_path,
@@ -325,14 +443,23 @@ def run_mace_worker(job: dict) -> dict:
             fmax=parameters.pop("fmax", 0.05),
             steps=parameters.pop("relax_steps", 500),
             relax_cell=parameters.pop("relax_cell", True),
-            step_callback=monitor,
+            step_callback=step_callback,
         )
+        if trajectory:
+            _write_json_gzip(output / "initial_relax_traj.json", trajectory)
         from pymatgen.core import Structure
         from pymatgen.io.ase import AseAtomsAdaptor
-        from Process_AL_MC.MC_sample import _relaxation_input_identity
+        from mlip_kit.layered_mc.engine import _relaxation_input_identity
 
         monitor_result = result.get("extrapolation_monitor") or {}
-        if monitor_result:
+        if record_only:
+            import math as _math
+
+            score = monitor_result.get("final_feature_difference")
+            if type(score) not in (float, int) or not _math.isfinite(score) or score < 0:
+                raise ValueError("missing_refresh_feature_difference")
+            monitor_result.update(refresh_feature_mode="record_only", extrapolation_failure=None)
+        elif monitor_result:
             monitor_result["feature_difference_threshold"] = feature_threshold
             if isinstance(monitor_result.get("failures"), list):
                 from phase_agent.science.mlip.mace_collapse_monitor import (
@@ -391,7 +518,7 @@ def run_mace_worker(job: dict) -> dict:
             "choose mace/chgnet for MC or use the framework's dedicated MC adapter."
         )
 
-    from Process_AL_MC import LayeredOxide_MCOrderingClass
+    from mlip_kit.layered_mc import LayeredOxide_MCOrderingClass
 
     parameters.setdefault("save_relax_traj", True)
     mode = parameters.pop("mode", "Na_MC_input")
@@ -456,7 +583,7 @@ def run_mace_worker(job: dict) -> dict:
     if "relaxation_monitor_factory" not in accepted and not any(
         item.kind == inspect.Parameter.VAR_KEYWORD for item in accepted.values()
     ):
-        raise RuntimeError("mc_extrapolation_monitor_not_supported_by_installed_Process_AL_MC")
+        raise RuntimeError("mc_extrapolation_monitor_not_supported_by_installed_layered_mc")
     if not any(item.kind == inspect.Parameter.VAR_KEYWORD for item in accepted.values()):
         constructor = {key: value for key, value in constructor.items() if key in accepted}
     if (
@@ -464,8 +591,14 @@ def run_mace_worker(job: dict) -> dict:
         and getattr(LayeredOxide_MCOrderingClass, "MC_ENERGY_BASIS", None) != "main_model"
     ):
         raise RuntimeError("mc_backend_main_model_energy_required")
-    runner = LayeredOxide_MCOrderingClass(**constructor)
-    from Process_AL_MC.MC_sample import InitialExtrapolationFailure
+    runner_type = LayeredOxide_MCOrderingClass
+    if mode == "Na_MC_input":
+        class RelaxedNaRunner(RelaxedNaGeometry, LayeredOxide_MCOrderingClass):
+            pass
+
+        runner_type = RelaxedNaRunner
+    runner = runner_type(**constructor)
+    from mlip_kit.layered_mc.engine import InitialExtrapolationFailure
 
     try:
         returned = runner.run(structure=job["structure_path"], mode=mode, out_dir=output)

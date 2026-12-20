@@ -53,7 +53,16 @@ def load_editable_config_json(path, current_config: dict, *, default_storage=Non
     if not isinstance(config, dict):
         raise ValueError("文件必须包含 config JSON 对象。")
     _check_secrets(config)
+    history = config.get("history_dft")
+    if isinstance(history, dict) and "initial_batch" in (current_config.get("history_dft") or {}):
+        history.setdefault("initial_batch", "")
     _check_shape(current_config, config, "config")
+    if isinstance(history, dict) and history.get("initial_batch"):
+        from phase_agent.configuration.session.split_project_config import normalized_patch_value
+
+        history["initial_batch"] = normalized_patch_value(
+            "history_dft.initial_batch", history["initial_batch"], source
+        )
     config = dict(config)
     if "storage" not in config and default_storage is not None:
         config["storage"] = default_storage

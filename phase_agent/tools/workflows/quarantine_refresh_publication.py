@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 
 from filelock import FileLock
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+
 
 def quarantine_refresh_publication(state, state_path, scope_id):
     from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
@@ -21,7 +23,7 @@ def quarantine_refresh_publication(state, state_path, scope_id):
 
     updated, receipt = quarantine_refresh(state, scope_id)
     root = Path(state["analysis_output_directory"]).resolve()
-    if root.name != "analysis_outputs" or root.parent != Path(state_path).resolve().parent.parent:
+    if root.name != "analysis_outputs" or root.parent != workspace_root_from_state(state_path):
         raise ValueError("recovery_publication_root_invalid")
     epoch = model_epoch(state, receipt["baseline_model_version"])
     if not epoch:

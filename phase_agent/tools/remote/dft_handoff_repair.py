@@ -5,12 +5,13 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-import shutil
 from tempfile import TemporaryDirectory
 import zipfile
 
 from phase_agent.tools.remote.handoff_naming import package_folder
-from phase_agent.tools.remote.input_validation import validate_handoff, verification_summary
+from phase_agent.tools.remote.input_validation import _validate_handoff, validate_handoff, verification_summary
+from phase_agent.tools.remote.integrity import file_checksum
+from phase_agent.tools.remote.submission_handoff import dft_dispatch_command, write_dispatch_entry
 from phase_agent.tools.remote.transfer_bundle import MANIFEST, _safe_name, create_bundle
 
 
@@ -115,9 +116,9 @@ def repair_dft_handoff(
             "handoff": deepcopy(old),
             "submitted": False,
         }
-    if sha256(archive.read_bytes()).hexdigest() != expected_archive_sha256:
+    if file_checksum(archive) != expected_archive_sha256:
         raise ValueError("dft_repair_source_archive_changed")
-    if validate_handoff(archive.parent)["status"] != "passed":
+    if _validate_handoff(archive.parent, repair_source=True)["status"] != "repair_source_only":
         raise ValueError("dft_repair_source_invalid")
     parent = archive.parent.parent
     match = re.fullmatch(r"(.+)_Batch\d+_input", archive.parent.name)
@@ -167,6 +168,9 @@ def repair_dft_handoff(
                     continue
                 safe = _safe_name(name)
                 data = bundle.read(name)
+                if name == "submission_plan.json":
+                    plan["requires_dft_confirmation"] = True
+                    data = json.dumps(plan).encode("utf-8")
                 if name in scripts or any(
                     name == s.rsplit("/", 1)[0] + "/submit_gpu.sh" for s in scripts
                 ):
@@ -187,8 +191,8 @@ def repair_dft_handoff(
         identity = sha256()
         for source in files:
             identity.update(source.relative_to(staging).as_posix().encode())
-            identity.update(sha256(source.read_bytes()).digest())
-        if sha256(archive.read_bytes()).hexdigest() != expected_archive_sha256:
+            identity.update(bytes.fromhex(file_checksum(source)))
+        if file_checksum(archive) != expected_archive_sha256:
             raise ValueError("dft_repair_source_archive_changed_during_read")
         key = identity.hexdigest()[:16]
         folder = package_folder(parent, match.group(1), key)
@@ -197,8 +201,7 @@ def repair_dft_handoff(
                 new = Path(tmp) / folder.name
                 new.mkdir()
                 create_bundle(staging, files, new / "inputs.zip", kind="inputs")
-                for name in ("submit_all.sh", "dispatch_tasks.py"):
-                    shutil.copyfile(archive.parent / name, new / name)
+                write_dispatch_entry(new, (staging / scripts[0]).read_text(encoding="utf-8"))
                 validate_handoff(new)
                 new.rename(folder)
         verification = verification_summary(validate_handoff(folder))
@@ -207,6 +210,8 @@ def repair_dft_handoff(
         folder=str(folder),
         upload_archive=str(folder / "inputs.zip"),
         submit_script=str(folder / "submit_all.sh"),
+        requires_dft_confirmation=True,
+        command=dft_dispatch_command(folder / "inputs.zip"),
         dispatcher=str(folder / "dispatch_tasks.py"),
         return_directory=str(folder.with_name(folder.name[:-6] + "_output")),
         package_fingerprint=key,

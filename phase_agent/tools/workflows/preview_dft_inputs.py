@@ -7,6 +7,23 @@ from phase_agent.agents.reliability.selection.dft_round_policy import (
     dft_task_limit,
 )
 from phase_agent.tools.workflows.validate_dft_agent_decisions import validate_dft_agent_decisions
+from phase_agent.tools.budget.check_budget import history_only_dft
+
+DFT_ACTIONS = {"DFT_RELAX", "DFT_SINGLE_POINT"}
+
+
+def realized_dft_decisions(decisions, replaced, *, history_only, keep_replaced=False):
+    actual, gaps = [], []
+    for row in decisions:
+        candidate_id = row.get("candidate_id")
+        if candidate_id in replaced:
+            if not keep_replaced:
+                continue
+        elif history_only and row.get("action") in DFT_ACTIONS:
+            gaps.append(candidate_id)
+            row = {**row, "action": "DEFER", "reason": "历史 DFT 无合格替代，本次暂缓"}
+        actual.append(row)
+    return actual, gaps
 
 
 def stale_dft_preview(proposal):
@@ -24,7 +41,13 @@ def stale_dft_preview(proposal):
         # the input batch, which can only be created after approval.
         preview = params.get("dft_selection_preview")
     preview = preview or {}
-    return preview.get("schema_version") != 2 or not preview.get("selected_structures")
+    replacements = params.get("history_replacements") or {}
+    accounted_zero_tasks = preview.get("task_count") == 0 and bool(
+        replacements.get("matches") or preview.get("history_coverage_gaps")
+    )
+    return preview.get("schema_version") != 2 or not (
+        preview.get("selected_structures") or accounted_zero_tasks
+    )
 
 
 def preview_dft_inputs(action, state, config):
@@ -35,15 +58,32 @@ def preview_dft_inputs(action, state, config):
         or any(not isinstance(row, dict) for row in decisions)
     ):
         return None, "DFT 方案为空或格式无效；请重新提出具体结构优化方案。"
-    selected = [row for row in decisions if row.get("action") in {"DFT_RELAX", "DFT_SINGLE_POINT"}]
-    if not selected:
+    original = [row for row in decisions if row.get("action") in DFT_ACTIONS]
+    history = (action.get("parameters") or {}).get("history_replacements") or {}
+    matches = history.get("matches") or []
+    replaced = {row.get("candidate_id") for row in matches if isinstance(row, dict)}
+    if replaced - {row.get("candidate_id") for row in original}:
+        return None, "历史 DFT 替换与选点不一致。"
+    history_only = history_only_dft(config)
+    actual_decisions, gaps = realized_dft_decisions(decisions, replaced, history_only=history_only)
+    selected = [row for row in actual_decisions if row.get("action") in DFT_ACTIONS]
+    if not original:
         return None, "未选择实际 DFT 结构；不能生成输入文件。"
-    from phase_agent.tools.workflows.create_dft_selection_handler import registered_retry_input_ids
+    from phase_agent.tools.workflows.create_dft_selection_handler import (
+        registered_retry_input_ids,
+        static_ediff_per_atom,
+    )
+
+    from phase_agent.tools.workflows.post_mc_dft_policy import require_sampled_frames
 
     try:
+        require_sampled_frames(action, state)
         retry_inputs = registered_retry_input_ids(action, state)
+        static_ediff_per_atom(action.get("parameters") or {})
     except ValueError as error:
         return None, str(error)
+    if history_only and retry_inputs:
+        return None, "仅使用历史 DFT 的项目不生成重算输入。"
     try:
         max_tasks = dft_task_limit(config)
     except ValueError as error:
@@ -56,6 +96,9 @@ def preview_dft_inputs(action, state, config):
     qbc = deepcopy(config.get("qbc") or {})
     qbc["selection_policy"] = deepcopy((config.get("dft") or {}).get("selection") or {})
     qbc["budget_limits"] = deepcopy(config.get("budgets") or {})
+    if history_only:
+        # Keep uncertainty evidence, but defer points whose new calculations are disabled.
+        qbc.pop("extreme_uncertainty", None)
     from phase_agent.tools.workflows.create_dft_selection_handler import _state_candidates
 
     candidates = _state_candidates(state, None, {})
@@ -64,6 +107,8 @@ def preview_dft_inputs(action, state, config):
     available_phases = {row.get("phase") for row in candidates if row.get("phase")}
     selected_phases = {row.get("phase") for row in selected_rows if row.get("phase")}
     warnings = []
+    if gaps:
+        warnings.append(f"{len(gaps)} 个候选缺少合格历史 DFT，本轮暂缓。")
     if available_phases - selected_phases:
         warnings.append(
             "未覆盖相："
@@ -73,13 +118,13 @@ def preview_dft_inputs(action, state, config):
     metrics = build_qbc_candidate_metrics(candidates)["metrics"]
     try:
         validation = validate_dft_agent_decisions(
-            {"decisions": decisions, "source": action.get("decision_source", "llm_agent")},
+            {"decisions": actual_decisions, "source": action.get("decision_source", "llm_agent")},
             metrics,
             state,
             config=qbc,
             config_version=state.get("confirmed_config_version"),
             remaining_budget=float("inf"),
-            require_all_ground_states=True,
+            require_all_ground_states=not history_only,
         )
     except (KeyError, TypeError, ValueError) as error:
         return None, f"DFT 成本或筛选配置不完整：{error}"
@@ -114,7 +159,8 @@ def preview_dft_inputs(action, state, config):
     )
 
     from phase_agent.evidence.unknown_gs_dft import is_authorized_unknown_gs_scope
-    selected_ids = {row["candidate_id"] for row in selected}
+
+    selected_ids = {row["candidate_id"] for row in original}
     unknown_gs_scope = is_authorized_unknown_gs_scope(state, decisions)
     missing_review = (
         []
@@ -126,11 +172,12 @@ def preview_dft_inputs(action, state, config):
             missing_review
         )
     total = sum(row["relative_cost"] for row in accepted)
-    if not math.isfinite(total) or total <= 0:
+    if not math.isfinite(total) or total < 0 or (total == 0 and not (replaced or gaps)):
         return None, "DFT 成本尚未确定，不能以零成本批准。"
     return {
         "schema_version": 2,
-        "ground_state_policy": "all_eligible_gs_v1",
+        "ground_state_policy": "defer_unmatched_history_v1" if history_only else "all_eligible_gs_v1",
+        **({"history_coverage_gaps": gaps} if history_only else {}),
         "task_count": len(accepted),
         "registered_retry_input_ids": retry_inputs,
         "total_input_task_count": len(accepted) + len(retry_inputs),
@@ -153,6 +200,7 @@ def preview_dft_inputs(action, state, config):
         "single_point_count": sum(row["action"] == "DFT_SINGLE_POINT" for row in accepted),
         "relax_count": sum(row["action"] == "DFT_RELAX" for row in accepted),
         "candidate_ids": [row["candidate_id"] for row in accepted],
+        "candidate_costs": {row["candidate_id"]: row["relative_cost"] for row in accepted},
         "selected_structures": [
             {
                 "candidate_id": row.get("candidate_id"),

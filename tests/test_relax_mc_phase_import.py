@@ -1,5 +1,4 @@
 import json, threading
-from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from phase_agent.runtime import relax_mc_phase_import as module
@@ -15,7 +14,8 @@ def setup(tmp_path, monkeypatch):
     state = {
         "active_model_version": "m",
         "confirmed_config_version": "c",
-        "tasks": [{"task_id": "t", "status": "pending", "relax_mc_bundle_id": "b"}],
+        "tasks": [{"task_id": "t", "task_key": "relax", "status": "pending", "relax_mc_bundle_id": "b"}],
+        "budget_reservations": {"relax": {"status": "reserved", "reserved_cost": 1}},
         "relax_mc_batches": {
             "b": {
                 "status": "prepared",
@@ -51,7 +51,7 @@ def setup(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(module, "verify_transition", lambda *a: review)
     monkeypatch.setattr(
-        module, "materialize_verified_relax", lambda *a: {"results": [{"task_id": "t"}]}
+        module, "materialize_verified_relax", lambda *a: {"results": [{"task_id": "t", "task_key": "relax", "status": "completed"}]}
     )
 
     class Manager:
@@ -59,13 +59,6 @@ def setup(tmp_path, monkeypatch):
             self.data = None
 
     monkeypatch.setattr(module, "PhaseDataManager", Manager)
-
-    def reconcile(s, r):
-        updated = json.loads(json.dumps(s))
-        updated["tasks"][0]["status"] = "completed"
-        return {"state": updated, "reconciled": [{"status": "settled"}]}
-
-    monkeypatch.setattr(module, "reconcile_task_results", reconcile)
 
     def feedback(s, r, **k):
         s["phase_diagrams"] = {
@@ -83,6 +76,7 @@ def test_atomic_import_and_replay(tmp_path, monkeypatch):
     state = json.loads(path.read_text(encoding="utf8"))
     assert out["status"] == "relax_phase_imported" and out["submitted"] is False
     assert state["tasks"][0]["status"] == "completed"
+    assert state["budget_reservations"]["relax"]["status"] == "settled"
     assert state["relax_mc_batches"]["b"]["status"] == "partial_relax_imported"
     assert module.import_relax_phase(ctl, "b")["status"] == "already_imported"
 

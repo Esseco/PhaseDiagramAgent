@@ -82,7 +82,7 @@ def main(argv=None):
             state_path,
             scheduler=_scheduler(config),
             node_role=args.node_role,
-            limit=args.limit,
+            limit=args.limit, confirm_dft=args.confirm_dft,
         )
     else:
         result = read_runner_status(state_path, node_role=args.node_role)
@@ -112,6 +112,7 @@ def _parser():
     prepare.add_argument("--config-version", required=True)
     submit = sub.add_parser("submit")
     submit.add_argument("--limit", type=int)
+    submit.add_argument("--confirm-dft", help="本批 DFT 经用户明确确认后使用的一次性确认码")
     sub.add_parser("status")
     return parser
 

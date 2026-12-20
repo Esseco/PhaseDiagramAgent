@@ -109,7 +109,11 @@ def format_progress(state):
                     "当前阶段：微调已完成，等待Agent评估下一步。\n下一步：回复‘继续’，比较换模型、补DFT或核查方案。"
                 )
                 continue
-            report_path = Path(job["directory"]) / "results" / "cv_baseline_review.json"
+            holdout = "test_metrics" in (job.get("returned_results") or {})
+            scope = "留出测试集" if holdout else "K折"
+            report_path = Path(job["directory"]) / "results" / (
+                "test_baseline_review.json" if holdout else "cv_baseline_review.json"
+            )
             if (
                 handoff.get("stage") == "validation_prerequisites_required"
                 and report_path.is_file()
@@ -118,7 +122,7 @@ def format_progress(state):
                 saved = job.get("returned_results") or {}
                 if report.get("training_fingerprint") == saved.get("fingerprint"):
                     reasons.append(
-                        f"模型清单已齐。K折对比报告：{report_path}；匹配结构 {report['structures']}，力分量 {report['force_components']}。"
+                        f"模型清单已齐。{scope}对比报告见 {report_path}。匹配结构 {report['structures']}，力分量 {report['force_components']}。"
                     )
                     for name, unit in (
                         ("energy_per_atom", "meV/atom"),
@@ -127,12 +131,12 @@ def format_progress(state):
                         old, new = report["old"].get(name), report["new"].get(name)
                         if old and new and old.get("mae") is not None:
                             reasons.append(
-                                f"{name} MAE/RMSE：旧模型 {old['mae'] * 1000:.2f}/{old['rmse'] * 1000:.2f} → K折 {new['mae'] * 1000:.2f}/{new['rmse'] * 1000:.2f} {unit}。"
+                                f"{name} MAE/RMSE：旧模型 {old['mae'] * 1000:.2f}/{old['rmse'] * 1000:.2f} → {scope} {new['mae'] * 1000:.2f}/{new['rmse'] * 1000:.2f} {unit}。"
                             )
                     reasons.append(
                         "下一步方案："
                         + report["next_proposal"]
-                        + " K折报告不等同于最终模型独立测试，未激活。"
+                        + (" 主模型尚未激活。" if holdout else " K折报告不等同于最终模型独立测试，未激活。")
                     )
                     continue
             reasons.append(handoff["reason"])
@@ -158,7 +162,9 @@ def format_progress(state):
             issues = result.get("issues") or []
             if issues:
                 lines.append("当前缺项：" + "；".join(str(issue) for issue in issues) + "。")
-            if result.get("kfold_metrics"):
+            if result.get("test_metrics"):
+                lines.append("主模型测试集指标已登记。")
+            elif result.get("kfold_metrics"):
                 lines.append("交叉验证指标已登记。")
         if any(result.get("issues") for result in recovered):
             lines.append(

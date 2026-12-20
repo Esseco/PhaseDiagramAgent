@@ -276,6 +276,15 @@ def write_epoch_guide(epoch, selections=None):
                   "- [Main phase diagram](phase_diagram/latest/main.png)",
                   "- [D/H review](phase_diagram/latest/hd_cross.png)",
                   "- [Phase data and report](phase_diagram/latest/report.md)"]
+        from phase_agent.analysis.feedback.folder_navigation import voltage_notice
+
+        notice = voltage_notice(publication)
+        if notice:
+            lines.append(f"- {notice}")
+        elif "voltage_curve.png" in manifest["files"] and "voltage_curve_status.json" in manifest["files"]:
+            lines.append("- [Voltage](phase_diagram/latest/voltage_curve.png) · [CSV](phase_diagram/latest/voltage_curve.csv)")
+        if "ehull.png" in manifest["files"]:
+            lines.append("- [MLIP Ehull](phase_diagram/latest/ehull.png)")
     else:
         unavailable = {"epoch": epoch.name, "reason": status.get("reason", "publication or status missing")}
         lines += ["Main and D/H diagrams are not available as a verified complete publication.",
@@ -303,7 +312,14 @@ def write_epoch_guide(epoch, selections=None):
         for event in events:
             target = epoch / "phase_diagram" / event["directory"] / "README.md"
             if target.is_file():
-                lines.append(f"- [{event['directory']}](phase_diagram/{event['directory']}/README.md)")
+                relative = f"phase_diagram/{event['directory']}"
+                links = [f"[{event['directory']}]({relative}/README.md)"]
+                if (target.parent / "selection_pca.png").is_file():
+                    links.append(f"[PCA]({relative}/selection_pca.png)")
+                if (target.parent / "voltage_curve_status.json").is_file():
+                    from phase_agent.analysis.feedback.folder_navigation import voltage_notice
+                    links.append(voltage_notice(target.parent) or f"[Voltage]({relative}/voltage_curve.png)")
+                lines.append("- " + " · ".join(links))
         if not events:
             lines.append("No numbered steps have been recorded yet.")
     except (OSError, ValueError, KeyError, TypeError):
@@ -311,6 +327,53 @@ def write_epoch_guide(epoch, selections=None):
     lines += ["", "Historical reports and internal versions are retained in [history](../history/README.md); original paths remain readable through compatibility entries.", ""]
     _publish_bytes(epoch / "README.md", "\n".join(lines).encode("utf8"))
     return unavailable
+
+
+def _trend_links(latest, trends, prefix, scope):
+    from os.path import relpath
+
+    files = [("Energy MAE", "E_MAE_by_epoch.png"), ("Force MAE", "F_MAE_by_epoch.png"),
+             ("Values", "MAE_by_epoch.csv")]
+    links = []
+    for label, suffix in files:
+        path = trends / f"{prefix}_{suffix}"
+        if path.is_file():
+            links.append(f"[{label}]({Path(relpath(path, latest)).as_posix()})")
+    return [f"- {scope} · " + " · ".join(links)] if links else []
+
+
+def _refresh_legacy_round_view(root, latest, current, dft_ready, dft_status, round_report):
+    from os.path import relpath
+    from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
+
+    # The latest round view is model-bound; retain an old view in history when
+    # the current model or verified publication changes.
+    round_view = latest / "Round_Error"
+    if not round_view.is_dir():
+        return
+    round_identity = round_view / "identity.json"
+    try:
+        previous = _load(round_identity)
+    except (OSError, ValueError, TypeError):
+        previous = {}
+    identity_key = {"model_version": current, "version": dft_status.get("version") if dft_ready else None}
+    if round_view.exists() and previous != identity_key:
+        import uuid
+        history = root / "history" / "compatibility" / "round_error_latest"
+        history.mkdir(parents=True, exist_ok=True)
+        round_view.rename(history / uuid.uuid4().hex)
+    round_view.mkdir(parents=True, exist_ok=True)
+    _publish_bytes(round_identity, (json.dumps(identity_key, ensure_ascii=False, indent=2) + "\n").encode("utf8"))
+    if dft_ready:
+        for figure in ("energy_parity.png", "force_parity.png"):
+            _publish_bytes(round_view / figure, (latest / "dft_error" / figure).read_bytes())
+        description = "当前模型下已验证的同帧 DFT 结构汇总，可包含多个本轮 DFT 批次。\n"
+    else:
+        description = "当前模型尚无可靠同帧 DFT 对比：" + str(dft_status.get("reason", "缺少同帧数据")) + "\n"
+    if round_report.is_file():
+        link = Path(relpath(round_report, round_view)).as_posix()
+        description += f"\n[逐批次结果]({link})\n"
+    _publish_bytes(round_view / "README.md", ("# 本轮模型与 DFT 同帧误差图\n\n" + description).encode("utf8"))
 
 
 def write_latest_guide(root, state, results):
@@ -342,6 +405,18 @@ def write_latest_guide(root, state, results):
                          f"Model: `{current}`  ", f"Hull: `{identity.get('hull_version')}`", "",
                          "- [Main phase diagram](phase_diagram/main.png)",
                          "- [D/H review](phase_diagram/hd_cross.png)"]
+        from phase_agent.analysis.feedback.folder_navigation import voltage_notice
+
+        notice = voltage_notice(latest / "phase_diagram")
+        products = [("相图数据", "phase_diagram.csv"), ("MLIP Ehull", "ehull.png")]
+        if notice:
+            latest_lines.append(f"- {notice}")
+            products.append(("电压状态", "voltage_curve_status.json"))
+        else:
+            products.extend([("电压曲线", "voltage_curve.png"), ("电压数据", "voltage_curve.csv")])
+        for title, file in products:
+            if (latest / "phase_diagram" / file).is_file():
+                latest_lines.append(f"- [{title}](phase_diagram/{file})")
     else:
         latest_lines += ["Current phase diagrams are not ready.",
                          f"Reason: {status.get('reason', 'publication or status missing')}"]
@@ -357,46 +432,57 @@ def write_latest_guide(root, state, results):
         except (OSError, ValueError, TypeError):
             dft_status = {}
         dft_ready = False
-    # The latest round view is model-bound; retain an old view in history when
-    # the current model or verified publication changes.
-    round_view = latest / "Round_Error"
-    round_identity = round_view / "identity.json"
-    try:
-        previous = _load(round_identity)
-    except (OSError, ValueError, TypeError):
-        previous = {}
-    identity_key = {"model_version": current, "version": dft_status.get("version") if dft_ready else None}
-    if round_view.exists() and previous != identity_key:
-        import uuid
-        history = root / "history" / "compatibility" / "round_error_latest"
-        history.mkdir(parents=True, exist_ok=True)
-        round_view.rename(history / uuid.uuid4().hex)
-    round_view.mkdir(parents=True, exist_ok=True)
-    _publish_bytes(round_identity, (json.dumps(identity_key, ensure_ascii=False, indent=2) + "\n").encode("utf8"))
-    if dft_ready:
-        for figure in ("energy_parity.png", "force_parity.png"):
-            _publish_bytes(round_view / figure, (latest / "dft_error" / figure).read_bytes())
-        description = "当前模型下已验证的同帧 DFT 结构汇总，可包含多个本轮 DFT 批次。\n"
-    else:
-        description = "当前模型尚无可靠同帧 DFT 对比：" + str(dft_status.get("reason", "缺少同帧数据")) + "\n"
-    _publish_bytes(round_view / "README.md", ("# 本轮模型与 DFT 同帧误差图\n\n" + description + "\n[逐批次结果](../../round_dft_parity.md)\n").encode("utf8"))
-    latest_lines += ["", "## Current-model DFT error", "", "[Round_Error](Round_Error/README.md) · [Per-round selected DFT structures and model comparisons](../round_dft_parity.md)"]
-    if (latest / "Round_Error_E_MAE_by_epoch.png").is_file() and (latest / "Round_Error_F_MAE_by_epoch.png").is_file():
-        latest_lines += ["- [Energy MAE by epoch](Round_Error_E_MAE_by_epoch.png) · [Force MAE by epoch](Round_Error_F_MAE_by_epoch.png) · [Values and unavailable reasons](Round_Error_MAE_by_epoch.csv)"]
+    from phase_agent.analysis.feedback.output_paths import summary_paths
+
+    reports, trends = summary_paths(root)
+    round_report = reports / "round_dft_parity.md"
+    _refresh_legacy_round_view(root, latest, current, dft_ready, dft_status, round_report)
+    latest_lines += ["", "## Current-model DFT error", ""]
+    if round_report.is_file():
+        latest_lines.append(f"[Per-round DFT comparisons]({Path(relpath(round_report, latest)).as_posix()})")
+    latest_lines.extend(_trend_links(latest, trends, "Round_Error", "DFT"))
     if dft_ready:
         latest_lines += ["- [Energy parity](dft_error/energy_parity.png)",
                          "- [Force parity](dft_error/force_parity.png)",
                          "- [DFT error information](dft_error/metrics.json)"]
+        if (latest / "dft_error" / "qbc_error.png").is_file():
+            latest_lines.append("- [QBC vs force MAE](dft_error/qbc_error.png) · [CSV](dft_error/qbc_error.csv)")
     else:
         latest_lines += ["Current-model DFT error is not ready.",
                          f"Reason: {dft_status.get('reason', 'same-frame data not available')}"]
-    latest_lines += ["", "## K-fold fine-tuning (out-of-fold)", "", "[All training rounds and unavailable reasons](../training_parity.md)"]
-    if (latest / "KFold_Error_E_MAE_by_epoch.png").is_file() and (latest / "KFold_Error_F_MAE_by_epoch.png").is_file():
-        latest_lines += ["- [K-fold energy MAE by model epoch](KFold_Error_E_MAE_by_epoch.png) · [K-fold force MAE by model epoch](KFold_Error_F_MAE_by_epoch.png) · [Values and unavailable reasons](KFold_Error_MAE_by_epoch.csv)"]
+    from phase_agent.analysis.feedback.thermodynamic_publication import KIND, COMPOSITIONS
+
+    thermo_path = latest / f"{KIND}_status.json"
+    if thermo_path.is_file():
+        try:
+            thermo = _load(thermo_path)
+            latest_lines += ["", "## 0 K DFT composition stability", ""]
+            if thermo.get("status") == "completed":
+                manifest = validate_bundle(latest / KIND)
+                if manifest["version"] != thermo["version"] or manifest["identity"]["model_version"] != current:
+                    raise ValueError("Thermodynamic publication is stale")
+                latest_lines += [
+                    f"- [Composition Ehull (eV/atom)]({KIND}/{COMPOSITIONS})",
+                ]
+            else:
+                latest_lines.append(f"Stability results pending. {thermo.get('reason', '')}")
+        except (OSError, ValueError, KeyError, TypeError):
+            latest_lines.append("The current thermodynamic publication is unavailable.")
+    latest_lines += ["", "## Fine-tuning evaluation", ""]
+    training_report = reports / "training_parity.md"
+    if training_report.is_file():
+        latest_lines.append(f"[All training rounds and unavailable reasons]({Path(relpath(training_report, latest)).as_posix()})")
+    for prefix, scope in (("Test_Error", "Held-out test"), ("KFold_Error", "K-fold")):
+        latest_lines.extend(_trend_links(latest, trends, prefix, scope))
     try:
         training = _load(latest / "training_parity_status.json")
         if training.get("status") == "completed" and training.get("model_version") == current:
-            latest_lines += ["K-fold out-of-fold evaluation; not an independent test of the final model.", "- [Energy](KFold_Error/energy_parity.png)", "- [Forces](KFold_Error/force_parity.png)"]
+            holdout = training.get("evaluation_type") == "grouped_holdout"
+            prefix = "Test_Error" if holdout else "KFold_Error"
+            scope = "Main model on the held-out test set." if holdout else "K-fold out-of-fold evaluation; not an independent test of the final model."
+            latest_lines += [scope, f"- [Energy]({prefix}/energy_parity.png)", f"- [Forces]({prefix}/force_parity.png)"]
+            if training.get("loss_available") and (latest / prefix / "loss.png").is_file():
+                latest_lines.append(f"- [Training loss]({prefix}/loss.png)")
         else:
             latest_lines.append("Unavailable: " + str(training.get("reason", "model mismatch")))
     except (OSError, ValueError, TypeError):
@@ -404,8 +490,10 @@ def write_latest_guide(root, state, results):
     metadata = analysis_metadata_directory(root)
     index = Path(relpath(metadata / "output_index.md", latest)).as_posix()
     report = Path(relpath(metadata / "analysis_organization.json", latest)).as_posix()
-    latest_lines += ["", f"- [Project analysis index]({index})",
-                     f"- [Organization report]({report})", ""]
+    if (metadata / "output_index.md").is_file():
+        latest_lines.append(f"- [Project analysis index]({index})")
+    if (metadata / "analysis_organization.json").is_file():
+        latest_lines.append(f"- [Organization report]({report})")
     latest_lines += ["- [全部分析目录](../README.md)"]
     if (latest / "out_data").is_dir():
         latest_lines.append("- [当前导出表格](../out_data/)")
@@ -423,10 +511,10 @@ def publish_prepared_selection(state, record, record_path):
     if not directory:
         return {"status": "unavailable", "reason": "analysis_output_directory_unavailable"}
     root = Path(directory).resolve()
-    from phase_agent.analysis.feedback.output_paths import analysis_metadata_directory
+    from phase_agent.analysis.feedback.output_paths import analysis_metadata_directory, clean_output_root
 
     report_path = analysis_metadata_directory(root) / "analysis_organization.json"
-    if root.name != "analysis_outputs" or not root.is_dir():
+    if not root.is_dir() or (root.name != "analysis_outputs" and not clean_output_root(root)):
         return {"status": "unavailable", "reason": "analysis_organization_unavailable"}
     report = _load(report_path) if report_path.is_file() else {"migrations": [], "dft_selections": {}}
     epoch = model_epoch(state, record.get("model_version"))
@@ -511,6 +599,14 @@ def organize_analysis_outputs(state, directory):
     from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
 
     root = Path(directory).resolve()
+    from phase_agent.analysis.feedback.output_paths import clean_output_root
+
+    if clean_output_root(root) and root.is_dir():
+        # The legacy organizer rewrites epoch guides and relocates unrecognized
+        # top-level files. Clean projects already have a canonical layout.
+        from phase_agent.analysis.feedback.review_recovery import organize_clean_outputs
+
+        return organize_clean_outputs(state, root)
     if root.name != "analysis_outputs" or not root.is_dir():
         raise ValueError("analysis_output_root_must_be_registered_project_directory")
     latest = root / "latest"
@@ -532,19 +628,26 @@ def organize_analysis_outputs(state, directory):
     migrations = list(previous)
     from phase_agent.analysis.feedback.physical_layout import managed_alias, organize_physical_layout
 
-    sources = sorted(root.iterdir())
-    candidates = [source for source in sources if source.name not in {"latest", "out_data", "README.md", "history", "training_parity_index.json", "training_parity.md", "round_dft_parity.md"}
-                  and not (source.is_dir() and re.fullmatch(r"epoch\d+(?:-extrapolation_failed)?", source.name))]
-    referenced = _referenced_root_entries(state, root, candidates)
-    protected = []
-    # Never move a saved scientific or historical path without a reference migration.
-    for source in sources:
+    keep_root = {
+        "latest", "summary", "out_data", "README.md", "history",
+        "training_parity_index.json", "training_parity.md", "round_dft_parity.md",
+    }
+    candidates = []
+    for source in sorted(root.iterdir()):
         if managed_alias(root, source):
             continue
         if source.is_symlink() or source.is_junction():
             raise ValueError("analysis_symlink_not_supported:" + str(source))
-        if source.name in {"latest", "out_data", "README.md", "history", "training_parity_index.json", "training_parity.md", "round_dft_parity.md"} or (source.is_dir() and re.fullmatch(r"epoch\d+(?:-extrapolation_failed)?", source.name)):
+        if source.name in keep_root or (
+            source.is_dir() and re.fullmatch(r"epoch\d+(?:-extrapolation_failed)?", source.name)
+        ):
             continue
+        candidates.append(source)
+
+    # Never move a saved scientific or historical path without a reference migration.
+    referenced = _referenced_root_entries(state, root, candidates)
+    protected = []
+    for source in candidates:
         if source.name in referenced:
             protected.append({"path": str(source), "reference": referenced[source.name],
                               "reason": "referenced_by_saved_state"})
@@ -562,6 +665,8 @@ def organize_analysis_outputs(state, directory):
         _publish_bytes(report_path, (json.dumps({"migrations": migrations}, ensure_ascii=False, indent=2) + "\n").encode("utf8"))
     # Keep latest for current MLIP and current-model DFT error only.
     keep_latest = {"README.md", "phase_diagram", "phase_diagram_status.json", "dft_error", "dft_error_status.json", "out_data", "training_parity", "training_parity_status.json", "KFold_Error", "Round_Error", "Round_Error_E_MAE_by_epoch.png", "Round_Error_E_MAE_by_epoch.pdf", "Round_Error_F_MAE_by_epoch.png", "Round_Error_F_MAE_by_epoch.pdf", "Round_Error_MAE_by_epoch.csv", "Round_Error_MAE_by_epoch.json", "KFold_Error_E_MAE_by_epoch.png", "KFold_Error_F_MAE_by_epoch.png", "KFold_Error_MAE_by_epoch.csv", "KFold_Error_MAE_by_epoch.json"}
+    keep_latest.update(name.replace("KFold_Error", "Test_Error") for name in list(keep_latest) if name.startswith("KFold_Error"))
+    keep_latest.update({"thermodynamic_stability", "thermodynamic_stability_status.json"})
     latest_sources = [item for item in sorted(latest.iterdir()) if item.name not in keep_latest and not managed_alias(root, item)]
     latest_references = _referenced_root_entries(state, latest, latest_sources)
     for item in latest_sources:
@@ -578,7 +683,7 @@ def organize_analysis_outputs(state, directory):
         _publish_bytes(report_path, (json.dumps({"migrations": migrations}, ensure_ascii=False, indent=2) + "\n").encode("utf8"))
     # Do not leave an old model's complete bundle in the current-model view.
     # Preserve its bytes in internal history, unless a saved path still refers to it.
-    for kind in ("phase_diagram", "dft_error"):
+    for kind in ("phase_diagram", "dft_error", "thermodynamic_stability"):
         item = latest / kind
         if not item.exists():
             continue

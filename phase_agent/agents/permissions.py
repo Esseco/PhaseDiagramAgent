@@ -119,7 +119,49 @@ def execution_role_allowed(role):
     return role == "simulation"
 
 
-def necessary_roles(action, *, state=None, context=None):
+# Tool-level defaults shared by consultation startup and the draft review floor.
+_EXPLORATION = {"generate_branches", "allocate_mc_bohb", "select_candidates"}
+_RELIABILITY = {"select_dft_candidates", "update_mlip", "reevaluate_candidates"}
+
+
+def context_roles(tool, context):
+    """Evidence that needs independent review even for an otherwise fixed request."""
+    required = {}
+    if (
+        tool == "generate_branches"
+        and (context.get("branch_conditions") or {}).get("initial_relax_mc_required")
+    ) or (
+        tool in {"generate_branches", "select_dft_candidates", "update_mlip", "restart_failed_task"}
+        and (
+            context.get("round_budget_review_required")
+            or (tool != "restart_failed_task" and context.get("post_dft_assessment"))
+        )
+    ):
+        required = dict.fromkeys(
+            ("exploration", "reliability"), "initial or next-round scientific scope"
+        )
+    rounds = (context.get("reliability_extrapolation_rounds") or {}).get("rounds") or []
+    if any(isinstance(row, dict) and row.get("direct_sampling_required") is True for row in rounds):
+        required["reliability"] = "unresolved extrapolation recovery risk"
+    return required
+
+
+def initial_consult(tool, *, human_directed):
+    if tool in _EXPLORATION:
+        return ["exploration"]
+    if tool in _RELIABILITY:
+        return ["reliability"]
+    # Local preparation and retry scope can only be classified from the draft.
+    if human_directed or tool in {
+        "prepare_local_batch_files",
+        "pause_search",
+        "restart_failed_task",
+    }:
+        return []
+    return ["exploration", "reliability"]
+
+
+def necessary_roles(action, *, state=None, context=None, fixed_input=False):
     """Conservative floor for new scientific choices, never an action router."""
     from phase_agent.configuration.schema.action_state_schema import normalize_action
     from phase_agent.agents.simulation.program_checks import dft_input_record
@@ -134,18 +176,20 @@ def necessary_roles(action, *, state=None, context=None):
     point = (action.get("scientific_decision") or {}).get("point")
     if tool == "check_convergence" or action.get("post_dft_review") or point == "round_direction":
         required = dict(both)
-    elif tool in {"generate_branches", "allocate_mc_bohb", "select_candidates"}:
+    elif tool in _EXPLORATION:
         required = {"exploration": "new exploration scope or sampling allocation"}
-    elif tool in {"select_dft_candidates", "update_mlip", "reevaluate_candidates"}:
+    elif tool in _RELIABILITY:
         required = {"reliability": "DFT selection, model update or reliability judgement"}
+    elif tool == "restart_failed_task" and params.get("repair_profile") == "dft_recalculation":
+        required = {} if fixed_input else {"reliability": "DFT retry diagnosis and strategy"}
     elif tool == "prepare_local_batch_files":
         fixed_state = (
             state
             if (state or {}).get("tasks") is not None
             else context.get("registered_dft_inputs") or {}
         )
-        fixed = dft_input_record(action, fixed_state)
-        if fixed is not None and fixed["status"] == "passed":
+        fixed = None if fixed_input else dft_input_record(action, fixed_state)
+        if fixed_input or (fixed is not None and fixed["status"] == "passed"):
             required = {}
         elif params.get("mode") in {
             "parent_first_recovery_inputs",
@@ -155,6 +199,7 @@ def necessary_roles(action, *, state=None, context=None):
             "mc_energy_repair_inputs",
             "training_handoff_inputs",
             "dft_inputs",
+            "mp_competing_dft_inputs",
         }:
             required = {"reliability": "recovery/model/input scope not proven fixed"}
         elif params.get("mode") in {
@@ -177,14 +222,14 @@ def necessary_roles(action, *, state=None, context=None):
     }
     if domains == {"exploration", "reliability"}:
         required.update(both)
-    rounds = (context.get("reliability_extrapolation_rounds") or {}).get("rounds") or []
-    if any(row.get("direct_sampling_required") is True for row in rounds):
-        required["reliability"] = "unresolved extrapolation recovery risk"
+    required.update(context_roles(tool, context))
     return required
 
 
-def missing_role_reasons(action, advice, *, snapshot_id, state=None, context=None):
-    required = necessary_roles(action, state=state, context=context)
+def missing_role_reasons(
+    action, advice, *, snapshot_id, state=None, context=None, fixed_input=False
+):
+    required = necessary_roles(action, state=state, context=context, fixed_input=fixed_input)
     for opinion in advice:
         for role in opinion.get("handoff_roles") or []:
             required.setdefault(role, "specialist requested cross-domain review")

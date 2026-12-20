@@ -70,3 +70,30 @@ def test_approved_activation_avoids_recursive_copy_of_task_history():
     assert result["status"] == "activated"
     assert result["state"]["tasks"] is tasks
     assert result["state"]["active_model_version"] == "new"
+    assert state["candidate_models"]["new"]["status"] == "validated_candidate"
+    assert state["model_registry"] == {}
+    assert state["model_activation_history"] == []
+
+
+def test_history_pool_does_not_redirect_candidate_review_to_training(monkeypatch):
+    from phase_agent.tools.workflows.create_workflow_handlers import _update_mlip
+
+    def unexpected_training(*args, **kwargs):
+        raise AssertionError("candidate review must not prepare training")
+
+    monkeypatch.setattr(
+        "phase_agent.tools.workflows.prepare_remote_finetune.prepare_remote_finetune",
+        unexpected_training,
+    )
+    state = dict(active_model_version="old", active_model={"version": "old"},
+                 candidate_models={"new": dict(model={"version": "new", "dataset_version": "d1"},
+                     old_model_version="old", status="validated_candidate", validation=_validation())})
+    context = dict(event_state=state, effective_config={"history_dft": {"enabled": True}})
+    params = dict(action="ACTIVATE_CANDIDATE_MODEL", candidate_model_version="new")
+    action = {"parameters": params}
+    assert _update_mlip(action=action, context=context)["status"] == "awaiting_user_approval"
+    params["user_approval_reason"] = "approved test"
+    result = _update_mlip(action=action, context=context)
+    assert result["status"] == "activated"
+    assert result["state"]["active_model_version"] == "new"
+    assert result["state"]["model_refresh"]["status"] == "approval_required"

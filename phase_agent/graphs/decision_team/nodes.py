@@ -27,23 +27,6 @@ def consultation_plan(state, runtime: Runtime[DecisionTeamRuntime]):
         and "reliability" not in plan["consult"]
     ):
         plan = {**plan, "consult": [*plan["consult"], "reliability"]}
-    elif (
-        any(
-            isinstance(row, dict) and row.get("status") == "accepted"
-            for row in ((facts.get("state") or {}).get("remote_dft_sampling") or {}).values()
-        )
-        and not rounds
-        and ((facts.get("decision_context") or {}).get("post_mc_hull_decision_facts") or {}).get(
-            "unexplored_count", 0
-        )
-        == 0
-        and "exploration" in plan["consult"]
-    ):
-        plan = {**plan, "consult": [role for role in plan["consult"] if role != "exploration"]}
-    elif (facts.get("decision_context") or {}).get(
-        "skip_reliability_before_first_mc"
-    ) is True and "reliability" in plan["consult"]:
-        plan = {**plan, "consult": [role for role in plan["consult"] if role != "reliability"]}
     from phase_agent.runtime.turn_process import process_event
 
     process_event(
@@ -51,6 +34,18 @@ def consultation_plan(state, runtime: Runtime[DecisionTeamRuntime]):
         {"角色": plan["consult"], "问题": plan["question"], "snapshot_id": plan["snapshot_id"]},
     )
     return {"consultation": plan}
+
+
+def _record_advice(state, advice):
+    from phase_agent.agents.contracts import include_handoffs
+    from phase_agent.runtime.turn_process import process_event
+
+    process_event("探索专家建议" if advice["role"] == "exploration" else "可靠性专家建议", advice)
+    plan = state["consultation"]
+    return {
+        "consultation": {**plan, "consult": include_handoffs(plan["consult"], advice)},
+        "advice": [*state["advice"], advice],
+    }
 
 
 def exploration(state, runtime: Runtime[DecisionTeamRuntime]):
@@ -62,6 +57,7 @@ def exploration(state, runtime: Runtime[DecisionTeamRuntime]):
     client = getattr(runtime.context.agent_client, "expert_client", runtime.context.agent_client)
     concurrent = (
         getattr(client, "supports_concurrent_experts", False) is True
+        and not state.get("advice")
         and "reliability" in state["consultation"]["consult"]
     )
     executor = None
@@ -86,10 +82,7 @@ def exploration(state, runtime: Runtime[DecisionTeamRuntime]):
                 pending[1].cancel()
                 pending[0].shutdown(wait=True)
         raise
-    from phase_agent.runtime.turn_process import process_event
-
-    process_event("探索专家建议", advice)
-    return {"advice": [*state.get("advice", []), advice]}
+    return _record_advice(state, advice)
 
 
 def reliability(state, runtime: Runtime[DecisionTeamRuntime]):
@@ -105,10 +98,7 @@ def reliability(state, runtime: Runtime[DecisionTeamRuntime]):
             executor.shutdown(wait=True)
     else:
         advice = assess(runtime.context.expert_call, state["snapshot"], state["consultation"])
-    from phase_agent.runtime.turn_process import process_event
-
-    process_event("可靠性专家建议", advice)
-    return {"advice": [*state.get("advice", []), advice]}
+    return _record_advice(state, advice)
 
 
 def scientific_proposal(state, runtime: Runtime[DecisionTeamRuntime]):
@@ -116,52 +106,6 @@ def scientific_proposal(state, runtime: Runtime[DecisionTeamRuntime]):
 
     action = propose(runtime.context.proposal_call, runtime.context.payload)
     return {"proposal": action}
-
-
-def detect_expert_conflict(advice_list: list[dict]) -> bool:
-    """Trigger bounded rebuttal only when exploration and reliability directly oppose."""
-    by_role = {
-        row.get("role"): row.get("recommendation")
-        for row in advice_list or []
-        if isinstance(row, dict)
-    }
-    exp_rec = by_role.get("exploration")
-    rel_rec = by_role.get("reliability")
-    return exp_rec in {"explore", "deepen"} and rel_rec in {"finetune", "dft", "defer"}
-
-
-def _compact_summary(item: dict) -> dict:
-    return {
-        "role": item.get("role"),
-        "recommendation": item.get("recommendation"),
-        "assessment": str(item.get("assessment") or "")[:180],
-        "evidence_refs": list(item.get("evidence_refs") or [])[:8],
-    }
-
-
-def _run_conditional_rebuttal(client, snapshot: dict, advice_list: list[dict]) -> list[dict]:
-    from phase_agent.agents.contracts import RebuttalResponse, validate_rebuttal
-
-    summaries = [_compact_summary(item) for item in advice_list]
-    schema = RebuttalResponse.model_json_schema()
-    rebuttals = []
-    for role in ("exploration", "reliability"):
-        other = next((s for s in summaries if s["role"] != role), None)
-        own = next((s for s in summaries if s["role"] == role), None)
-        if not other or not own:
-            continue
-        request = {
-            "mode": "expert_rebuttal",
-            "agent_role": role,
-            "snapshot_id": snapshot["snapshot_id"],
-            "own_summary": own,
-            "peer_summary": other,
-            "allowed_tools": [],
-            "instruction": "Respond concisely (<=200 chars) to the peer specialist's conflicting recommendation.",
-            "output_contracts": {"rebuttal_response": schema},
-        }
-        rebuttals.append(validate_rebuttal(client(request), role=role, snapshot=snapshot))
-    return rebuttals
 
 
 def coordinated_proposal(state, runtime: Runtime[DecisionTeamRuntime]):
@@ -174,22 +118,6 @@ def coordinated_proposal(state, runtime: Runtime[DecisionTeamRuntime]):
     ):
         raise ValueError("Scientific evidence changed during expert consultation")
     advice = list(state.get("advice", []))
-    post_mc_orthogonal = bool(
-        ((state["snapshot"].get("facts") or {}).get("decision_context") or {}).get(
-            "post_mc_hull_decision_facts"
-        )
-    )
-    rebuttals = (
-        _run_conditional_rebuttal(runtime.context.expert_call, state["snapshot"], advice)
-        if not post_mc_orthogonal and detect_expert_conflict(advice)
-        else []
-    )
-    if rebuttals:
-        by_role = {r["role"]: r for r in rebuttals}
-        advice = [
-            {**a, **({"rebuttal": by_role[a["role"]]} if a.get("role") in by_role else {})}
-            for a in advice
-        ]
     action = state.get("proposal") if not advice else None
     if action is None:
         action = propose(
@@ -202,7 +130,6 @@ def coordinated_proposal(state, runtime: Runtime[DecisionTeamRuntime]):
         "snapshot_id": state["snapshot"]["snapshot_id"],
         "consultation": state["consultation"],
         "advice": advice,
-        **({"rebuttals": rebuttals} if rebuttals else {}),
     }
     return {"proposal": action}
 
@@ -246,6 +173,15 @@ def validate_proposal(state, runtime: Runtime[DecisionTeamRuntime]):
             "Invalid LLM action: LangGraph proposal validation failed: " + "; ".join(errors)
         )
         error.validation_errors = list(errors)
-        preserve_proposal_evidence(error, state["proposal"])
+        proposal = state["proposal"]
+        if isinstance(proposal, dict) and isinstance(proposal.get("parameters", {}), dict):
+            from phase_agent.policies.branch_conditions import operation_blocker
+
+            tool = proposal.get("tool") or proposal.get("action_type")
+            if tool in payload["allowed_tools"]:
+                error.operation_blocker = operation_blocker(
+                    proposal, (payload.get("decision_context") or {}).get("branch_conditions") or {}
+                )
+        preserve_proposal_evidence(error, proposal)
         raise error
     return {}

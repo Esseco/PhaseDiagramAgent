@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -10,7 +11,6 @@ from phase_agent.configuration.defaults.default_layered_search_config import (
 )
 from phase_agent.configuration.session.confirm_config_snapshot import confirm_config_snapshot
 from phase_agent.configuration.session.create_config_draft import create_config_draft
-from phase_agent.configuration.session.resolve_workspace_paths import default_workspace_storage
 from phase_agent.configuration.session.save_config_session import save_config_session
 from phase_agent.runtime.codex.offline import CodexOffline
 from phase_agent.runtime.local_project_launcher import create_project
@@ -24,7 +24,9 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
 ):
     root = tmp_path / "project"
     runtime = create_project(root, registry=tmp_path / "registry.json")
-    ref = root / "structures/reference_structures/O3.vasp"
+    settings = json.loads(runtime.read_text(encoding="utf-8"))
+    session_path = root / settings["config_session_path"]
+    ref = root / "inputs/references/O3.vasp"
     write(
         ref,
         Atoms(
@@ -41,7 +43,8 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
         "TM_ratio": {"Fe": 1},
     }
     cfg = default_layered_search_config(boundary=boundary, phase_references={"O3": str(ref)})
-    cfg["storage"] = default_workspace_storage(root)
+    cfg["storage"] = json.loads(session_path.read_text(encoding="utf-8"))["config"]["storage"]
+    structures = root / cfg["storage"]["paths"]["structures"]
     cfg["mlip"]["model_path"] = "/fake/model"
     cfg["calculation"]["mlip_version"] = "m0"
     cfg["mlip"]["name"] = "m0"
@@ -49,7 +52,7 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
         cfg["workflow"]["auto_approved_operations"] = ["generate_branches"]
         cfg["generation_actions"]["first_round_max_det_H"] = 1
     session = confirm_config_snapshot(create_config_draft(cfg), user_confirmed=True)
-    save_config_session(session, root / "parameters/config_session.json")
+    save_config_session(session, session_path)
     agent = CodexOffline(runtime)
 
     def forbidden(*args, **kwargs):
@@ -106,7 +109,7 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
     parent_dependent["parameters"]["regions"][0]["strategy"] = "composition"
     with pytest.raises(ValueError, match="initial_coverage_requires_coverage"):
         agent.propose(parent_dependent)
-    assert not list((root / "structures/candidate_structures").glob("**/*.vasp"))
+    assert not list(structures.glob("**/*.vasp"))
     if native_team:
         from phase_agent.agents.strategic.codex_team import CodexTeam
 
@@ -153,7 +156,7 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
         with pytest.raises(ValueError, match="codex_simulation_plan_required"):
             agent.propose(action)
         assert not agent.pending()["pending"]
-        assert not list((root / "structures/candidate_structures").glob("**/*.vasp"))
+        assert not list(structures.glob("**/*.vasp"))
         return
     if auto_authorized:
         from phase_agent.tools.step_runner.file_protocol import read_json
@@ -168,7 +171,7 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
             record["execution_result"]["simulation_report"]["scientific_completion_claimed"]
             is False
         )
-        assert list((root / "structures/candidate_structures").glob("**/*.vasp"))
+        assert list(structures.glob("**/*.vasp"))
         assert CodexTeam(agent.control).read()["status"] == "submitted"
         return
     assert result["reply"]["status"] == "awaiting_approval", result
@@ -180,7 +183,7 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
     assert plan["state_version"]
     assert "Relax" in plan["review_card"]["approval_boundary"]
     assert "report_path" in result
-    assert not list((root / "structures/candidate_structures").glob("**/*.vasp"))
+    assert not list(structures.glob("**/*.vasp"))
     response = agent.decide(
         "approve",
         plan_id=plan["plan_id"],
@@ -193,7 +196,7 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
     record = result["state"]["action_records"][-1]
     assert record["agent_proposal"]["decision_owner"] == "codex"
     assert record["agent_proposal"]["raw_action"]["decision_source"] == "codex"
-    assert list((root / "structures/candidate_structures").glob("**/*.vasp"))
+    assert list(structures.glob("**/*.vasp"))
     if native_team:
         trace = record["agent_proposal"]["raw_action"]["_decision_team"]
         assert (
@@ -210,7 +213,9 @@ def test_cold_project_codex_proposal_is_registered_without_project_model(
 def test_codex_context_projects_initial_perturbation_direct_ready(tmp_path):
     root = tmp_path / "project"
     runtime = create_project(root, registry=tmp_path / "registry.json")
-    ref = root / "structures/reference_structures/O3.vasp"
+    settings = json.loads(runtime.read_text(encoding="utf-8"))
+    session_path = root / settings["config_session_path"]
+    ref = root / "inputs/references/O3.vasp"
     write(
         ref,
         Atoms(
@@ -227,12 +232,12 @@ def test_codex_context_projects_initial_perturbation_direct_ready(tmp_path):
         "TM_ratio": {"Fe": 1},
     }
     cfg = default_layered_search_config(boundary=boundary, phase_references={"O3": str(ref)})
-    cfg["storage"] = default_workspace_storage(root)
+    cfg["storage"] = json.loads(session_path.read_text(encoding="utf-8"))["config"]["storage"]
     cfg["mlip"]["model_path"] = "/fake/model"
     cfg["calculation"]["mlip_version"] = "m0"
     cfg["mlip"]["name"] = "m0"
     session = confirm_config_snapshot(create_config_draft(cfg), user_confirmed=True)
-    save_config_session(session, root / "parameters/config_session.json")
+    save_config_session(session, session_path)
 
     agent = CodexOffline(runtime)
     empty_ctx = agent.context()

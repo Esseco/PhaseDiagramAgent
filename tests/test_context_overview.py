@@ -92,3 +92,38 @@ def test_read_only_overview_does_not_write(tmp_path):
     result = project_overview(state, None, None, publish=False)
     assert result["cache_status"] == "computed_read_only"
     assert {p.name for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "directory,analysis",
+    [
+        ("", "analysis_outputs"),
+        ("workflow_state", "analysis_outputs"),
+        ("state", "analysis_outputs"),
+        (".phase", "outputs"),
+        ("runtime", "outputs"),
+        ("current", "outputs"),
+    ],
+)
+def test_overview_uses_the_state_owning_workspace(tmp_path, directory, analysis):
+    root = tmp_path / "selected"
+    state = root / directory / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text("{}", encoding="utf-8")
+    overview = project_overview(state, None, None)
+    assert overview["detail_sources"]["analysis"] == str(root / analysis)
+    index = state.with_name("context_overview.json")
+    overview["detail_sources"]["analysis"] = str(tmp_path / "sibling")
+    index.write_text(json.dumps(overview), encoding="utf-8")
+    fresh = project_overview(state, None, None)
+    assert fresh["detail_sources"]["analysis"] == str(root / analysis)
+
+
+def test_standalone_run_named_current_uses_its_own_analysis(tmp_path):
+    run = tmp_path / "current"
+    run.mkdir()
+    state = run / "state.json"
+    state.write_text("{}", encoding="utf-8")
+    (run / "agent_runtime.json").write_text('{"state_path":"state.json"}', encoding="utf-8")
+    overview = project_overview(state, None, None, publish=False)
+    assert overview["detail_sources"]["analysis"] == str(run / "analysis_outputs")

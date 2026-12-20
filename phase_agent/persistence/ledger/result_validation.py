@@ -10,7 +10,37 @@ class InvalidScientificResult(ValueError):
         super().__init__(code)
 
 
-def validate_scientific_result(result):
+def history_refresh_composition(result, *, bound_task=None):
+    """Read the approved frame before any scientific ledger mutation."""
+    task = result if bound_task is None else bound_task
+    if bound_task is not None and result.get("history_replacement_ids") and not task.get("history_replacement_ids"):
+        raise InvalidScientificResult("history_replacement_binding_mismatch:history_replacement_ids")
+    if not task.get("history_replacement_ids") or result.get("status") != "completed":
+        return None
+    for key in ("history_replacement_ids", "structure_path", "input_structure_sha256"):
+        if bound_task is not None and key in result and result[key] != task.get(key):
+            raise InvalidScientificResult("history_replacement_binding_mismatch:" + key)
+    from collections import Counter
+    import hashlib
+    from pathlib import Path
+    from ase.io import read
+
+    path = Path(task.get("structure_path") or "")
+    try:
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != task.get("input_structure_sha256"):
+            raise InvalidScientificResult("history_replacement_input_unavailable_or_changed")
+        composition = dict(Counter(read(path).get_chemical_symbols()))
+    except InvalidScientificResult:
+        raise
+    except (OSError, ValueError, RuntimeError, IndexError, KeyError, TypeError) as error:
+        raise InvalidScientificResult("history_replacement_input_unavailable_or_changed") from error
+    output = (result.get("outputs") or {}).get("composition")
+    if output and output != composition:
+        raise InvalidScientificResult("history_replacement_composition_mismatch")
+    return composition
+
+
+def validate_scientific_result(result, *, bound_task=None):
     if not isinstance(result, dict):
         raise InvalidScientificResult("result_object_required")
     for key in (
@@ -50,6 +80,7 @@ def validate_scientific_result(result):
     if outputs is not None and not isinstance(outputs, dict):
         raise InvalidScientificResult("result_outputs_object_required")
     outputs = outputs or {}
+    history_refresh_composition(result, bound_task=bound_task)
     for key in (
         "phase_identification",
         "qbc",
@@ -95,13 +126,25 @@ def validate_scientific_result(result):
                 Element(symbol)
         except (ValueError, TypeError, KeyError):
             raise InvalidScientificResult("result_valid_elements_required") from None
+        task = result if bound_task is None else bound_task
+        parameters = task.get("parameters") or {}
+        # FP32 MACE can report a total and per-atom energy from separate reductions.
+        fp32_refresh = (
+            task.get("model_refresh_id")
+            and task.get("stage") == "relax_and_feature"
+            and parameters.get("model_refresh_operation") in {"predict", "relax"}
+            and parameters.get("mace_default_dtype") == "float32"
+            and outputs.get("mlip_name") == "MACE"
+            and task.get("model_version")
+            and outputs.get("mlip_version") == task["model_version"]
+        )
         if (
             outputs.get("energy") is not None
             and outputs.get("energy_per_atom") is not None
             and not isclose(
                 float(outputs["energy"]) / sum(composition.values()),
                 float(outputs["energy_per_atom"]),
-                abs_tol=1e-6,
+                abs_tol=5e-6 if fp32_refresh else 1e-6,
                 rel_tol=1e-8,
             )
         ):
@@ -109,7 +152,11 @@ def validate_scientific_result(result):
 
 
 def validate_result_binding(result, prior):
-    validate_scientific_result(result)
+    for key in ("mp_reference_id", "mp_reference_protocol", "mp_reference_repo",
+                "mp_reference_composition", "mp_material_id"):
+        if key in result and result[key] != prior.get(key):
+            raise InvalidScientificResult("result_binding_mismatch:" + key)
+    validate_scientific_result(result, bound_task=prior)
     for key in ("task_key", "structure_id", "stage", "config_version", "model_version"):
         if prior.get(key) is not None and key in result and prior[key] != result[key]:
             raise InvalidScientificResult("result_binding_mismatch:" + key)
@@ -119,4 +166,4 @@ def validate_result_binding(result, prior):
                     "input_structure_sha256", "model_sha256", "parent_decision_id"):
             if key in result and result[key] != prior.get(key):
                 raise InvalidScientificResult("result_binding_mismatch:" + key)
-    validate_scientific_result({**prior, **result})
+    validate_scientific_result({**prior, **result}, bound_task=prior)

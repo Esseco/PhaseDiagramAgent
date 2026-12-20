@@ -24,6 +24,8 @@ def refresh_identified_phases(state):
         if task.get("task_id"):
             by_task[task["task_id"]] = output
         if (
+            not task.get("history_replacement_ids")
+            and
             output.get("actual_phase")
             and (output.get("phase_identification") or {}).get("status") == "identified"
             and output.get("energy") is not None

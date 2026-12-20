@@ -6,6 +6,15 @@ DFT_STAGES = {"dft_single_point", "dft_relax"}
 SCOPE_FIELDS = ("model_version", "search_group_index", "parent_relax_round", "upload_operation_id")
 
 
+def is_dft_batch(batch, members):
+    """Resolve both direct Slurm batches and grouped transfer records."""
+    return (batch.get("requires_dft_confirmation") is True
+            or (batch.get("handoff") or {}).get("requires_dft_confirmation") is True
+            or batch.get("backend") == "atomate_vasp"
+            or batch.get("stage") in DFT_STAGES
+            or any(t.get("stage") in DFT_STAGES for t in members))
+
+
 def dft_round_scope(row):
     scope = {key: row.get(key) for key in SCOPE_FIELDS}
     # Retrying a returned failure starts a separate recovery attempt.
@@ -17,27 +26,37 @@ def dft_round_scope(row):
     return scope
 
 
-def dft_recovery_rounds(state):
+def dft_recovery_rounds(state, *, by_upload=False):
     groups = {}
     received = set(state.get("processed_task_ids") or []) | set(
         state.get("feedback_processed_task_ids") or []
     )
     received.update(row.get("task_id") for row in state.get("dft_dataset_records") or [])
     for task in state.get("tasks") or []:
-        if task.get("stage") in DFT_STAGES and task.get("task_id"):
+        if task.get("stage") in DFT_STAGES and task.get("task_id") and not task.get("mp_reference_id"):
             scope = dft_round_scope(task)
             key = json.dumps(scope, sort_keys=True)
-            group = groups.setdefault(key, {"scope": scope, "tasks": {}})
+            identity = key
+            if by_upload:
+                identity = json.dumps({**scope, "search_group_index": None}, sort_keys=True)
+            group = groups.setdefault(identity, {"scope": scope, "tasks": {}, "keys": set()})
+            group["keys"].add(key)
             group["tasks"][task["task_id"]] = task
     output = []
     for key, group in sorted(groups.items()):
+        if len(group["keys"]) == 1:
+            key = next(iter(group["keys"]))
+        else:
+            group["scope"] = json.loads(key)
         tasks = list(group["tasks"].values())
         # Legacy terminal task records are explicit evidence too, but a locally
         # cancelled task is not a returned DFT calculation.
         returned = [
             t
             for t in tasks
-            if t["task_id"] in received or t.get("status") in {"completed", "failed", "timeout"}
+            if t.get("status") != "cancelled" and (
+                t["task_id"] in received or t.get("status") in {"completed", "failed", "timeout"}
+            )
         ]
         cancelled = [t for t in tasks if t.get("status") == "cancelled"]
         pending = [
@@ -54,6 +73,7 @@ def dft_recovery_rounds(state):
         output.append(
             {
                 "scope_key": key,
+                **({"group_keys": sorted(group["keys"])} if len(group["keys"]) > 1 else {}),
                 "scope": group["scope"],
                 "expected_tasks": len(tasks),
                 "recovered_tasks": len(returned),

@@ -41,6 +41,11 @@ def test_exact_frame_model_and_threshold_are_bound(tmp_path):
         )["status"]
         == "failed"
     )
+    malformed = {"task_id": "bad", "model_version": "m", "outputs": ["bad"]}
+    state = {"tasks": [malformed], "scientific_feedback_errors": {"bad": {}}}
+    assert candidate_extrapolation(candidate, state)["status"] == "unknown"
+    state["tasks"].append(task(2.0, 1.0, True))
+    assert candidate_extrapolation(candidate, state)["status"] == "failed"
     frame.write_bytes(b"other")
     assert (
         candidate_extrapolation(candidate, {"tasks": [task(0.2, 1.0, False)]})["status"]

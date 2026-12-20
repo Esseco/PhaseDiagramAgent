@@ -232,13 +232,8 @@ def _business_state_is_clean_for_stale_checkpoint(state_path, *, pending_plan_id
     for key, reservation in (state.get("budget_reservations") or {}).items():
         if not isinstance(reservation, dict):
             return False
-        if (
-            reservation.get("stage") == "update_mlip"
-            and float(reservation.get("reserved_cost") or 0.0) == 0.0
-            and float(reservation.get("relative_cost") or 0.0) == 0.0
-            and not reservation.get("reconciliation_required")
-        ):
-            continue  # Zero-cost update_mlip handoff reservation is not an active HPC hold.
+        # Verified local training deliveries are settled before this check.
+        # A zero cost alone says nothing about a remote job's state.
         if is_refresh_planning_hold(state, key, reservation):
             continue  # Keep the allowance; fresh analysis decides its next use.
         if terminal_reservation_is_proven(state, key, reservation):

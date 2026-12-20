@@ -362,9 +362,15 @@ def _allocate_mc_bohb(*, action, context):
     )
     requested = list(dict.fromkeys(action.get("target_ids") or []))
     lifecycle = state.get("branch_batch") or {}
+    lifecycle_pool = (state.get("branch_hull_batches") or {}).get(
+        lifecycle.get("hull_version")
+    ) or {}
+    lifecycle_model = lifecycle_pool.get("model_version")
+    active_model = state.get("active_model_version")
+    stale_lifecycle = lifecycle_model and active_model and lifecycle_model != active_model
     frozen_batch = (
         lifecycle
-        if lifecycle.get("status") in ACTIVE_BRANCH_BATCH_STATES
+        if lifecycle.get("status") in ACTIVE_BRANCH_BATCH_STATES and not stale_lifecycle
         else (state.get("pending_branch_screening") or {})
     )
     frozen_ids = list(frozen_batch.get("branch_ids") or [])

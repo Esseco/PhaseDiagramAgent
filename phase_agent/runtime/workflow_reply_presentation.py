@@ -786,9 +786,10 @@ def _workflow_reply_body(result: dict, state_path, *, verbose=False) -> str:
                 )
             params = proposal.get("action_parameters") or {}
             preview = params.get("dft_selection_preview") or params.get("dft_input_preview") or {}
-            if not preview.get("task_count"):
+            replacements = preview.get("history_replacements") or []
+            if not preview.get("task_count") and not replacements:
                 return "DFT 旧方案缺少结构数量与成本预览，暂不可批准。请说“继续”刷新方案。"
-            if not preview.get("selected_structures"):
+            if not preview.get("selected_structures") and not replacements:
                 return "当前是旧 DFT 方案，缺少 Na/相/Ehull 清单及新版采点信息。请说“继续”刷新，未执行任务。"
             text = text.replace(
                 "建议：`select_dft_candidates`",
@@ -799,6 +800,10 @@ def _workflow_reply_body(result: dict, state_path, *, verbose=False) -> str:
                 ),
             )
             selected = preview.get("selected_structures") or []
+            if replacements:
+                text += "\n历史训练替换（原候选 → 历史结构）：\n" + "\n".join(
+                    f"- {row['candidate_id']} → {row['history_record_id']}" for row in replacements
+                )
             if params.get("plan_revision_notice"):
                 text += "\n方案修订：" + params["plan_revision_notice"]
             if selected:
@@ -1021,10 +1026,21 @@ def _format_workflow_reply_verbose(result: dict, state_path, *, verbose=False) -
         if training_inputs:
             lines = [
                 "建议：微调模型，生成超算训练提交文件",
-                "目的：按本轮分析准备committee、K折评估和全数据主模型训练输入。",
+            "按组划分训练、验证和测试集。委员共享划分，验证集用于早停，测试集用于评估主模型。",
                 "训练耗时：尚无训练实测，待估算；输入生成成本不代表超算训练成本。",
                 "批准后仅生成输入与GPU.sh，由你上传提交；不本机训练、不自动激活模型。",
             ]
+            raw = proposal.get("raw_action") or {}
+            history = (raw.get("parameters") or {}).get("history_dft_batch")
+            history_scope = raw.get("_history_dft_scope") or {}
+            if history:
+                names = [str(row.get("id")) for row in history.get("selected") or []]
+                lines.append(f"历史 DFT 第 {history.get('offline_round')} 轮使用 {history.get('method')}，本批 {len(names)} 帧，累计 {len(history.get('cumulative_ids') or [])} 帧。")
+                if names:
+                    lines.append("本批历史结构：" + "、".join(names))
+                lines.append("历史最终测试分区保留，训练监测不作为相图收敛证据。")
+            elif history_scope.get("status") == "unavailable":
+                lines.append("本次不使用历史 DFT：" + str(history_scope.get("reason") or "数据不可用"))
         if (
             proposed_tool == "prepare_local_batch_files"
             and (params := (proposal.get("raw_action") or {}).get("parameters") or {}).get("mode")
@@ -1544,7 +1560,7 @@ def _friendly_validation_errors(errors):
         "mc_requires_recovered_relax_and_current_hull": "尚未回收当前模型的弛豫结果并构建有效相图；先准备独立的 Relax 输入方案，提交并回收后再分配 MC",
         "duplicate_effective_decision": "相同任务已有占位或执行记录；需核对原任务与执行回执，本次未重复执行",
         "reserved_total_cost_limit": "预算不足",
-        "retry_target_not_failed_task": "重试目标不是失败的计算任务；历史动作记录不能作为 task_id",
+        "retry_target_not_failed_task": "请用可补跑的失败任务 ID，核对已有补跑回执和次数上限。历史动作记录不能作为 task_id",
         "calculation_stage_requires_one_structure_target": "单项计算动作必须指向一个结构；批量任务应先准备输入文件",
         "debug_mode_requires_remote_preparation": "调试模式只能准备远端计算输入，不在本地执行计算",
     }

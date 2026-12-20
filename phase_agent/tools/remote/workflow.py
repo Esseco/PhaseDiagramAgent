@@ -74,7 +74,7 @@ def sync_tasks(state_path, *, local_batch_root, remote_batch_root, transport):
     }
 
 
-def submit_remote(state_path, *, scheduler):
+def submit_remote(state_path, *, scheduler, confirm_dft=None):
     """Submit once; an uncertain previous attempt is queried before retry."""
     state = read_json(state_path, {}) or {}
     submitted = []
@@ -92,6 +92,12 @@ def submit_remote(state_path, *, scheduler):
                 continue
         if batch.get("status") != "synced" or batch.get("job_id"):
             continue
+        from phase_agent.tools.step_runner.submit_prepared_jobs import dft_submission_check
+
+        check = dft_submission_check(state, batch, confirm_dft)
+        if check:
+            write_json(state_path, state)
+            return {**check, "state": state, "submitted": submitted}
         batch["status"] = "submitting"
         write_json(state_path, state)
         try:

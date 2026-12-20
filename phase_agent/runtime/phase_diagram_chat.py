@@ -138,7 +138,7 @@ def _plot(
         points.append((2 * sodium / oxygen, energy, entry))
     if not points:
         raise ValueError("尚无可绘制的已验证相图数据")
-    from Process_Phasediagram import plot_phase_diagram
+    from mat_core.struct.phasediagram import plot_phase_diagram
     from phase_agent.evidence.model_epoch import model_epoch, model_epoch_label
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -225,7 +225,7 @@ def _plot(
             comparison_note = "\n对照图核查未完成：" + str(error)
     return (
         f"已绘制当前 {method.upper()} 相图（版本 {version}，{count} 个结构；分相已开启）。\n"
-        + f"数据所属模型：{epoch_label}。绘图：Process_Phasediagram（phase_hulls=True）。\n"
+        + f"数据所属模型：{epoch_label}。绘图：mat-core（phase_hulls=True）。\n"
         + "形成能按本图保留集合的端点归一化；H使用固定原始参考。\n"
         + f"文件夹：`{folder}`\n"
         + "\n".join(f"{path.suffix[1:].upper()}：`{path}`" for path in paths)

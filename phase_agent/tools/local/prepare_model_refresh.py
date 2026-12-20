@@ -14,6 +14,7 @@ from phase_agent.configuration.defaults.default_slurm_cluster_config import (
 from phase_agent.tools.budget.check_budget import check_budget
 from phase_agent.tools.budget.reserve_budget import reserve_owned_budget
 from phase_agent.tools.remote.manual_upload_runner import ManualUploadBatchRunner
+from phase_agent.tools.remote.batch_runner import _upload_eligible
 from phase_agent.tools.workflows.model_refresh_state import refresh_preview, fingerprint
 from phase_agent.science.mlip.slurm_executor import create_mlip_task_preparer
 
@@ -22,6 +23,17 @@ class RefreshUploadRunner(ManualUploadBatchRunner):
     def __init__(self, *args, refresh_id, wave, **kwargs):
         super().__init__(*args, **kwargs)
         self.refresh_id, self.wave = refresh_id, wave
+
+    def _upload_eligible(self, state, task):
+        # The frozen refresh targets already have exact frame and ledger checks.
+        frozen = (
+            self.task_ids is not None
+            and task.get("task_id") in self.task_ids
+            and task.get("model_refresh_id") == self.refresh_id
+            and task.get("model_refresh_wave") == self.wave
+            and task.get("stage") == "relax_and_feature"
+        )
+        return _upload_eligible(state, task, frozen_refresh=frozen)
 
     def _scope_tasks(self, tasks):
         return [
@@ -190,6 +202,8 @@ def prepare_model_refresh(*, action, context):
     reservation_started = perf_counter()
     for row in rows:
         path = Path(row["structure_path"])
+        if row["structure_id"] not in context["manager"].data["structures"]:
+            raise ValueError(f"刷新输入结构未登记：{row['structure_id']}")
         if (
             not path.is_file()
             or hashlib.sha256(path.read_bytes()).hexdigest() != row["structure_sha256"]
@@ -237,7 +251,14 @@ def prepare_model_refresh(*, action, context):
             "parameters": {
                 **relax_parameters,
                 "model_refresh_operation": row["operation"],
+                **({"refresh_feature_mode": "record_only"}
+                   if plan.get("refresh_feature_mode") == "record_only" else {}),
                 "model_refresh_wave": wave,
+                **(
+                    {"feature_difference_threshold": plan["feature_difference_threshold"]}
+                    if "feature_difference_threshold" in plan
+                    else {}
+                ),
                 **(
                     {
                         "refresh_force_threshold": 0.1
@@ -251,6 +272,8 @@ def prepare_model_refresh(*, action, context):
                 ),
             },
         }
+        if row.get("history_replacement_ids"):
+            task["history_replacement_ids"] = list(row["history_replacement_ids"])
         state.setdefault("tasks", []).append(task)
         state.setdefault("pending_tasks", []).append(task)
         tasks.append(task)
@@ -295,6 +318,7 @@ def prepare_model_refresh(*, action, context):
         stage_batch_sizes=((config.get("supercomputer") or {}).get("batch_sizes") or {}),
         stage_profiles=default_slurm_cluster_config(),
         task_preparer=portable_preparer,
+        task_ids={task["task_id"] for task in tasks},
     )
     batches = []
     while True:

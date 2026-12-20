@@ -372,9 +372,16 @@ def summary_payload(payload):
         bounded["extrapolation_review"] = deepcopy(refresh["extrapolation_review"])
         result["state"]["refresh_result_facts"] = bounded
         result["decision_context"]["refresh_result_facts"] = deepcopy(bounded)
-    # Validated invocation-local opinions must reach the coordinator even when
-    # expensive scientific tables are progressively loaded. They remain advice.
-    for key in ("expert_advice", "evidence_snapshot_id", "memory_context"):
+    # Keep the current choice and verified frame scope alongside the two opinions.
+    # Full candidate pools still require a separate evidence read.
+    for key in (
+        "expert_advice",
+        "evidence_snapshot_id",
+        "memory_context",
+        "post_mc_hull_decision_facts",
+        "remote_dft_sampling_ready",
+        "post_mc_dft_sampling_conflict",
+    ):
         if key in context:
             result["decision_context"][key] = deepcopy(context[key])
     result["decision_context"]["stage_snapshot"] = stage_snapshot(sources)

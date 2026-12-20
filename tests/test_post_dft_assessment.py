@@ -202,3 +202,48 @@ def test_reply_reports_metrics_and_directory_before_next_proposal():
     assert "DFT-round-0001" in full_reply
     assert reply.index("MAE/RMSE") < reply.index("已完成")
     assert "当前微调未启用" not in reply
+
+
+def test_gs_assignment_respects_current_sampling_and_recorded_selection_mode():
+    from phase_agent.tools.workflows.post_mc_dft_policy import register_sampling
+    from tests.test_remote_dft_sampling import _sample, _scoped_sampling_state
+
+    state = _scoped_sampling_state()
+    for bid in ("a", "b"):
+        sampling = _sample(bid)
+        sampling["selected"][0]["selection_mode"] = "phase_diagram_gs"
+        register_sampling(state, sampling)
+    for tid, digest in (("old", "a"), ("current", "b"), ("sample", "b")):
+        add_result(state, task_id=tid, version="m", energy_error=0.001, force_error=0.01)
+        state["tasks"][-1]["input_structure_sha256"] = digest * 64
+    state["tasks"][-1]["selection_mode"] = "weighted_kmeans_pp"
+
+    assessment = post_dft_assessment(state)
+    assert assessment["gs_paired_structures"] == 1
+    assert assessment["sample_paired_structures"] == 2
+    assert assessment["post_dft_decision_signals"]["gs_converged"] is True
+    del state["active_dft_sampling"]
+    ambiguous = post_dft_assessment(state)
+    assert ambiguous["gs_paired_structures"] == 0
+    assert "ambiguous_post_mc" in ambiguous["gs_sampling_conflict"]
+    assert not ambiguous["post_dft_decision_signals"]["gs_converged"]
+
+
+def test_one_good_gs_pair_cannot_mask_a_missing_or_failed_gs_comparison():
+    state = {}
+    add_result(state, task_id="g1", energy_error=0.001, force_error=0.01)
+    state["tasks"][0]["is_ground_state"] = True
+    add_result(state, task_id="g2", evaluator=False)
+    state["tasks"][1]["is_ground_state"] = True
+
+    for failed in (False, True):
+        if failed:
+            state["dft_dataset_records"].pop()
+            state["tasks"][1]["status"] = "failed"
+        assessment = post_dft_assessment(state)
+        assert assessment["gs_paired_structures"] == 1
+        assert assessment["gs_expected_structures"] == 2
+        assert assessment["gs_metrics"]["energy_per_atom"]["mae"] is not None
+        signals = assessment["post_dft_decision_signals"]
+        assert signals["gs_converged"] is False
+        assert signals["recommended_route_hint"] != "explore_or_converge"

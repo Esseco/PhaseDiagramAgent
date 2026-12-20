@@ -50,7 +50,7 @@ FIELD_COMMENTS = {
     "config.mlip.model_path": "超算端模型文件路径，仅作为元数据；本地 Agent 不加载该文件。",
     "config.mlip.framework": "MLIP框架（mace/sevennet/chgnet/orb/nep）。",
     "config.mlip.model_name": "本地MLIP模型预设或名称。",
-    "config.mlip.local_repo_path": "本地MLIP代码仓库路径；只读加载依赖。",
+    "config.mlip.local_repo_path": "旧配置兼容字段，运行时使用已安装的 Joey mlip-kit。",
     "config.budgets": "计算预算与限额。注意 relative_cost 是项目内部预算单位，不等同 GPU 小时。",
     "config.budgets.total_relative_cost": "历史成本字段；计算费用不设上限，实际与估算费用仍记录。",
     "config.budgets.enforcement": "advisory：获得相图优先，成本超标提示但继续；hard：显式严格限制。",

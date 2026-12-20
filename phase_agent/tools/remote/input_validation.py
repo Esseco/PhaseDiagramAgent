@@ -17,7 +17,9 @@ import zipfile
 from phase_agent.tools.remote.transfer_bundle import MANIFEST, _safe_name, checksum
 from phase_agent.tools.remote.transfer_limits import MAX_MANIFEST_BYTES, validate_capacity
 
-VALIDATOR_VERSION = 1
+from phase_agent.tools.slurm.hpc_policy import check_profiles, inspect_job
+
+VALIDATOR_VERSION = 3
 PACKAGE_CACHE_SIZE = 16
 TEXT_CACHE_SIZE = 2048
 MAX_TEXT_BYTES = 16 * 1024**2
@@ -200,7 +202,7 @@ def _missing_script_reference(name, data, names):
     return None
 
 
-def _validate_handoff(folder, *, kind="dispatch"):
+def _validate_handoff(folder, *, kind="dispatch", repair_source=False):
     """Validate immutable package + final entry files. Cache facts, never authority."""
     started = time.perf_counter()
     folder = Path(folder)
@@ -229,7 +231,7 @@ def _validate_handoff(folder, *, kind="dispatch"):
 
     try:
         archive_path = folder / current
-        signature = [VALIDATOR_VERSION, kind, checksum(archive_path)]
+        signature = [VALIDATOR_VERSION, (kind, repair_source), checksum(archive_path)]
         for name in ("submit_all.sh", entry):
             current = name
             if (folder / name).stat().st_size > MAX_CODE_BYTES:
@@ -250,6 +252,11 @@ def _validate_handoff(folder, *, kind="dispatch"):
             report["text_cache_hits"] += hit
             if issue:
                 fail(issue.pop("code"), name, **issue)
+            if name == "submit_all.sh" and not repair_source:
+                try:
+                    inspect_job((folder / name).read_bytes())
+                except ValueError as exc:
+                    fail("slurm_preflight", name, reason=str(exc))
         current = "inputs.zip"
         with zipfile.ZipFile(archive_path) as archive:
             rows = _inventory(archive)
@@ -312,10 +319,26 @@ def _validate_handoff(folder, *, kind="dispatch"):
                     report["text_cache_hits"] += hit
                     if issue:
                         fail(issue.pop("code"), current, **issue)
+                    if kind == "dispatch" and not repair_source and PurePosixPath(current).name == "task.json":
+                        from phase_agent.evidence.dft_round_status import DFT_STAGES
+
+                        if (json.loads(data).get("stage") in DFT_STAGES
+                                and plan.get("requires_dft_confirmation") is not True):
+                            fail("legacy_dft_confirmation_missing", current)
                     if text_kind in {".sh", ".sbatch"} and current in active_scripts:
                         missing = _missing_script_reference(current, data, names)
                         if missing:
                             fail("missing_script_reference", current, reference=missing)
+                        if not repair_source:
+                            try:
+                                inspect_job(data)
+                            except ValueError as exc:
+                                fail("slurm_preflight", current, reason=str(exc))
+                    if kind == "relax_mc" and current == "batch.json" and not repair_source:
+                        try:
+                            check_profiles(json.loads(data).get("stage_profiles", {}))
+                        except ValueError as exc:
+                            fail("slurm_preflight", current, reason=str(exc))
                 report["files_checked"] += 1
         # Refuse a result assembled while any of the final input bytes changed.
         if signature[2:] != [
@@ -330,7 +353,7 @@ def _validate_handoff(folder, *, kind="dispatch"):
             current,
             retryable_read=getattr(error, "winerror", None) in {32, 33},
         )
-    report.update(status="passed", elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
+    report.update(status="repair_source_only" if repair_source else "passed", elapsed_ms=round((time.perf_counter() - started) * 1000, 2))
     _remember(_packages, fingerprint, deepcopy(report), PACKAGE_CACHE_SIZE)
     return report
 

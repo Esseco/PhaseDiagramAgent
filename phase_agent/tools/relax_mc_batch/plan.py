@@ -14,7 +14,68 @@ from phase_agent.configuration.defaults.default_slurm_cluster_config import (
     default_slurm_cluster_config,
 )
 from phase_agent.analysis.cost.predict_runtime import predict_runtime
+from phase_agent.tools.budget.check_budget import history_only_dft
 from phase_agent.tools.budget.estimate_stage_cost import estimate_stage_cost
+
+
+def _external_refresh_view(state, diagram, version):
+    """Recover missing policy metadata only for a receipted, single-model import."""
+    refresh = state.get("model_refresh") or {}
+    receipt = refresh.get("external_receipt") or {}
+    if not receipt or diagram.get("energy_policy") is not None:
+        return state, diagram
+    if not (
+        refresh.get("status") == "completed"
+        and refresh.get("hull_source_policy") in (None, "current_model_only_v1")
+        and refresh.get("new_model_version") == version
+        and receipt.get("version") == refresh.get("refresh_hull_version") == diagram.get("version")
+        and diagram.get("version")
+        and receipt.get("entries") == len(diagram.get("entries") or [])
+        and receipt.get("coverage") == diagram.get("refresh_coverage")
+        and diagram.get("source_model_versions") is None
+        and diagram.get("mixed_model_versions") is None
+    ):
+        return state, diagram
+    policy = "current_model_only_v1"
+    return (
+        {**state, "model_refresh": {**refresh, "hull_source_policy": policy}},
+        dict(diagram, energy_policy=policy, mixed_model_versions=False,
+             source_model_versions=[version]),
+    )
+
+
+def _accepted_refresh_history(state, version, scope):
+    """Bind a user-selected refresh to its previously verified record digest."""
+    refresh = state.get("model_refresh") or {}
+    receipt = refresh.get("external_receipt") or {}
+    model = (state.get("phase_diagrams_by_model") or {}).get(version) or {}
+    excluded = set(scope["exclude_record_ids"])
+    entries = model.get("entries") or []
+    if not (
+        scope["version"] and scope["version"] == receipt.get("version")
+        == refresh.get("refresh_hull_version")
+        and refresh.get("status") == "completed"
+        and refresh.get("new_model_version") == version == state.get("active_model_version")
+        and model.get("status") == "completed" and model.get("model_version") == version
+        and model.get("refresh_coverage") == receipt.get("coverage")
+        and all(e.get("source_version") == version for e in entries)
+        and excluded <= {e["record_id"] for e in entries}
+    ):
+        raise ValueError("accepted_refresh_binding_changed")
+    selected = [e for e in entries if e["record_id"] not in excluded]
+    if not selected or len(selected) != receipt["entries"]:
+        raise ValueError("accepted_refresh_count_changed")
+    policy = "current_model_only_v1"
+    view = {**state, "model_refresh": {**refresh, "hull_source_policy": policy}}
+    # Only the records are exported. The worker computes a new hull after Relax.
+    subset = dict(model, entries=selected, energy_policy=policy,
+                  mixed_model_versions=False, source_model_versions=[version])
+    rows = _latest_diagram_history(view, subset, version)
+    identity = sorted((r["record_id"], r["structure_sha256"], r["phase"], r["energy"])
+                      for r in rows)
+    if payload_checksum(identity) != scope["digest"]:
+        raise ValueError("accepted_refresh_records_changed")
+    return rows
 
 
 def _latest_diagram_history(state, diagram, version):
@@ -96,6 +157,13 @@ def profiles(config):
     result = deepcopy(supplied or default_slurm_cluster_config())
     from phase_agent.tools.relax_mc_batch.files import coordinator_profile
 
+    from phase_agent.configuration.defaults.default_slurm_cluster_config import mlip_gpu_memory
+
+    for profile in result.values():
+        opts = profile.get("slurm_options", {})
+        partitions = profile.get("partition_pool") or [opts.get("partition")]
+        if "mem" in opts and set(profile.get("stages", ())).intersection({"relax_and_feature", "deep_search"}):
+            opts["mem"] = mlip_gpu_memory(partitions, opts.get("gres"), opts["mem"])
     result["relax_mc_cpu"] = coordinator_profile(result)
     return result
 
@@ -194,12 +262,16 @@ def registration_conflicts(action, facts):
 def relax_tasks(plan, config):
     settings = deepcopy((config.get("mlip") or {}).get("relax_parameters") or {})
     signature = _relax_signature(config)
+    adoption = plan.get("adopted_relax") or {}
+    existing_ids = adoption.get("task_ids_by_structure") or {}
     return [
         {
-            "task_id": "RELAX-"
-            + hashlib.sha256(
-                f"{plan['model_version']}:{signature}:{row['structure_id']}".encode()
-            ).hexdigest()[:12],
+            "task_id": existing_ids.get(row["structure_id"]) or (
+                "RELAX-" + hashlib.sha256(
+                    f"{plan['model_version']}:{signature}:{row['structure_id']}".encode()
+                ).hexdigest()[:12]
+            ),
+            **({"parent_decision_id": adoption["decision_id"]} if adoption else {}),
             "task_key": _relax_key(plan["model_version"], signature, row["structure_id"]),
             "stage": "relax_and_feature",
             "status": "pending",
@@ -209,6 +281,7 @@ def relax_tasks(plan, config):
             "model_version": plan["model_version"],
             "config_version": plan["config_version"],
             "parameters": deepcopy(settings),
+            **({"initial_feature_warning": True} if plan.get("initial_feature_warning") else {}),
             "atom_count": row["atom_count"],
             "planned_relative_cost": row["cost"],
             "relax_mc_bundle_id": plan["bundle_id"],
@@ -227,8 +300,10 @@ def diagnose(
     max_concurrent_jobs=None,
     phase_references=None,
     bundle_post_mc_dft=None,
-    max_dft_frames=100,
+    max_dft_frames=None,
     max_small_det_h=6,
+    adopted_relax=None,
+    accepted_refresh=None,
 ):
     from phase_agent.analysis.phase.energy_consistency import assert_snapshot_energy_consistency
     from phase_agent.policies.model_generation import new_model_search_errors
@@ -385,8 +460,13 @@ def diagnose(
     ):
         raise ValueError("latest_hull_not_ready")
     latest_policy = latest_required and bool(diagram.get("entries"))
+    if accepted_refresh is not None and not latest_policy:
+        raise ValueError("accepted_refresh_requires_history")
+    if latest_policy and accepted_refresh is None:
+        state, diagram = _external_refresh_view(state, diagram, version)
     history = (
-        _latest_diagram_history(state, diagram, version)
+        _accepted_refresh_history(state, version, accepted_refresh)
+        if accepted_refresh is not None else _latest_diagram_history(state, diagram, version)
         if latest_policy
         else [
             deepcopy(row)
@@ -510,7 +590,7 @@ def diagnose(
     def job_count(count, size, stage):
         if not count:
             return 0
-        if len(gpu_profile(effective_profiles, stage).get("partition_pool") or []) == 2:
+        if gpu_profile(effective_profiles, stage).get("partition_pool") and stage == "relax_and_feature":
             size = balanced_batch_size(count, size)
         return math.ceil(count / size)
 
@@ -535,17 +615,50 @@ def diagnose(
     }
     small_det_limit = int(max_small_det_h)
     small_supercell_only = all(int(b.get("det_H") or 1) <= small_det_limit for b in selected)
+    if bundle_post_mc_dft is True and history_only_dft(config):
+        raise ValueError("history_only_dft_disallows_bundled_dft")
+    if bundle_post_mc_dft is True and (config.get("history_dft") or {}).get("enabled") is True:
+        raise ValueError("historical_dft_matching_requires_post_mc_selection_review")
     if bundle_post_mc_dft is True and not small_supercell_only:
         raise ValueError("bundle_post_mc_dft_requires_small_supercells")
-    bundled_dft = (
-        bool((config.get("workflow") or {}).get("bundle_small_supercell_post_mc_dft"))
-        and small_supercell_only
-        if bundle_post_mc_dft is None
-        else bool(bundle_post_mc_dft)
+    bundled_dft = bundle_post_mc_dft is True
+    from phase_agent.agents.reliability.selection.dft_round_policy import (
+        dft_task_limit,
+        round_dft_tasks,
     )
-    if bundled_dft and not (1 <= int(max_dft_frames) <= 100):
-        raise ValueError("max_dft_frames_must_be_1_to_100")
+    from phase_agent.science.qbc.remote_dft_sampling import (
+        INITIAL_DIRECT_POLICY, TRAJECTORY_SAMPLING_POLICY,
+    )
+    from phase_agent.policies.branch_conditions import first_mlip_search_pending
+
+    target = dft_task_limit(config)
+    if bundled_dft and max_dft_frames is not None:
+        if type(max_dft_frames) is not int or max_dft_frames < 1:
+            raise ValueError("max_dft_frames_must_be_positive")
+        target = min(target, max_dft_frames)
+
+    preselected_dft = [
+        {
+            "task_id": task["task_id"],
+            "structure_path": task.get("structure_path"),
+            "sha256": task.get("input_structure_sha256"),
+        }
+        for task in round_dft_tasks(state, config)
+        if task.get("status") not in {"failed", "rejected", "superseded"}
+    ]
+    for row in preselected_dft:
+        path = row["structure_path"]
+        if not path or not row["sha256"] or not Path(path).is_file():
+            raise ValueError("relax_mc_preselected_dft_geometry_missing:" + row["task_id"])
+        if file_checksum(path) != row["sha256"]:
+            raise ValueError("relax_mc_preselected_dft_geometry_mismatch:" + row["task_id"])
+
     plan = {
+        "dft_sampling_policy": (
+            INITIAL_DIRECT_POLICY if first_mlip_search_pending(state) else TRAJECTORY_SAMPLING_POLICY
+        ),
+        "dft_sample_target": target,
+        "preselected_dft": sorted(preselected_dft, key=lambda row: row["task_id"]),
         "schema_version": 1,
         "config_version": config_version,
         "model_version": version,
@@ -560,13 +673,22 @@ def diagnose(
         "historical_unidentified_required_ids": unknown_ids,
         **(
             {
-                "history_energy_policy": diagram["energy_policy"],
+                "history_energy_policy": ("current_model_only_v1" if accepted_refresh is not None
+                                          else diagram["energy_policy"]),
+                **({"accepted_refresh": deepcopy(accepted_refresh)} if accepted_refresh is not None else {}),
                 "history_model_rounds": deepcopy(state["upload_layout"]["model_rounds"]),
             }
             if latest_policy
             else {}
         ),
         "bootstrap_first_mc": bootstrap,
+        "initial_feature_warning": (
+            bootstrap
+            and first_mlip_search_pending(state)
+            and str(model.get("framework", "mace")).lower() == "mace"
+            and not model.get("dataset_version")
+            and model.get("epoch") in (None, 0, "epoch0")
+        ),
         "require_hull_before_first_mc": True,
         "model_references": {
             "model_path": main,
@@ -593,7 +715,7 @@ def diagnose(
                     "enabled": True,
                     "small_supercell_only": True,
                     "max_small_det_h": small_det_limit,
-                    "max_dft_frames": int(max_dft_frames),
+                    "max_dft_frames": target,
                     "selection_policy": "final_hull_gs_first_then_weighted_kmeans",
                 },
             }
@@ -619,10 +741,17 @@ def diagnose(
         "seed": int((config.get("run") or {}).get("seed", 42)),
         "batch_sizes": {"relax_and_feature": relax_size, "deep_search": mc_size},
     }
+    if adopted_relax:
+        if set(adopted_relax["task_ids_by_structure"]) != {row["structure_id"] for row in structures}:
+            raise ValueError("adopted_relax_structure_scope_changed")
+        plan["adopted_relax"] = deepcopy(adopted_relax)
     plan["checksum"] = payload_checksum(plan)
     plan["bundle_id"] = "relax-mc-" + plan["checksum"].split(":")[-1][:16]
     future = relax_tasks(plan, config)
-    existing = {r.get("task_key") for r in state.get("tasks") or []}
+    adopted_ids = set((adopted_relax or {}).get("task_ids_by_structure", {}).values())
+    existing = {
+        r.get("task_key") for r in state.get("tasks") or [] if r.get("task_id") not in adopted_ids
+    }
     if any(row["task_key"] in existing for row in future):
         raise ValueError(
             "recommended structures already have Relax tasks; do not duplicate the original pipeline"
@@ -639,6 +768,7 @@ def frozen_plan_matches(action, state):
         preview.get("config_version") == state.get("confirmed_config_version")
         and preview.get("model_version") == state.get("active_model_version")
         and preview.get("branch_ids") == action.get("target_ids")
+        and preview.get("accepted_refresh") == action["parameters"].get("accepted_refresh")
         and preview["checksum"]
         == payload_checksum(
             {key: value for key, value in preview.items() if key not in {"checksum", "bundle_id"}}
@@ -661,9 +791,11 @@ def attach_preview(action, state, context, config):
         context.get("config_version") or state.get("confirmed_config_version"),
         max_concurrent_jobs=params.get("max_concurrent_jobs"),
         phase_references=context.get("phase_references"),
+        accepted_refresh=params.get("accepted_refresh"),
         bundle_post_mc_dft=params.get("bundle_post_mc_dft"),
-        max_dft_frames=int(params.get("max_dft_frames", 100)),
+        max_dft_frames=params.get("max_dft_frames"),
         max_small_det_h=int(params.get("max_small_det_h", 6)),
+        adopted_relax=context.get("adopted_relax"),
     )
     result.setdefault("parameters", {})["relax_mc_preview"] = plan
     result["budget"] = plan["estimated_relative_cost_upper"]
@@ -674,6 +806,9 @@ def attach_preview(action, state, context, config):
 
 
 def batch_facts(state):
+    from phase_agent.analysis.feedback.review_recovery import externally_finished
+
+    recovered = externally_finished(state)
     return [
         {
             **{
@@ -699,6 +834,9 @@ def batch_facts(state):
                 )
             },
             "return_available": Path(row.get("expected_results_archive") or "").is_file(),
+            **({"status": "external_completed_pending_verification",
+                "ledger_status": row.get("status"), "script_path": None, "upload_archive": None}
+               if row.get("bundle_id") in recovered else {}),
         }
         for row in list((state.get("relax_mc_batches") or {}).values())[-5:]
     ]

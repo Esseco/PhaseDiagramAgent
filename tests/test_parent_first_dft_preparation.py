@@ -107,5 +107,12 @@ def test_uses_real_static_generator_without_executing_vasp(tmp_path, monkeypatch
     config = json.loads((task_dir / 'workflow.json').read_text(encoding='utf8'))
     assert config['calculation'] == 'static'
     assert config['run_vasp_kwargs']['static']['max_errors'] == 2
-    assert (task_dir / 'workflow.py').is_file() and (task_dir / 'submit_gpu.sh').is_file()
+    from phase_agent.tools.slurm.hpc_policy import inspect_job, site_rules
+
+    script = (task_dir / 'submit_gpu.sh').read_bytes()
+    job = inspect_job(script, site='BJ', strict=True)
+    assert job['options']['mem'] == site_rules('BJ')['profiles']['vasp']['mem']
+    assert job['options']['ntasks'] == '1'
+    assert b'/etc/profile.d/conda.sh' in script and b'/bin/activate' not in script
+    assert b'python3 workflow.py' in script and (task_dir / 'workflow.py').is_file()
     assert (task_dir / 'initial_structure.vasp').read_bytes() == source.read_bytes()

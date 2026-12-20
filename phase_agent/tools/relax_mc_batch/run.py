@@ -23,6 +23,7 @@ from phase_agent.science.mlip.slurm_executor import create_mlip_task_preparer
 from phase_agent.tools.remote.submission_dispatcher import preflight_models
 from phase_agent.tools.remote.transfer_bundle import create_bundle, _archive_lock
 from phase_agent.tools.remote.integrity import file_checksum
+from phase_agent.tools.slurm.hpc_policy import check_profiles, inspect_job
 
 
 class SchedulerQueryError(RuntimeError):
@@ -37,19 +38,28 @@ class SlurmIO:
     """Thin I/O adapter; existing runner owns tasks/batches, no second scheduler."""
 
     def submit(self, path, *, dependency=None, exclude_nodes=()):
+        inspect_job(Path(path).read_bytes())
         command = ["sbatch", "--parsable"]
         if dependency:
             command.append("--dependency=" + dependency)
         if exclude_nodes:
             command.append("--exclude=" + ",".join(exclude_nodes))
         command.append(str(path))
-        result = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=Path(path).parent,
-        )
+        try:
+            result = subprocess.run(
+                command,
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=Path(path).parent,
+            )
+        except subprocess.CalledProcessError as error:
+            stderr = (error.stderr or "").strip()[:4096]
+            stdout = (error.stdout or "").strip()[:1024]
+            raise RuntimeError(
+                f"sbatch_failed for {path} (exit {error.returncode}); "
+                f"stderr={stderr!r}; stdout={stdout!r}"
+            ) from error
         job = result.stdout.strip().split(";")[0]
         if not job.isdigit():
             raise ValueError("invalid_sbatch_receipt; inspect scheduler before retry")
@@ -156,22 +166,42 @@ def checkpoint(root, state, manager):
     )
 
 
+def check_submission_receipt(record, label="submission"):
+    if not record.get("job_id") and record.get("submission_state") in {
+        "submitting",
+        "submitted",
+        "submission_uncertain",
+    }:
+        raise RuntimeError(f"{label}_receipt_uncertain; inspect Slurm before retry")
+
+
+def submit_once(root, state, manager, io, record, script, *, dependency=None):
+    """Record intent before calling Slurm. Only a verified recovery may clear a lost receipt."""
+    check_submission_receipt(record)
+    if record.get("job_id"):
+        return record["job_id"]
+    inspect_job(Path(script).read_bytes())
+    record["submission_state"] = "submitting"
+    checkpoint(root, state, manager)
+    job_id = io.submit(script) if dependency is None else io.submit(script, dependency=dependency)
+    if not str(job_id).isdigit():
+        raise ValueError("invalid_sbatch_receipt; inspect scheduler before retry")
+    record.update(job_id=str(job_id), submission_state="submitted")
+    checkpoint(root, state, manager)
+    return record["job_id"]
+
+
 def _balanced_batch_sizes(state, profiles, sizes):
-    """Keep existing maximum sizes while permitting an even number of shards."""
+    """Balance Relax only. MC keeps its configured size, including with a partition pool."""
     from phase_agent.tools.remote.batch_runner import _upload_eligible
 
     result = dict(sizes)
-    tasks = state.get("tasks") or []
-    for stage in ("relax_and_feature", "deep_search"):
-        count = sum(t.get("stage") == stage and _upload_eligible(state, t) for t in tasks)
-        if count < 2:
-            continue
-        pool = gpu_profile(profiles, stage).get("partition_pool") or []
-        if len(pool) != 2:
-            continue
-        maximum = int(result.get(stage, 100 if stage == "relax_and_feature" else 20))
-        if maximum > 0:
-            result[stage] = balanced_batch_size(count, maximum)
+    stage = "relax_and_feature"
+    count = sum(
+        t.get("stage") == stage and _upload_eligible(state, t) for t in state.get("tasks") or []
+    )
+    if count >= 2 and gpu_profile(profiles, stage).get("partition_pool"):
+        result[stage] = balanced_batch_size(count, int(result.get(stage, 100)))
     return result
 
 
@@ -182,11 +212,11 @@ def _wave_gpu_profile(profiles, stage, existing_batches):
         return profile
     if (
         not isinstance(pool, list)
-        or len(pool) != 2
+        or not 1 <= len(pool) <= 2
         or any(not isinstance(p, str) or not p.strip() for p in pool)
-        or pool[0] == pool[1]
+        or len(set(pool)) != len(pool)
     ):
-        raise ValueError("gpu_partition_pool_requires_two_distinct_partitions")
+        raise ValueError("gpu_partition_pool_requires_one_or_two_distinct_partitions")
     counts = {p: 0 for p in pool}
     for batch in existing_batches:
         if batch.get("stage") == stage and not batch.get("relax_mc_wave_done"):
@@ -198,6 +228,7 @@ def _wave_gpu_profile(profiles, stage, existing_batches):
 
 
 def prepare_wave(root, state, manager, manifest):
+    check_profiles(manifest["stage_profiles"])
     config = manifest["config"]
     runner = ManualUploadBatchRunner(
         Path(root) / "jobs",
@@ -235,6 +266,10 @@ def prepare_wave(root, state, manager, manifest):
             batch["gpu_partition"] = profile["slurm_options"]["partition"]
             batch["stage"] = stage
         checkpoint(root, state, manager)
+    # Validate every unsubmitted child before the first intent, including resumed runs.
+    for row in state.get("slurm_batches") or []:
+        if not row.get("relax_mc_wave_done") and not row.get("job_id"):
+            inspect_job(Path(row["script_path"]).read_bytes())
     preflight_models(
         Path(root),
         [
@@ -243,6 +278,27 @@ def prepare_wave(root, state, manager, manifest):
         ],
     )
     return state, runner
+
+
+def execute_allocated_mc(batch, state, manager):
+    """Execute one prepared MC shard inside the existing GPU allocation."""
+    import os
+    from phase_agent.tools.remote.run_mlip_batch import _run_mlip_batch
+    from phase_agent.tools.remote.run_single_task import run_single_task
+    from phase_agent.science.mlip.slurm_executor import execute_mlip_task
+
+    path = Path(batch["upload_directory"]) / "manifest.json"
+    expected = {row["task_id"] for row in state["tasks"] if row["stage"] == "deep_search"}
+    ids = [row["task_id"] for row in read(path)]
+    if not ids or ids != batch["task_ids"] or not set(ids) <= expected:
+        raise ValueError("allocated_mc_scope_mismatch")
+    batch["job_id"] = os.environ["SLURM_JOB_ID"]
+    print("MC", batch["batch_id"], len(ids), flush=True)
+    failures = _run_mlip_batch(
+        path, inprocess=(run_single_task, execute_mlip_task), archive_results=False
+    )
+    if failures:
+        print("MC worker failures", failures, flush=True)
 
 
 def wave(
@@ -262,8 +318,10 @@ def wave(
         for batch in state.get("slurm_batches") or []:
             if batch.get("relax_mc_wave_done"):
                 continue
-            results.extend(batch_executor(batch, state, manager))
+            results.extend(batch_executor(batch, state, manager) or [])
             batch["relax_mc_wave_done"] = True
+        if batch_executor is execute_allocated_mc:
+            results = runner.collect_results(state)
         return state, results
     deadline = time.monotonic() + max_wait_seconds
     pending = [row for row in state.get("slurm_batches") or [] if not row.get("relax_mc_wave_done")]
@@ -279,12 +337,10 @@ def wave(
             if set(batch["task_ids"]) <= set(collected):
                 batch["relax_mc_wave_done"] = True
         pending = [row for row in pending if not row.get("relax_mc_wave_done")]
+        for batch in pending:
+            check_submission_receipt(batch)
         active_ids = io.active([row["job_id"] for row in pending if row.get("job_id")])
         for batch in pending:
-            if batch.get("submission_state") == "submitting" and not batch.get("job_id"):
-                raise RuntimeError(
-                    "submission_receipt_uncertain; inspect Slurm before retry, no duplicate submission"
-                )
             if batch.get("job_id") and batch["job_id"] not in active_ids:
                 collected.update({r["task_id"]: r for r in runner.collect_results(state)})
                 absent = set(batch["task_ids"]) - set(collected)
@@ -311,12 +367,7 @@ def wave(
                     )
                 batch["relax_mc_wave_done"] = True
             elif not batch.get("job_id") and len(active_ids) < concurrency:
-                batch["submission_state"] = "submitting"
-                checkpoint(root, state, manager)
-                batch["job_id"] = io.submit(batch["script_path"])
-                batch["submission_state"] = "submitted"
-                active_ids.add(batch["job_id"])
-                checkpoint(root, state, manager)
+                active_ids.add(submit_once(root, state, manager, io, batch, batch["script_path"]))
         pending = [row for row in pending if not row.get("relax_mc_wave_done")]
         if pending:
             if time.monotonic() > deadline:
@@ -394,7 +445,10 @@ def publish(root, state, manifest, status, reason=None):
             "reason": reason,
             "diagnostics": compact_diagnostics(diagnostic, "return_diagnostics.json"),
             "task_count": len(state.get("tasks") or []),
-            "gpu_job_count": len(state.get("slurm_batches") or []),
+            "gpu_job_count": len(
+                {row.get("job_id") or row["batch_id"] for row in state.get("slurm_batches") or []}
+            ),
+            "recovered_relax": (state.get("relax_mc_remote") or {}).get("recovered_relax"),
             "completed_mc_waves": (state.get("relax_mc_remote") or {}).get(
                 "completed_mc_waves", []
             ),
@@ -406,13 +460,20 @@ def publish(root, state, manifest, status, reason=None):
     # Keep full remote checkpoints in place for resumption; publish only the
     # importer contract and scientifically referenced artifacts.
     from phase_agent.tools.relax_mc_batch.return_payload import compact_state, result_files
-    from phase_agent.science.qbc.remote_dft_sampling import run_remote_dft_sampling
+    from phase_agent.science.qbc.remote_dft_sampling import (
+        DEFAULT_SAMPLE_TARGET,
+        run_remote_dft_sampling,
+    )
     import json
 
     mlip_diagram = (state.get("phase_diagrams") or {}).get("mlip") or {}
     if status in {"completed", "partial"} and mlip_diagram.get("status") == "completed":
         sampling_out = run_remote_dft_sampling(
-            root, state, manifest, seed=int(manifest.get("seed", 0))
+            root,
+            state,
+            manifest,
+            target=int(manifest.get("dft_sample_target", DEFAULT_SAMPLE_TARGET)),
+            seed=int(manifest.get("seed", 0)),
         )
         dft_params = (manifest.get("config") or {}).get("dft") or {}
         if manifest.get("prepare_dft_on_remote") and sampling_out.get("selected"):
@@ -424,6 +485,9 @@ def publish(root, state, manifest, status, reason=None):
             dft_tasks = [
                 {
                     "task_id": f"DFT-{idx:04d}",
+                    "structure_id": row.get("structure_id") or row.get("candidate_id"),
+                    "batch_id": manifest.get("bundle_id"),
+                    "config_version": manifest.get("config_version"),
                     "task_key": f"{manifest.get('bundle_id')}:{row['structure_sha256']}:DFT_SINGLE_POINT",
                     "stage": "dft_single_point",
                     "structure_path": str(root / row["structure_path"]),
@@ -433,7 +497,11 @@ def publish(root, state, manifest, status, reason=None):
                 }
                 for idx, row in enumerate(sampling_out["selected"])
             ]
-            prep = prepare_remote_dft_manifest_bundle(dft_tasks, root / "dft_prep")
+            prep = prepare_remote_dft_manifest_bundle(
+                dft_tasks,
+                root / "dft_prep",
+                system_config=(manifest.get("config") or {}).get("system_config"),
+            )
             mat = materialize_remote_dft_batch(prep["manifest_path"], root / "dft_jobs")
             write(root / "remote_dft_materialization.json", mat)
         try:
@@ -518,6 +586,15 @@ def run_batch(
             "workload": manifest["workload"],
         }
     validate_frozen_inputs(root)
+    if phase in (None, 0) and batch_executor is None and not recollect_final:
+        mlip = (manifest.get("config") or {}).get("mlip") or {}
+        if str(mlip.get("framework") or "mace").lower() == "mace":
+            from phase_agent.science.mlip.mace_worker import preflight_mace_relax
+
+            try:
+                preflight_mace_relax()
+            except (ImportError, TypeError, ValueError) as error:
+                raise RuntimeError(f"mace_relax_backend_preflight_failed: {error}") from error
     if (
         manifest["workload"].get("submission_policy") == "phase_dependencies"
         and batch_executor is None
@@ -529,6 +606,10 @@ def run_batch(
         )
     if recollect_final:
         raise ValueError("recollect_final_requires_phase_dependencies")
+    return run_waves(root, manifest, io, batch_executor, poll_seconds)
+
+
+def run_waves(root, manifest, io, batch_executor, poll_seconds):
     with _archive_lock(root):
         state_file = root / "workflow_state.json"
         state = (
@@ -634,7 +715,16 @@ def run_batch(
         status, reason = completion_outcome(state, status, reason)
         state["relax_mc_remote"]["status"] = status
         checkpoint(root, state, manager)
-        archive = publish(root, state, manifest, status, reason)
+        try:
+            archive = publish(root, state, manifest, status, reason)
+        except (RuntimeError, ValueError) as error:
+            if not str(error).startswith("remote_dft_sampling_"):
+                raise
+            status, reason = "failed", str(error)
+            state["relax_mc_remote"]["status"] = status
+            write(root / "failure.json", {"reason": reason, "traceback": traceback.format_exc()})
+            checkpoint(root, state, manager)
+            archive = publish(root, state, manifest, status, reason)
         return {
             "status": status,
             "reason": reason,

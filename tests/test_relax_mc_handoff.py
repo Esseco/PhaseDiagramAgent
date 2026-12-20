@@ -31,7 +31,7 @@ def _write_vasp(path, label="fixture", *, full_na=False):
                  [.4, .1, .4], [.4, .7, .7], [.7, .4, .7]]
     if full_na:
         species.insert(1, "Na")
-        positions.insert(1, [.5, 0, .5])
+        positions.insert(1, [.5, 0, 0])  # Two sites in one Na layer at half filling.
     Poscar(Structure(Lattice.cubic(8), species, positions), comment=label).write_file(path)
 
 

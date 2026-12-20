@@ -54,7 +54,7 @@ def test_missing_training_directory_blocks_without_generation(tmp_path):
     from phase_agent.configuration.defaults.default_mace_committee_config import default_mace_committee_config
     state = {}
     for i in range(10):
-        add_result(state, task_id=f"T{i}")
+        add_result(state, task_id=f"T{i}", cell=5 + i / 50)
     state["remote_finetune_jobs"] = {"old": {"directory": str(tmp_path / "missing"),
         "original_model_version": "m1", "status": "inputs_prepared"}}
     settings = default_mace_committee_config()
@@ -72,7 +72,7 @@ def test_changed_training_plan_does_not_create_next_round(tmp_path):
     from phase_agent.configuration.defaults.default_mace_committee_config import default_mace_committee_config
     state = {}
     for i in range(10):
-        add_result(state, task_id=f"T{i}")
+        add_result(state, task_id=f"T{i}", cell=5 + i / 50)
     settings = default_mace_committee_config()
     settings["labels"]["include_stress"] = False
     config = {"mlip_finetune": settings, "upload_batches_directory": str(tmp_path),

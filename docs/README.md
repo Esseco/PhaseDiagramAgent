@@ -12,6 +12,7 @@
 | 输入、回传、模型和 epoch 文件 | [项目文件](guides/project-files.md) |
 | 搜索、DFT 路线与模型刷新 | [搜索](guides/search.md) |
 | DFT 输入与回收 | [DFT](guides/dft.md) |
+| 历史 DFT 清点、离线选点和只读近邻预览 | [历史 DFT](guides/history-dft.md) |
 | 训练、独立验证和模型激活 | [训练](guides/training.md) |
 | 相图、误差与分析结果 | [分析](guides/analysis.md) |
 | 状态诊断与恢复 | [恢复](guides/recovery.md) |

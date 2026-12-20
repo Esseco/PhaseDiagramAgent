@@ -411,3 +411,87 @@ def test_missing_config_budget_does_not_erase_context_resource_limit():
     )
     assert facts["facts"]["decision_context"]["budget_limits"] == {"total": 30}
     assert facts["facts"]["decision_context"]["resource_guard"]["blocked"]
+
+
+def test_experts_get_distinct_details_without_losing_shared_risks_or_cost_limits():
+    payload = context_payload()
+    common = payload["decision_context"]
+    common.update(
+        available_branches=[{"branch_id": "B1", "phase": "O3"}],
+        recent_generation_allocations=[{"task_key": "gen1"}],
+        dft_candidate_costs=[{"candidate_id": "c1", "single_point_cost": 42}],
+        training_excluded_data_ids=["bad1"],
+        dft_stage_limits={"dft_relax": {"max_tasks": 2}},
+        post_dft_assessment={"status": "evaluation_incomplete"},
+        coverage_gaps=["O3"],
+    )
+    matrix = [{"phase": "O3", "exploration_status": "high_gain"}]
+    common["branch_pool_facts"]["coverage_and_marginal_matrix"] = matrix
+    payload["state"]["decision_context"] = deepcopy(common)
+    payload["state"]["dft_dataset_records"] = [{"task_id": "T1", "energy": -1.2}]
+    snapshot = evidence_snapshot(payload)
+    before = deepcopy(snapshot)
+    exploration = role_context(snapshot, "exploration")["evidence_snapshot"]
+    reliability = role_context(snapshot, "reliability")["evidence_snapshot"]
+    e = exploration["facts"]["decision_context"]
+    r = reliability["facts"]["decision_context"]
+    for role_view in (exploration, reliability):
+        assert role_view["snapshot_id"] == snapshot["snapshot_id"]
+        dc = role_view["facts"]["decision_context"]
+        for key in (
+            "qbc_candidates",
+            "human_constraints",
+            "budget_limits",
+            "dft_stage_limits",
+            "post_dft_assessment",
+            "reliability_extrapolation_rounds",
+            "coverage_gaps",
+            "unknown_future_risk",
+        ):
+            assert dc[key] == common[key]
+        assert dc["branch_pool_facts"]["coverage_and_marginal_matrix"] == matrix
+    assert e["available_branches"] == common["available_branches"]
+    assert "available_branches" not in r and "recent_generation_allocations" not in r
+    assert "existing_branches" not in r["branch_pool_facts"]
+    assert "existing_branches" in e["branch_pool_facts"]
+    assert r["dft_candidate_costs"] == common["dft_candidate_costs"]
+    assert "dft_candidate_costs" not in e and "training_excluded_data_ids" not in e
+    assert "dft_dataset_records" in reliability["facts"]["state"]
+    assert "dft_dataset_records" not in exploration["facts"]["state"]
+    assert (
+        exploration["context_projection"]["omitted_detail_counts"]["state.dft_dataset_records"] == 1
+    )
+    assert (
+        reliability["context_projection"]["omitted_detail_counts"][
+            "decision_context.branch_pool_facts.existing_branches"
+        ]
+        == 1
+    )
+    complete = role_context(snapshot, "strategic")["evidence_snapshot"]["facts"]
+    assert complete["decision_context"] == common
+    assert complete["state"]["dft_dataset_records"] == payload["state"]["dft_dataset_records"]
+    assert snapshot == before
+
+
+def test_role_filter_keeps_conflicting_detail_and_never_converts_missing_into_empty():
+    payload = context_payload()
+    payload["state"]["dft_candidate_costs"] = [{"candidate_id": "c", "single_point_cost": 1}]
+    payload["decision_context"]["dft_candidate_costs"] = [
+        {"candidate_id": "c", "single_point_cost": 2}
+    ]
+    view = role_context(evidence_snapshot(payload), "exploration")["evidence_snapshot"]
+    assert view["facts"]["state"]["dft_candidate_costs"][0]["single_point_cost"] == 1
+    assert view["facts"]["decision_context"]["dft_candidate_costs"][0]["single_point_cost"] == 2
+    assert "state.dft_dataset_records" not in view["context_projection"]["omitted_detail_counts"]
+
+
+def test_specialists_receive_gs_evidence_without_a_suggested_global_route():
+    payload = context_payload()
+    evidence = {"gs_converged": False, "sample_error_high": True, "gs_force_rmse": None}
+    signals = {**evidence, "recommended_route_hint": "finetune"}
+    payload["decision_context"]["post_dft_assessment"] = {"post_dft_decision_signals": signals}
+    snapshot = evidence_snapshot(payload)
+    for role in ("exploration", "reliability", "strategic"):
+        context = role_context(snapshot, role)["evidence_snapshot"]["facts"]["decision_context"]
+        actual = context["post_dft_assessment"]["post_dft_decision_signals"]
+        assert actual == (signals if role == "strategic" else evidence)

@@ -178,3 +178,45 @@ def test_explicit_current_model_policy_never_mixes_old_energy():
     mixed = update_phase_diagram(records, active_model_version="new", output_state=state,
                                  latest_per_structure=True)["diagrams"]["mlip"]
     assert "old-low" in {r["record_id"] for r in mixed["entries"]}
+
+
+def test_show_stability_changes_for_identical_current_records_only():
+    from copy import deepcopy
+    from phase_agent.evidence.build_decision_context import build_decision_context
+    from phase_agent.evidence.model_diagram_scope import active_model_summary
+
+    records = [
+        record("end0", "a", "aaa", "new", 0, -5),
+        record("gs", "g", "ggg", "new", 0.5, -6.01),
+        record("end1", "b", "bbb", "new", 1, -7),
+        record("history", "h", "hhh", "old", 0.5, -6.02),
+    ]
+    state = {"active_model_version": "new", "tasks": [],
+             "upload_layout": {"model_rounds": {"old": 1, "new": 2}}}
+    out = update_phase_diagram(
+        records, active_model_version="new", output_state=state, latest_per_structure=True
+    )
+    state.update(phase_diagrams=out["diagrams"], phase_diagrams_by_model=out["mlip_by_version"])
+    before = deepcopy(state)
+    info = build_decision_context(state)["current_phase_diagram"]["mlip_active_model"]
+    comparison = info["stability_comparison"]
+    assert comparison["compared_records"] == 3
+    assert comparison["changed_records"] == 1
+    assert comparison["examples"] == [{
+        "record_id": "gs", "structure_id": "g", "active_stable": True, "mixed_stable": False
+    }]
+    assert state == before
+
+    rows = state["phase_diagrams"]["mlip"]["entries"]
+    row = next(r for r in rows if r["record_id"] == "gs")
+    rows.append(deepcopy(row))
+    comparison = active_model_summary(state)["stability_comparison"]
+    assert comparison["compared_records"] == 2 and comparison["changed_records"] == 0
+    rows.pop()
+    row["structure_sha256"] = "different"
+    assert active_model_summary(state)["stability_comparison"]["compared_records"] == 2
+    for item in rows:
+        item.pop("structure_sha256", None)
+    assert active_model_summary(state)["stability_comparison"]["status"] == "no_verified_overlap"
+    state["model_refresh"] = {"new_model_version": "new", "status": "running"}
+    assert "stability_comparison" not in active_model_summary(state)

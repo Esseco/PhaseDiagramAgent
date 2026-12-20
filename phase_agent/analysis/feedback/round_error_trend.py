@@ -9,11 +9,12 @@ import re
 
 from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
 from phase_agent.analysis.feedback.versioned_products import validate_bundle
+from phase_agent.analysis.feedback.output_paths import clean_output_root, summary_paths
 
 
 def publish_round_error_trend(state, directory):
     root = Path(directory).resolve()
-    if root.name != "analysis_outputs" or not root.is_dir():
+    if not root.is_dir() or (root.name != "analysis_outputs" and not clean_output_root(root)):
         raise ValueError("registered analysis directory required")
     from collections import defaultdict
     from phase_agent.analysis.feedback.dft_comparison_tables import (
@@ -149,7 +150,8 @@ def publish_round_error_trend(state, directory):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib import rc_context
 
-    latest = root / "latest"
+
+    _, trends = summary_paths(root)
     fields = (
         "epoch",
         "status",
@@ -170,7 +172,7 @@ def publish_round_error_trend(state, directory):
     writer = csv.DictWriter(buffer, fieldnames=fields)
     writer.writeheader()
     writer.writerows(rows)
-    _publish_bytes(latest / "Round_Error_MAE_by_epoch.csv", buffer.getvalue().encode("utf-8-sig"))
+    _publish_bytes(trends / "Round_Error_MAE_by_epoch.csv", buffer.getvalue().encode("utf-8-sig"))
     for kind, key, label, sample in (
         ("E", "energy_mae_eV_per_atom", "Energy MAE (meV/atom)", "structures"),
         ("F", "force_mae_eV_per_A", "Force MAE (meV/Å)", "force_components"),
@@ -221,7 +223,7 @@ def publish_round_error_trend(state, directory):
                 out = io.BytesIO()
                 fig.savefig(out, format=extension, dpi=200)
                 _publish_bytes(
-                    latest / f"Round_Error_{kind}_MAE_by_epoch.{extension}", out.getvalue()
+                    trends / f"Round_Error_{kind}_MAE_by_epoch.{extension}", out.getvalue()
                 )
             fig.clear()
     result = {
@@ -230,7 +232,7 @@ def publish_round_error_trend(state, directory):
         "rows": rows,
     }
     _publish_bytes(
-        latest / "Round_Error_MAE_by_epoch.json",
+        trends / "Round_Error_MAE_by_epoch.json",
         (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf8"),
     )
     return result

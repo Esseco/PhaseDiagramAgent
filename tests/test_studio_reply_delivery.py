@@ -10,6 +10,7 @@ os.environ.setdefault("REDIS_URI", "fake")
 os.environ.setdefault("LANGGRAPH_RUNTIME_EDITION", "inmem")
 
 import pytest
+from tests.test_decision_team import with_specialists
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -96,13 +97,13 @@ def test_real_api_emits_latest_terminal_state_after_approval(tmp_path, monkeypat
     calls = []
     handler = make_handler(
         tmp_path,
-        lambda _: {
+        with_specialists(lambda _: {
             "tool": "check_convergence",
             "task_key": "inspect",
             "parameters": {},
             "reason": "核对已有数据",
             "budget": 0,
-        },
+        }),
         {
             "check_convergence": lambda **_: (
                 calls.append("executed") or {"converged": False, "budget_exhausted": False}

@@ -1,4 +1,4 @@
-"""Bridge the shared Py-Code Fe/Mn diagnostic to portable DFT JSON labels."""
+"""Record mat-core Fe/Mn diagnostics in portable DFT JSON labels."""
 
 from copy import deepcopy
 import hashlib

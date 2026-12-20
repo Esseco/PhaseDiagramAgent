@@ -101,7 +101,25 @@ def competing_phase_validation(state, paired, *, model_version, gap):
                 groups[key][row["phase"]] = item
         except (ValueError, KeyError, TypeError, ZeroDivisionError):
             invalid.append(row.get("structure_id"))
-    verified = {row["structure_id"]: row for row in paired}
+    verified = defaultdict(list)
+    for row in paired:
+        verified[row["structure_id"]].append(row)
+    records = {row.get("task_id"): row for row in state.get("dft_dataset_records") or []}
+    snapshot_counts = defaultdict(int)
+    for row in snapshot.get("entries", []):
+        snapshot_counts[row.get("structure_id")] += 1
+
+    def same_frame(candidate, result):
+        from phase_agent.analysis.convergence.independent_evidence import geometry_key
+
+        record = records.get(result.get("task_id")) or {}
+        candidate_sha, record_sha = candidate.get("structure_sha256"), record.get("structure_sha256")
+        if candidate_sha and record_sha:
+            return candidate_sha == record_sha
+        left, right = geometry_key(candidate), geometry_key(record)
+        if left and right:
+            return left == right
+        return snapshot_counts[candidate["structure_id"]] == 1 and len(verified[candidate["structure_id"]]) == 1
     checks, missing = [], []
     for composition, phases in groups.items():
         ordered = sorted(phases.values(), key=lambda row: row["energy_per_atom"])
@@ -111,7 +129,9 @@ def competing_phase_validation(state, paired, *, model_version, gap):
             if difference >= gap or isclose(difference, gap, rel_tol=0, abs_tol=1e-12):
                 continue
             ids = [winner["structure_id"], other["structure_id"]]
-            pair = [verified.get(identity) for identity in ids]
+            pair = [next((r for r in verified.get(candidate["structure_id"], [])
+                          if same_frame(candidate, r)), None)
+                    for candidate in (winner, other)]
             available = [
                 result is not None
                 and result.get("phase") == candidate["phase"]

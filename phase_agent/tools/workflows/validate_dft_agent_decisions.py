@@ -261,6 +261,11 @@ def validate_dft_agent_decisions(
             relax_accepted += 1
     # Only audit IDs in the current candidate pool can constrain this selection.
     # Previous model/epoch IDs may remain in historical state and are not selectable.
+    from phase_agent.tools.workflows.post_mc_dft_policy import (
+        SamplingConflict,
+        sampling_candidate_scope,
+    )
+
     audit_ids = set(state.get("dft_audit_candidate_ids") or []) & set(by_id)
     selected_ids = {
         r["candidate_id"] for r in accepted if r["action"] in {"DFT_SINGLE_POINT", "DFT_RELAX"}
@@ -275,9 +280,25 @@ def validate_dft_agent_decisions(
             (state.get("unknown_gs_dft_authorization") or {}).get("candidate_frame_sha256") or {}
         )
     )
+    sampled_ids = None
+    if not independent_scope and any(
+        row.get("action") in {"DFT_SINGLE_POINT", "DFT_RELAX"} for row in decisions
+    ):
+        try:
+            sampled_ids = sampling_candidate_scope(state)
+        except SamplingConflict as error:
+            return {
+                "valid": False,
+                "errors": [*errors, str(error)],
+                "accepted": [],
+                "rejected": rejected,
+                "global_action": proposal.get("global_action"),
+            }
+        if sampled_ids is not None:
+            audit_ids &= sampled_ids
     if not independent_scope:
         errors.extend(independent_audit_errors(selected_ids, audit_ids))
-    if selected_ids and not independent_scope:
+    if selected_ids and not independent_scope and selected_ids != sampled_ids:
         deferred_ids = {
             row["candidate_id"]
             for row in accepted

@@ -44,7 +44,7 @@ def fixture(tmp_path):
     initial = Atoms("Na", positions=[[0, 0, 0]], cell=[4, 4, 4], pbc=True)
     write_atoms(frozen / "inputs/a.vasp", initial, format="vasp")
     from pymatgen.io.ase import AseAtomsAdaptor
-    from Process_AL_MC.MC_sample import _relaxation_input_identity
+    from mlip_kit.layered_mc.engine import _relaxation_input_identity
 
     identity = _relaxation_input_identity(AseAtomsAdaptor.get_structure(initial))
     frozenzip = Path(

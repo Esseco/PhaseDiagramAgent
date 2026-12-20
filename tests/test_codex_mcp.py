@@ -27,6 +27,26 @@ class FakeCodex:
         return {"config": {"project": "Cr"}}
 
 
+def test_standard_discovery_keeps_the_approval_path_and_hides_maintenance(tmp_path):
+    from phase_agent.runtime.codex.mcp import _parser
+
+    def names(**kwargs):
+        server = CodexMcpServer(FakeCodex(), **kwargs)
+        listing = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        return {row["name"] for row in listing["result"]["tools"]}
+
+    assert _parser().parse_args([]).tool_view == "standard"
+    standard = names(tool_view="standard")
+    assert {"phase_team_draft", "phase_team_propose", "phase_pending", "phase_decide",
+            "phase_operation_status", "phase_recover", "phase_overview",
+            "phase_recovery_diagnostic", "phase_confirm_project_config"} <= standard
+    assert not {"phase_team_reconcile", "phase_archive_failed_epoch", "phase_propose"} & standard
+    assert "phase_select_project" in names(tool_view="standard", project_roots=[tmp_path])
+    assert standard < names(tool_view="all") == names()
+    for mode in ("read_only", "analysis_only"):
+        assert names(**{mode: True}, tool_view="standard") == names(**{mode: True})
+
+
 def test_mcp_lists_only_existing_codex_control_tools():
     server = CodexMcpServer(FakeCodex())
     result = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
@@ -51,6 +71,9 @@ def test_mcp_lists_only_existing_codex_control_tools():
         "phase_set_project_dft_nelm",
         "phase_register_diagnostic_retry",
         "phase_regenerate_training_preflight",
+        "phase_register_external_committee",
+        "phase_bind_model_refresh_threshold",
+        "phase_finalize_refresh_archive",
         "phase_team_restore_dft_audit",
         "phase_settle_cancelled_dft_reservations",
         "phase_register_dft_wait_waiver",
@@ -86,8 +109,14 @@ def test_mcp_lists_only_existing_codex_control_tools():
         "phase_memory_propose",
         "phase_memory_review",
         "phase_review_relax_mc_return",
+        "phase_import_relax_mc_trial",
+        "phase_prepare_formal_relax_mc_trial",
+        "phase_replay_formal_relax_mc_trial",
+        "phase_relax_mc_trials",
         "phase_register_relax_mc_threshold_transition",
         "phase_minimize_unsent_relax_mc_delivery",
+        "phase_revise_prepared_branch_relax_dtype",
+        "phase_restore_unsubmitted_relax_mc",
         "phase_register_relax_mc_input_attestation",
         "phase_preview_relax_mc_threshold_continuation",
         "phase_hpc_recovery",
@@ -504,7 +533,8 @@ def test_mcp_hot_reloads_changed_phase_agent_module(monkeypatch):
 
     server = CodexMcpServer()
     target_name = "phase_agent.evidence.parent_first_recovery"
-    mod = sys.modules.get(target_name) or __import__(target_name, fromlist=["advance_parent_first_recovery"])
+    if target_name not in sys.modules:
+        mcp_mod.importlib.import_module(target_name)
     server._seed_module_mtimes()
     server._module_mtimes[target_name] = server._module_mtimes[target_name] - 1000
     reloaded = []

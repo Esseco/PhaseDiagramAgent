@@ -83,6 +83,7 @@ def run_workflow_turn(
     approve_config_migration=False,
     dft_recovery_decision=None,
     explicit_branch_request=False,
+    fixed_recovery=False,
 ):
     if isinstance(human_feedback, dict) and human_feedback.get("decision") == "approve":
         from phase_agent.evidence.project_authority import project_identity
@@ -132,7 +133,36 @@ def run_workflow_turn(
     from phase_agent.runtime.project_context import current_config_session
 
     if "config_session" in kwargs or getattr(handler, "config_session_path", None):
-        kwargs["config_session"] = current_config_session(handler)
+        session = current_config_session(handler)
+        client = kwargs.get("agent_client")
+        proposal = bool(
+            getattr(client, "_frozen_generation_draft", False)
+            or getattr(client, "_bound_branch_relax_draft", False)
+        )
+        reviewed = False
+        if isinstance(human_feedback, dict) and human_feedback.get("decision") == "approve":
+            raw = (pending.get("agent_proposal") or {}).get("raw_action") or {}
+            from phase_agent.agents.simulation.program_checks import is_bound_branch_relax
+
+            reviewed = (
+                (raw.get("_decision_team") or {}).get("backend") == "codex_native"
+                and (
+                    raw.get("operation") == "generate_branches"
+                    or is_bound_branch_relax(raw)
+                )
+            )
+        if (proposal or reviewed) and not approve_config_migration:
+            bound = (read_json(handler.state_path, {}) or {}) if proposal else state
+            version = bound.get("confirmed_config_version")
+            config = bound.get("confirmed_config")
+            if version and isinstance(config, dict) and session.get("status") == "confirmed":
+                # The local action is approved against the running configuration.
+                # A newer session snapshot belongs to a separate migration.
+                session = {
+                    **session,
+                    "confirmed_snapshot": {"config_version": version, "config": config},
+                }
+        kwargs["config_session"] = session
     kwargs["user_message"] = user_message
     if getattr(handler, "unified_dialogue", False):
         kwargs["unified_dialogue"] = True
@@ -282,6 +312,11 @@ def run_workflow_turn(
         user_contextualized_agent._frozen_refresh_draft = getattr(
             base_agent_client, "_frozen_refresh_draft", False
         )
+    if fixed_recovery:
+        from phase_agent.runtime.codex.no_project_model import FixedRecovery
+
+        kwargs["agent_client"] = FixedRecovery()
+        kwargs["unified_dialogue"] = True
     try:
         return workflow(
             **kwargs,

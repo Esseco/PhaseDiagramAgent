@@ -62,6 +62,9 @@ def _files(directory):
             "GPU.sh",
             "run_training.sh",
             "run_training_task.py",
+            "prepare_pt.sh",
+            "prepare_pt_replay.py",
+            "train_multihead.py",
             "collect_results.sh",
             "collect_training_results.py",
             "transfer_bundle.py",
@@ -77,7 +80,14 @@ def _files(directory):
                 or re.fullmatch(r"com_\d+|main_cv_\d+", relative.parts[0])
             )
             and path.name
-            in {"train.xyz", "valid.xyz", "test.xyz", "mace_train.yaml", "train_bootstrap.xyz"}
+            in {
+                "train.xyz",
+                "valid.xyz",
+                "test.xyz",
+                "mace_train.yaml",
+                "train_bootstrap.xyz",
+                "parents.xyz",
+            }
         )
         if not valid:
             raise ValueError(f"目录含结果、日志或未知文件：{relative}；不能自动替换")

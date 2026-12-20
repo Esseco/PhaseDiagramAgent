@@ -14,6 +14,7 @@ from filelock import FileLock
 from phase_agent.agents.contracts import (
     ConsultationPlan,
     advice_schema,
+    include_handoffs,
     validate_advice,
     specialist_task,
 )
@@ -154,13 +155,13 @@ class CodexTeam:
     def _save(self, session):
         write_json(self._path(session["team_id"]), session)
 
-    def _context(self, *, preflight=False, question=None, role_tasks=None):
+    def _context(self, *, preflight=False, question=None, role_tasks=None, bound=False):
         from phase_agent.persistence.memory.decision_context import memory_query_scope
 
         with memory_query_scope(question, role_tasks):
-            return self._read_context(preflight=preflight)
+            return self._read_context(preflight=preflight, bound=bound)
 
-    def _read_context(self, *, preflight=False):
+    def _read_context(self, *, preflight=False, bound=False):
         from phase_agent.persistence.memory.decision_context import current_memory_query
         from phase_agent.persistence.state.read_versions import read_identity
         from phase_agent.persistence.state.field_index import IndexUnavailable, open_indexed_state
@@ -174,7 +175,13 @@ class CodexTeam:
         reusable_initial = has_reusable_initial_state(path)
         memory_query = current_memory_query()
         cached = _READ_CACHE.get("context")
-        # Metadata selects a candidate; the final content digest verifies it.
+        # A bound consultation must reject a changed snapshot. Its final content
+        # check suffices on a hit. Unbound readers need to rebuild stale views.
+        before = (
+            None
+            if bound
+            else timed_call("team_source_before", read_identity, path, strong=True, category="io")
+        )
         if (
             not preflight
             and not reusable_initial
@@ -182,7 +189,7 @@ class CodexTeam:
             and cached[0][0] == resolved
             and cached[0][3] == memory_query
             and monotonic() - cached[2] <= 300
-            and read_identity(path) == cached[0][1][:2]
+            and (read_identity(path) == cached[0][1][:2] if bound else before == cached[0][1])
         ):
             from phase_agent.runtime.codex.context import codex_read_scope
 
@@ -207,7 +214,10 @@ class CodexTeam:
                         return context
             _READ_CACHE.pop("context", None)
 
-        before = timed_call("team_source_before", read_identity, path, strong=True, category="io")
+        if before is None:
+            before = timed_call(
+                "team_source_before", read_identity, path, strong=True, category="io"
+            )
 
         def build(state):
             if preflight:
@@ -234,6 +244,11 @@ class CodexTeam:
                     if state
                     else {}
                 )
+            # An empty projection must not hide an outstanding round in the control view.
+            key = "reliability_extrapolation_rounds"
+            detail = context["team_decision_context"]
+            if key in (context.get("decision_context") or {}) and not (detail.get(key) or {}).get("rounds"):
+                detail.pop(key, None)
             context["team_state"] = {
                 key: state[key]
                 for key in (
@@ -248,6 +263,13 @@ class CodexTeam:
                     "confirmed_config_version",
                     "confirmed_config",
                     "current_status",
+                    "phase_diagrams",
+                    "phase_diagrams_by_model",
+                    "qbc_candidates",
+                    "remote_dft_sampling",
+                    "active_dft_sampling",
+                    "extrapolation_recovery_cycle",
+                    "pending_tasks",
                     "relax_mc_batches",
                     "remote_finetune_jobs",
                 )
@@ -348,7 +370,9 @@ class CodexTeam:
         )
 
     def _fresh(self, session):
-        context = self._context(question=session["question"], role_tasks=session.get("role_tasks"))
+        context = self._context(
+            question=session["question"], role_tasks=session.get("role_tasks"), bound=True
+        )
         if self._session_stale(session, context):
             raise ValueError("codex_team_stale; revise with current facts and reconsult experts")
         return context
@@ -442,6 +466,21 @@ class CodexTeam:
             project_advisory_payload(payload, source_identity=context.get("team_source_identity"))
         )
 
+    def _bind_revision(self, session, context):
+        """Persist the reviewed identity without storing the full evidence in the session."""
+        snapshot = self._snapshot(context, session)
+        session.update(
+            binding=self._binding(context),
+            return_identity=context["team_return_identity"],
+            context_version=context["context_version"],
+            context_digest=context["context_digest"],
+            state_version=context.get("state_version"),
+            config_version=snapshot["config_version"],
+            model_version=snapshot["model_version"],
+            snapshot_id=snapshot["snapshot_id"],
+        )
+        return snapshot
+
     def _view(
         self, session, *, context=None, request_role=None, include_history=False, snapshot=None
     ):
@@ -485,12 +524,13 @@ class CodexTeam:
                 "scientific_completion": "unknown",
                 "source": "simulation.validate_plan; structural/order/action/context only",
             }
-        if session.get("draft") and session["draft"]["action"].get("_simulation_program"):
-            result["simulation_check_status"].update(
-                handling="program",
-                program_preflight=deepcopy(session["draft"]["action"]["_simulation_program"]),
-                source="registered_dft_inputs/v1; no model plan; execution/authorization still pending",
-            )
+            program = session["draft"]["action"].get("_simulation_program")
+            if program:
+                result["simulation_check_status"].update(
+                    handling="program",
+                    program_preflight=deepcopy(program),
+                    source=f"{program.get('protocol', 'program')}; no model plan; execution/authorization still pending",
+                )
         result["requests"] = {}
         if not result["stale"]:
             snapshot = snapshot if snapshot is not None else self._snapshot(context, session)
@@ -598,21 +638,15 @@ class CodexTeam:
         indexed = open_indexed_state(self.control.state_path)
         if indexed is not None:
             try:
-                state = {
-                    key: indexed[key]
-                    for key in (
-                        "pending_execution_policies",
-                        "action_records",
-                        "candidate_models",
-                        "model_refresh",
-                    )
-                    if key in indexed
-                }
+                # Resolve every receipt against the same fields as a full state read.
+                recorded = self._match_submission(session, _TeamFields(indexed))
                 indexed.verify(strong=True)
+                return recorded
             except IndexUnavailable:
-                state = read_json(self.control.state_path, {}) or {}
-        else:
-            state = read_json(self.control.state_path, {}) or {}
+                pass
+        return self._match_submission(session, read_json(self.control.state_path, {}) or {})
+
+    def _match_submission(self, session, state):
         expected = self._action(session)
         rows = list((state.get("pending_execution_policies") or {}).values())
         rows.extend(reversed(state.get("action_records") or []))
@@ -716,23 +750,6 @@ class CodexTeam:
             compacted[role] = item
         return compacted
 
-    @staticmethod
-    def _minimal_consult_for_tool(target_tool, *, human_directed=False):
-        if target_tool in {"select_dft_candidates", "update_mlip", "reevaluate_candidates"}:
-            return ["reliability"]
-        if target_tool in {"generate_branches", "allocate_mc_bohb"}:
-            return ["exploration"]
-        if human_directed and target_tool in {
-            "prepare_local_batch_files",
-            "prepare_parent_first_recovery",
-            "initial_direct",
-            "restart_failed_task",
-            "pause_search",
-            "check_convergence",
-        }:
-            return []
-        return None
-
     def start(
         self,
         *,
@@ -746,16 +763,10 @@ class CodexTeam:
         question = _text(question, "question")
         consult_inferred = consult is None
         if consult_inferred:
-            inferred = (
-                self._minimal_consult_for_tool(target_tool, human_directed=human_directed)
-                if target_tool
-                else None
-            )
-            consult = (
-                inferred
-                if inferred is not None
-                else ([] if human_directed else ["exploration", "reliability"])
-            )
+            from phase_agent.agents.permissions import initial_consult
+
+            consult = initial_consult(target_tool, human_directed=human_directed)
+            consult = list(dict.fromkeys([*consult, *(role_tasks or {})]))
         plan = ConsultationPlan(
             snapshot_id="pending", consult=consult, question=question, role_tasks=role_tasks or {}
         )
@@ -768,34 +779,31 @@ class CodexTeam:
                 } and self._recorded_submission(current):
                     current["status"] = "submitted"
                     self._save(current)
+                if current["status"] == "ready_to_propose":
+                    draft = (current.get("draft") or {}).get("action") or {}
+                    if draft.get("operation") == "activate_mlip_candidate":
+                        state = read_json(self.control.state_path, {}) or {}
+                        receipt = _recorded_external_epoch(state, current)
+                        if receipt:
+                            current["status"] = "submitted"
+                            current["events"].append(
+                                {
+                                    "revision": current["revision"],
+                                    "kind": "recorded_external_epoch",
+                                    "model_version": receipt["model_version"],
+                                    "hull_version": receipt["hull_version"],
+                                }
+                            )
+                            self._save(current)
                 if current["status"] not in {"submitted", "paused"}:
                     raise ValueError("codex_team_active; read or revise the existing discussion")
             normalized_tasks = {role: task.model_dump() for role, task in plan.role_tasks.items()}
             context = self._context(preflight=True, question=question, role_tasks=normalized_tasks)
-            dc = context.get("decision_context") or {}
-            if (
-                consult_inferred
-                and target_tool
-                in {
-                    "update_mlip",
-                    "select_dft_candidates",
-                    "generate_branches",
-                    "restart_failed_task",
-                }
-                and (dc.get("round_budget_review_required") or dc.get("post_dft_assessment"))
-                and set(consult) != {"exploration", "reliability"}
-            ):
-                consult = ["exploration", "reliability"]
-            extrap_rounds = (dc.get("reliability_extrapolation_rounds") or {}).get("rounds") or []
-            if (
-                consult_inferred
-                and any(
-                    isinstance(row, Mapping) and row.get("direct_sampling_required") is True
-                    for row in extrap_rounds
-                )
-                and "reliability" not in consult
-            ):
-                consult = [*consult, "reliability"]
+            if consult_inferred:
+                from phase_agent.agents.permissions import context_roles
+
+                dc = {**(context.get("decision_context") or {}), **(context.get("team_decision_context") or {})}
+                consult = list(dict.fromkeys([*consult, *context_roles(target_tool, dc)]))
             session = {
                 "team_id": "team-" + uuid4().hex,
                 "state_path": str(self.control.state_path.resolve()),
@@ -806,22 +814,16 @@ class CodexTeam:
                 "human_directed": human_directed,
                 "consult": consult,
                 "role_tasks": normalized_tasks,
-                "binding": self._binding(context),
-                "return_identity": context["team_return_identity"],
-                "context_version": context["context_version"],
-                "context_digest": context["context_digest"],
                 "guidance": [],
                 "advice": [],
                 "draft": None,
                 "events": [],
             }
+            snapshot = self._bind_revision(session, context)
             self._save(session)
             write_json(self.current_path, {"team_id": session["team_id"]})
             if compact:
-                snapshot = self._snapshot(context, session)
-                summary = self._session_summary(
-                    session, checked=True, snapshot_id=snapshot["snapshot_id"]
-                )
+                summary = self._session_summary(session, checked=True)
                 summary["snapshot"] = {"snapshot_id": snapshot["snapshot_id"]}
                 summary["requests"] = (
                     self._compact_requests(
@@ -831,7 +833,7 @@ class CodexTeam:
                     else {}
                 )
                 return summary
-            return self._view(session, context=context)
+            return self._view(session, context=context, snapshot=snapshot)
 
     @staticmethod
     def _session_summary(session, *, checked=False, snapshot_id=None):
@@ -1010,6 +1012,7 @@ class CodexTeam:
             if not previous or pending:
                 session["advice"] = [a for a in session["advice"] if a["role"] != role]
                 session["advice"].append(opinion)
+                session["consult"] = include_handoffs(session["consult"], opinion)
                 session.get("pending_clarifications", {}).pop(role, None)
                 session["events"].append(
                     {"revision": revision, "kind": "expert_advice", "advice": deepcopy(opinion)}
@@ -1068,6 +1071,36 @@ class CodexTeam:
             self._save(session)
             return self._view(session, context=context, snapshot=snapshot, request_role=role)
 
+    def _preview(self, action, context):
+        """Freeze derived scope and cost once, before Simulation or human review."""
+        mode = (action.get("parameters") or {}).get("mode")
+        if action.get("tool") == "select_dft_candidates":
+            from phase_agent.tools.workflows.prepare_dft_proposal import prepare_dft_proposal
+        elif mode == "relax_mc_inputs":
+            from phase_agent.tools.relax_mc_batch.plan import attach_preview
+        elif mode == "mc_energy_repair_inputs":
+            from phase_agent.tools.local.prepare_mc_energy_repair import attach_preview
+        else:
+            return action
+
+        from phase_agent.configuration.runtime.build_effective_run_config import build_effective_run_config
+        from phase_agent.runtime.project_context import current_config_session
+
+        handler = self.control.chat_handler
+        dependencies = handler.workflow_kwargs
+        config = build_effective_run_config(current_config_session(handler), dependencies.get("run_config"))
+        state = read_json(self.control.state_path, {}) or {}
+        if state.get("active_model"):
+            config["mlip"] = {**(config.get("mlip") or {}), **deepcopy(state["active_model"])}
+        if action.get("tool") == "select_dft_candidates":
+            prepared = prepare_dft_proposal(action, state, {}, config, revise=None)
+            if prepared.error:
+                raise ValueError("dft_preview_before_simulation: " + prepared.error)
+            return prepared.action
+        return attach_preview(
+            action, state, {**dependencies, "config_version": context.get("config_version")}, config
+        )
+
     def draft(
         self,
         team_id,
@@ -1079,6 +1112,7 @@ class CodexTeam:
         simulation_plan=None,
         replace_draft=False,
         compact=False,
+        single_review=False,
     ):
         from phase_agent.agents.common.action_contracts import action_contract_errors
 
@@ -1091,10 +1125,13 @@ class CodexTeam:
             ) and self._is_deterministic_local_prep(current_draft_action)
             allowed_replace_statuses = {"planning_simulation", "awaiting_human_input"}
             if deterministic_prep:
-                allowed_replace_statuses = allowed_replace_statuses | {
-                    "ready_to_propose",
-                    "validation_rejected",
-                }
+                allowed_replace_statuses.update({"ready_to_propose", "validation_rejected"})
+            if session["status"] == "validation_rejected" and isinstance(action, dict):
+                # A technical correction can reuse the same snapshot and independent advice.
+                # The corrected action still passes every check and receives a fresh review.
+                scope = ("tool", "operation", "target_ids", "parameters", "research_plan", "scientific_decision")
+                if all(current_draft_action.get(k) == action.get(k) for k in scope):
+                    allowed_replace_statuses.add("validation_rejected")
             replacing = replace_draft and session["status"] in allowed_replace_statuses
             if session["status"] != "consulting" and not replacing:
                 raise ValueError(
@@ -1120,15 +1157,15 @@ class CodexTeam:
                 raise ValueError(
                     f"codex_stage_requires_{required_tool}; {context.get('required_next_reason', '')}"
                 )
+            decision_context = {
+                **(context.get("decision_context") or {}),
+                **(context.get("team_decision_context") or {}),
+            }
             if (context.get("required_contracts") or {}).get("scientific_decision"):
                 from phase_agent.agents.strategic.scientific_decisions import (
                     scientific_decision_errors,
                 )
 
-                decision_context = {
-                    **(context.get("decision_context") or {}),
-                    **(context.get("team_decision_context") or {}),
-                }
                 errors = scientific_decision_errors(
                     action,
                     {
@@ -1149,29 +1186,28 @@ class CodexTeam:
                 raise ValueError("coordinator_preflight_failed: " + "; ".join(errors))
             from phase_agent.agents.common.proposal_validation import prerequisite_errors
 
-            errors = prerequisite_errors(
-                action,
-                {
-                    **(context.get("decision_context") or {}),
-                    **(context.get("team_decision_context") or {}),
-                },
-            )
+            errors = prerequisite_errors(action, decision_context)
             if errors:
                 raise ValueError("coordinator_preflight_failed: " + "; ".join(errors))
             from phase_agent.agents.permissions import missing_role_reasons
             from phase_agent.agents.simulation.program_checks import (
                 dft_input_record,
+                dft_recalculation_input_record,
                 human_directed_round_record,
                 local_batch_input_record,
                 parent_first_input_record,
             )
 
             checked_state = context.get("team_state") or {}
-            if (action.get("parameters") or {}).get("repair_profile") == "dft_recalculation":
-                from phase_agent.agents.simulation.dft_recalculation import validate_action
+            from phase_agent.tools.workflows.post_mc_dft_policy import require_sampled_frames
 
-                validate_action(action, checked_state)
-            program = dft_input_record(action, checked_state)
+            require_sampled_frames(action, checked_state)
+            if (action.get("parameters") or {}).get("repair_profile") == "dft_recalculation":
+                program = dft_recalculation_input_record(action, checked_state)
+                if program is None:
+                    raise ValueError("dft_recalculation_requires_restart_failed_task")
+            else:
+                program = dft_input_record(action, checked_state)
             if program is None and self._is_deterministic_local_prep(action):
                 from phase_agent.configuration.runtime.build_effective_run_config import (
                     build_effective_run_config,
@@ -1188,26 +1224,28 @@ class CodexTeam:
                     or dependencies.get("run_config")
                     else {}
                 )
-                program = parent_first_input_record(
+                # The local preflight already handles parent-first. Do not run it twice.
+                check = local_batch_input_record if session.get("human_directed") else parent_first_input_record
+                program = check(
                     action,
                     checked_state,
                     config=eff_config,
                     manager=dependencies.get("manager"),
                 )
-                if program is None and session.get("human_directed"):
-                    program = local_batch_input_record(
-                        action,
-                        checked_state,
-                        config=eff_config,
-                        manager=dependencies.get("manager"),
-                    )
             if program is None and session.get("human_directed"):
-                program = human_directed_round_record(action, checked_state)
+                program = human_directed_round_record(
+                    action,
+                    checked_state,
+                    startup_identity={
+                        "config_version": context.get("config_version"),
+                        "initial_model_version": (context.get("project") or {}).get("initial_model_version"),
+                    },
+                )
             if program is not None and program["status"] != "passed":
                 raise ValueError(
                     "simulation_program_blocked: " + "; ".join(program["unmet_conditions"])
                 )
-            if (action.get("tool") or action.get("action_type")) == "allocate_mc_bohb":
+            if program is None and (action.get("tool") or action.get("action_type")) == "allocate_mc_bohb":
                 from phase_agent.agents.simulation.program_checks import (
                     allocate_mc_bohb_preflight_errors,
                 )
@@ -1250,25 +1288,18 @@ class CodexTeam:
                 )
                 else snapshot["snapshot_id"]
             )
-            if (
-                session.get("human_directed")
-                and not session["consult"]
-                and self._is_deterministic_local_prep(action)
-                and program is not None
-                and program["status"] == "passed"
-            ):
-                missing = []
-            else:
-                missing = missing_role_reasons(
-                    action,
-                    session["advice"],
-                    snapshot_id=advice_snapshot_id,
-                    state=checked_state,
-                    context={
-                        **(context.get("decision_context") or {}),
-                        **(context.get("team_decision_context") or {}),
-                    },
-                )
+            missing = missing_role_reasons(
+                action,
+                session["advice"],
+                snapshot_id=advice_snapshot_id,
+                state=checked_state,
+                context=decision_context,
+                fixed_input=bool(
+                    session.get("human_directed")
+                    and program
+                    and (tool == "prepare_local_batch_files" or program["protocol"] == "dft_recalculation/v1")
+                ),
+            )
             if missing and any(a["role"] in missing for a in session["advice"]):
                 raise ValueError("required_expert_evidence_insufficient; clarify once or revise")
             if missing:
@@ -1296,78 +1327,24 @@ class CodexTeam:
             }
             if set(memory_ids) - available:
                 raise ValueError("unavailable_memory_reference")
-            if (action.get("parameters") or {}).get("mode") == "relax_mc_inputs":
-                from phase_agent.configuration.runtime.build_effective_run_config import (
-                    build_effective_run_config,
-                )
-                from phase_agent.runtime.project_context import current_config_session
-                from phase_agent.tools.relax_mc_batch.plan import attach_preview
+            action = self._preview(action, context)
+            activation = None
+            if tool == "update_mlip" and (action.get("parameters") or {}).get("action") == "ACTIVATE_CANDIDATE_MODEL":
+                from phase_agent.agents.strategic.human_review import fixed_activation_version
+                from phase_agent.tools.state.training_pending_validation import candidate_review_error
 
-                dependencies = self.control.chat_handler.workflow_kwargs
-                config = build_effective_run_config(
-                    current_config_session(self.control.chat_handler),
-                    dependencies.get("run_config"),
-                )
                 state = read_json(self.control.state_path, {}) or {}
-                if state.get("active_model"):
-                    config["mlip"] = {
-                        **(config.get("mlip") or {}),
-                        **deepcopy(state["active_model"]),
-                    }
-                # Derived budget and purpose must be planned before they are frozen.
-                action = attach_preview(
-                    action,
-                    state,
-                    {**dependencies, "config_version": context.get("config_version")},
-                    config,
-                )
-            if (action.get("parameters") or {}).get("mode") == "mc_energy_repair_inputs":
-                from phase_agent.configuration.runtime.build_effective_run_config import (
-                    build_effective_run_config,
-                )
-                from phase_agent.runtime.project_context import current_config_session
-                from phase_agent.tools.local.prepare_mc_energy_repair import attach_preview
-
-                dependencies = self.control.chat_handler.workflow_kwargs
-                config = build_effective_run_config(
-                    current_config_session(self.control.chat_handler),
-                    dependencies.get("run_config"),
-                )
-                state = read_json(self.control.state_path, {}) or {}
-                if state.get("active_model"):
-                    config["mlip"] = {
-                        **(config.get("mlip") or {}),
-                        **deepcopy(state["active_model"]),
-                    }
-                action = attach_preview(
-                    action,
-                    state,
-                    {**dependencies, "config_version": context.get("config_version")},
-                    config,
-                )
-            if action.get("tool") == "select_dft_candidates":
-                from phase_agent.configuration.runtime.build_effective_run_config import (
-                    build_effective_run_config,
-                )
-                from phase_agent.runtime.project_context import current_config_session
-                from phase_agent.tools.workflows.prepare_dft_proposal import prepare_dft_proposal
-
-                dependencies = self.control.chat_handler.workflow_kwargs
-                config = build_effective_run_config(
-                    current_config_session(self.control.chat_handler),
-                    dependencies.get("run_config"),
-                )
-                state = read_json(self.control.state_path, {}) or {}
-                if state.get("active_model"):
-                    config["mlip"] = {
-                        **(config.get("mlip") or {}),
-                        **deepcopy(state["active_model"]),
-                    }
-                prepared = prepare_dft_proposal(action, state, {}, config, revise=None)
-                if prepared.error:
-                    raise ValueError("dft_preview_before_simulation: " + prepared.error)
-                action = prepared.action
+                if state.get("active_model_version"):
+                    if error := candidate_review_error(state, action["parameters"], verify_artifacts=True):
+                        raise ValueError("coordinator_preflight_failed: " + error)
+                    if single_review and session.get("human_directed") and simulation_plan is None:
+                        activation = fixed_activation_version(action)
+                else:
+                    single_review = False
             session.pop("direction_review", None)
+            if replacing:
+                session.pop("submission", None)
+                session.pop("dispatch_request_id", None)
             session["draft"] = {
                 "action": deepcopy(action),
                 "rationale": rationale,
@@ -1397,8 +1374,11 @@ class CodexTeam:
                 and program is None
                 else "awaiting_human_input"
             )
+            forward = False
             if session["status"] == "awaiting_human_input":
-                self._apply_confirmed_policy(session)
+                forward = self._apply_confirmed_policy(
+                    session, single_review=single_review and program is not None
+                )
             from phase_agent.models.prepare_llm_request import compact_current_proposal
 
             session["events"].append(
@@ -1410,8 +1390,28 @@ class CodexTeam:
                     "memory_ids": memory_ids,
                 }
             )
+            if forward and activation:
+                pending = self.control.pending()
+                reviews = [
+                    row for row in pending["pending"]
+                    if row.get("review_kind") == "model_activation"
+                    and row.get("target_ids") == [activation]
+                ]
+                if reviews:
+                    if len(reviews) != 1 or (reviews[0].get("review_card") or {}).get("blocked"):
+                        raise ValueError("model_activation_review_blocked")
+                    # The training handoff already owns this decision, including its checkpoint.
+                    session["submission"] = {"status": "awaiting_approval", "record_id": reviews[0]["plan_id"]}
+                    session["status"] = "submitted"
+                    self._save(session)
+                    return {
+                        "status": "awaiting_approval", "plan_id": reviews[0]["plan_id"],
+                        "pending": pending, "execution_approved": False, "submitted": False,
+                    }
             self._save(session)
-            if compact:
+            if forward:
+                digest = _json_digest(session["draft"]["action"])
+            elif compact:
                 summary = self._session_summary(
                     session, checked=True, snapshot_id=snapshot["snapshot_id"]
                 )
@@ -1423,7 +1423,10 @@ class CodexTeam:
                     )
                     summary["requests"] = reqs
                 return summary
-            return self._view(session, context=context, snapshot=snapshot)
+            else:
+                return self._view(session, context=context, snapshot=snapshot)
+        # Propose outside the team lock. Guard against replacement at this revision.
+        return self.propose(team_id, revision, compact=compact, expected_digest=digest)
 
     def _plot_dft_draft(self, session):
         from phase_agent.evidence.model_epoch import model_epoch
@@ -1510,8 +1513,8 @@ class CodexTeam:
                 return self._session_summary(session, checked=True)
             return self._view(session, context=context, snapshot=snapshot)
 
-    def _apply_confirmed_policy(self, session):
-        from phase_agent.agents.strategic.human_review import policy_auto_approved
+    def _apply_confirmed_policy(self, session, *, single_review=False):
+        from phase_agent.agents.strategic.human_review import fixed_input_review, policy_auto_approved
 
         from phase_agent.runtime.project_context import current_config_session
 
@@ -1519,20 +1522,26 @@ class CodexTeam:
         if config_session.get("status") != "confirmed":
             return
         snapshot = config_session.get("confirmed_snapshot") or {}
-        if policy_auto_approved(session["draft"]["action"], snapshot.get("config") or {}):
+        action = session["draft"]["action"]
+        authorized = policy_auto_approved(action, snapshot.get("config") or {})
+        forward = (single_review and session.get("human_directed") and not authorized
+                   and isinstance(snapshot.get("config"), dict)
+                   and fixed_input_review(action, snapshot))
+        if authorized or forward:
             session["status"] = "ready_to_propose"
             session["direction_review"] = {
-                "status": "policy_authorized",
+                "status": "policy_authorized" if authorized else "execution_review_only",
                 "execution_approved": False,
                 "config_version": snapshot.get("config_version"),
             }
             session["events"].append(
                 {
                     "revision": session["revision"],
-                    "kind": "confirmed_policy_direction",
+                    "kind": "confirmed_policy_direction" if authorized else "fixed_input_direction",
                     "operation": session["draft"]["action"].get("operation"),
                 }
             )
+        return forward
 
     def reconcile(
         self, team_id, revision, *, checkpoint_id, request_id, checkpoint_sha256, evidence_note
@@ -1697,6 +1706,7 @@ class CodexTeam:
                     self._save(session)
                 return self._session_summary(session) if compact else self._view(session)
             context = None
+            snapshot = None
             if decision == "accept":
                 if session["status"] != "awaiting_human_input" or not session["draft"]:
                     raise ValueError("human_review_requires_coordinator_draft")
@@ -1758,25 +1768,22 @@ class CodexTeam:
                 session.pop("pending_clarifications", None)
                 session.pop("clarification_counts", None)
                 prev_action = (session.get("draft") or {}).get("action") or {}
-                keep_advice = (
+                reuse_requested = (
                     directed
                     and not role_tasks
                     and bool(session.get("advice"))
                     and self._is_revise_reusable_action(prev_action)
                 )
-                if keep_advice:
+                if reuse_requested:
                     session["consult"] = [opinion["role"] for opinion in session["advice"]]
+                if reuse_requested and not self._session_stale(session, context):
                     session["reused_advice_snapshot_id"] = session["advice"][0].get("snapshot_id")
                 else:
                     session.pop("reused_advice_snapshot_id", None)
-                session["binding"] = self._binding(context)
-                session["return_identity"] = context["team_return_identity"]
-                session["context_version"] = context["context_version"]
-                session["context_digest"] = context["context_digest"]
-                if not keep_advice:
                     session["advice"] = []
                 session["draft"] = None
                 session["status"] = "consulting"
+                snapshot = self._bind_revision(session, context)
             else:
                 session["status"] = "paused"
             session["events"].append(
@@ -1791,10 +1798,10 @@ class CodexTeam:
                 summary = self._session_summary(session, checked=decision == "accept")
                 if decision == "revise" and session.get("consult") and summary["remaining_roles"]:
                     summary["requests"] = self._compact_requests(
-                        self._view(session, context=context)["requests"]
+                        self._view(session, context=context, snapshot=snapshot)["requests"]
                     )
                 return summary
-            return self._view(session, context=context)
+            return self._view(session, context=context, snapshot=snapshot)
 
     @staticmethod
     def _action(session):
@@ -1833,10 +1840,15 @@ class CodexTeam:
         }
         return action
 
-    def propose(self, team_id, revision, *, compact=False):
+    def propose(self, team_id, revision, *, compact=False, expected_digest=None):
         # The normal control entry takes the file lock and atomically checks the
         # frozen draft, records submission intent, and enters existing approval.
         session = self._active(team_id, revision)
+        if expected_digest is not None and (
+            session["status"] != "ready_to_propose"
+            or _json_digest((session.get("draft") or {}).get("action")) != expected_digest
+        ):
+            raise ValueError("fixed_input_draft_changed")
         if session["status"] in {"submission_uncertain", "submitting"} and (
             session.get("submission") or {}
         ).get("status") in {
@@ -1858,6 +1870,32 @@ class CodexTeam:
                             "revision": revision,
                             "kind": "reconciled_no_effect",
                         }
+                    )
+                    self._save(session)
+        submission = session.get("submission") or {}
+        action = (session.get("draft") or {}).get("action") or {}
+        from phase_agent.agents.simulation.program_checks import is_bound_branch_relax
+
+        if (
+            session["status"] == "submission_uncertain"
+            and submission == {"status": "rejected", "reason": "approval_required"}
+            and (action.get("operation") == "generate_branches" or is_bound_branch_relax(action))
+        ):
+            from phase_agent.tools.state.execution_receipts import recovery_report
+
+            with self.control.chat_handler.lock, team_lock(self.control.state_path):
+                session = self._active(team_id, revision)
+                state = read_json(self.control.state_path, {}) or {}
+                if (
+                    session.get("submission") == submission
+                    and not state.get("pending_execution_policies")
+                    and not recovery_report(self.control.state_path, state).get("unsettled")
+                    and self._recorded_submission(session) is None
+                ):
+                    self._fresh(session)
+                    session["status"] = "ready_to_propose"
+                    session["events"].append(
+                        {"revision": revision, "kind": "verified_config_block_before_dispatch"}
                     )
                     self._save(session)
         if session["status"] != "ready_to_propose":
@@ -1897,10 +1935,14 @@ class CodexTeam:
             else None
         ) or reply.get("proposal_hash")
         state_version = (
-            (compact_pending or {}).get("state_version")
-            if isinstance(compact_pending, dict)
-            else None
-        ) or binding.get("state_version")
+            (
+                (compact_pending or {}).get("state_version")
+                if isinstance(compact_pending, dict)
+                else None
+            )
+            or session.get("state_version")
+            or binding.get("state_version")
+        )
         compact_reply = (
             {
                 k: v
@@ -1916,8 +1958,8 @@ class CodexTeam:
             "status": reply.get("status") or session["status"],
             "snapshot_id": session.get("snapshot_id") or binding.get("snapshot_id"),
             "state_version": state_version,
-            "config_version": binding.get("config_version"),
-            "model_version": binding.get("model_version"),
+            "config_version": session.get("config_version") or binding.get("config_version"),
+            "model_version": session.get("model_version") or binding.get("model_version"),
             "action_hash": _json_digest(action) if action else None,
             "plan_id": plan_id,
             "proposal_hash": proposal_hash,
@@ -1925,6 +1967,32 @@ class CodexTeam:
             **({"pending": compact_pending} if compact_pending is not None else {}),
             **({"pending_error": result["pending_error"]} if "pending_error" in result else {}),
         }
+
+
+def _recorded_external_epoch(state, session):
+    action = (session.get("draft") or {}).get("action") or {}
+    params = action.get("parameters") or {}
+    model = params.get("candidate_model_version")
+    if action.get("operation") != "activate_mlip_candidate" or not model:
+        return None
+    receipt = (state.get("formal_external_epoch_receipts") or {}).get(model) or {}
+    refresh = state.get("model_refresh") or {}
+    hull = (state.get("phase_diagrams_by_model") or {}).get(model) or {}
+    candidate = (state.get("candidate_models") or {}).get(model) or {}
+    if (
+        state.get("active_model_version") == model
+        and receipt.get("team_id") == session["team_id"]
+        and receipt.get("review_revision") == session["revision"]
+        and receipt.get("model_version") == model
+        and candidate.get("status") == "activated"
+        and candidate.get("model") == state.get("active_model")
+        and refresh.get("new_model_version") == model
+        and refresh.get("status") == "completed"
+        and hull.get("version")
+        and hull.get("version") == receipt.get("hull_version")
+    ):
+        return receipt
+    return None
 
 
 def _recorded_training_activation(state, action, team_id):
@@ -2101,11 +2169,14 @@ def guarded_submission(control, action, submit):
             raise ValueError("codex_team_frozen_action_mismatch")
         dispatched = False
 
-        def before_dispatch():
+        def before_dispatch(request_id=None):
             nonlocal dispatched
             session["status"] = "submitting"
+            session.pop("submission", None)
+            session["dispatch_request_id"] = request_id
             team._save(session)
             dispatched = True
+            return {"request_id": request_id, "action_sha256": _json_digest(session["draft"]["action"])}
 
         events = session.get("events") or []
         prior = next(
@@ -2174,8 +2245,28 @@ def guarded_submission(control, action, submit):
             and unsettled[0].get("reason") == "unsafe_inflight_checkpoint"
             and (unsettled[0].get("identity") or {}).get("tool") == "scientific_lifecycle"
         )
+        session["submission"] = {
+            key: deepcopy(reply[key])
+            for key in ("status", "record_id", "reason", "proposal_rejection") if key in reply
+        }
+        if "proposal_rejection" in reply and not proven_policy_execution:
+            from phase_agent.agents.strategic.codex_submission_rejection import verify_rejected_dispatch
+
+            proof = (verify_rejected_dispatch(control.state_path, session, reply)
+                     if dispatched and recorded is None else None)
+            session["status"] = "validation_rejected" if proof else "submission_uncertain"
+            if proof:
+                session["events"].append({
+                    "kind": "verified_validation_rejection", "revision": session["revision"],
+                    "proof": proof,
+                })
+            team._save(session)
+            return result
+        # Only pre-binding clients can fall back to their legacy reply contract.
         proven_rejection = (
-            reply.get("submitted") is False
+            not session.get("dispatch_request_id")
+            and recorded is None
+            and reply.get("submitted") is False
             and not reply.get("execution")
             and not reply.get("execution_result")
             and (
@@ -2203,8 +2294,5 @@ def guarded_submission(control, action, submit):
             if proven_rejection
             else "submission_uncertain"
         )
-        session["submission"] = {
-            key: deepcopy(reply[key]) for key in ("status", "record_id", "reason") if key in reply
-        }
         team._save(session)
         return result

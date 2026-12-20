@@ -1,4 +1,4 @@
-"""K-fold out-of-fold MAE trends for registered resulting model epochs."""
+"""Separate MAE trends for held-out tests and historical out-of-fold predictions."""
 
 import csv
 import io
@@ -10,7 +10,14 @@ from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
 from phase_agent.evidence.model_epoch import model_epoch
 
 
-def publish_kfold_error_trend(state, root, jobs):
+def publish_kfold_error_trend(state, root, jobs, *, holdout=False):
+    prefix = "Test_Error" if holdout else "KFold_Error"
+    scope = "Held-out test" if holdout else "K-fold out-of-fold"
+    note = (
+        "Test sets may differ across epochs"
+        if holdout
+        else "Training sets may differ; not an independent test"
+    )
     root = Path(root)
     rows = []
     for job in jobs:
@@ -58,7 +65,9 @@ def publish_kfold_error_trend(state, root, jobs):
             str(row["job_id"]),
         )
     )
-    latest = root / "latest"
+    from phase_agent.analysis.feedback.output_paths import summary_paths
+
+    _, trends = summary_paths(root)
     fields = (
         "epoch",
         "source_epoch",
@@ -76,9 +85,7 @@ def publish_kfold_error_trend(state, root, jobs):
     writer = csv.DictWriter(csv_buffer, fieldnames=fields)
     writer.writeheader()
     writer.writerows(rows)
-    _publish_bytes(
-        latest / "KFold_Error_MAE_by_epoch.csv", csv_buffer.getvalue().encode("utf-8-sig")
-    )
+    _publish_bytes(trends / f"{prefix}_MAE_by_epoch.csv", csv_buffer.getvalue().encode("utf-8-sig"))
 
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -111,29 +118,27 @@ def publish_kfold_error_trend(state, root, jobs):
             axis.text(
                 0.5,
                 0.5,
-                "No verified K-fold results with a registered model epoch",
+                f"No verified {scope} results with a registered model epoch",
                 transform=axis.transAxes,
                 ha="center",
                 va="center",
             )
         epochs = sorted({int(row["epoch"][5:]) for row in rows if row["epoch"]})
         axis.set_xticks(epochs, [f"epoch{x}" for x in epochs])
-        axis.set(xlabel="Resulting model epoch", ylabel=ylabel, title="K-fold out-of-fold MAE")
-        figure.text(
-            0.5, 0.02, "Training sets may differ; not an independent test", ha="center", fontsize=8
-        )
+        axis.set(xlabel="Resulting model epoch", ylabel=ylabel, title=f"{scope} MAE")
+        figure.text(0.5, 0.02, note, ha="center", fontsize=8)
         figure.tight_layout(rect=(0, 0.06, 1, 1))
         buffer = io.BytesIO()
         figure.savefig(buffer, format="png", dpi=200)
-        _publish_bytes(latest / f"KFold_Error_{kind}_MAE_by_epoch.png", buffer.getvalue())
+        _publish_bytes(trends / f"{prefix}_{kind}_MAE_by_epoch.png", buffer.getvalue())
         figure.clear()
     report = {
-        "evaluation_type": "kfold_out_of_fold",
-        "interpretation": "Epoch identifies the registered resulting model; source_epoch identifies its training source. Training datasets may differ; not an independent test.",
+        "evaluation_type": "grouped_holdout" if holdout else "kfold_out_of_fold",
+        "interpretation": f"Epoch identifies the resulting model. Source epoch identifies its training source. {note}.",
         "rows": rows,
     }
     _publish_bytes(
-        latest / "KFold_Error_MAE_by_epoch.json",
+        trends / f"{prefix}_MAE_by_epoch.json",
         (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
     )
     return report

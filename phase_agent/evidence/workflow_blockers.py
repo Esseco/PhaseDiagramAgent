@@ -94,3 +94,22 @@ def convergence_feedback(state):
             "instruction": "这是上次已执行检查的结果。缺少不同模型轮次或DFT误差验证时，重复检查相同事实不能补出证据；结合新的有效结果选择可行下一步，不将缺证据误称程序运行中或已收敛。",
         }
     return {}
+
+
+def execution_facts(state):
+    """Refresh decision evidence from the current ledger, including reused snapshots."""
+    from phase_agent.evidence.task_failure_facts import retryable_tasks, task_failure_facts
+
+    failures = task_failure_facts(state)
+    return {
+        "mc_entry_conditions": mc_allocation_facts(state),
+        "refresh_result_facts": refresh_result_facts(state),
+        "latest_convergence_check": convergence_feedback(state),
+        "retryable_tasks": [
+            {key: row.get(key) for key in ("task_id", "stage", "status")}
+            for row in retryable_tasks(state).values()
+        ],
+        "failure_attempt_facts": {
+            key: value for key, value in failures.items() if key != "actionable_failures"
+        },
+    }

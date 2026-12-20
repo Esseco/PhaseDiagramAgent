@@ -113,3 +113,39 @@ def test_return_payload_includes_remote_phase_quality_report(tmp_path: Path):
     files = result_files(root, {"tasks": []}, {"branch_candidates": []})
     assert report_path.resolve() in files
     assert mat_path.resolve() in files
+
+
+def test_materialized_atomate_task_uses_project_moment_gate(tmp_path, monkeypatch):
+    import importlib
+    from pymatgen.core import Lattice, Structure
+    from tests.test_dft_magnetic_diagnostics import result
+
+    frame = tmp_path / "frame.vasp"
+    Structure(Lattice.cubic(4), ["Co", "O"], [[0, 0, 0], [.5, .5, .5]]).to(
+        filename=frame, fmt="poscar"
+    )
+    prep = prepare_remote_dft_manifest_bundle(
+        [dict(task_id="c1", structure_id="CoO", task_key="k", batch_id="b",
+              structure_path=str(frame), input_structure_sha256=_sha256(frame))],
+        tmp_path / "prep", system_config={"dft_magnetic_abs_ranges": {"Co": [1.0, 2.0]}},
+    )
+    materialize_remote_dft_batch(prep["manifest_path"], tmp_path / "jobs")
+    root = tmp_path / "jobs" / "c1"
+    worker = importlib.import_module("phase_agent.tools.remote.finalize_vasp")
+    calls = []
+    def run(path, **kw):
+        calls.append(Path(path).parent)
+    def parse(*args, **kwargs):
+        rec = result(elements=("Co", "O"), moments=(0.1 if len(calls) == 1 else 1.4, 0))
+        rec["outputs"]["final_frame_valid"] = True
+        return rec
+    monkeypatch.setattr("runpy.run_path", run)
+    monkeypatch.setattr(worker, "parse_vasp_result", parse)
+    monkeypatch.setattr(worker, "export_batch_result", lambda *args: None)
+    wrapper = root / "workflow.py"
+    exec(compile(wrapper.read_text(), str(wrapper), "exec"), {"__file__": str(wrapper)})
+    assert calls == [root, root / "magnetic_retry"]
+    data = json.loads((root / "result.json").read_text())
+    assert data["stage"] == "dft_single_point" and data["task_id"] == "c1"
+    assert data["outputs"]["spin_state_check"]["status"] == "passed"
+    assert data["atomate_attempts"][0]["spin"]["status"] == "rejected"

@@ -118,7 +118,14 @@ class CompetingPhaseRepo:
         entries: list[dict[str, Any]],
         dft_parameters: dict[str, Any] | None,
     ) -> int:
-        """Persist only composition, structure/hash, energy, and POTCAR parameter hash."""
+        """Merge completed references under the shared repository lock."""
+        from filelock import FileLock
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(self.path) + ".lock", timeout=10):
+            return self._register(entries, dft_parameters)
+
+    def _register(self, entries, dft_parameters):
         param_hash = dft_parameter_fingerprint(dft_parameters)
         data = self._load()
         added = 0
@@ -146,6 +153,9 @@ class CompetingPhaseRepo:
                 "geometry_sha256": geom,
                 "dft_param_hash": param_hash,
             }
+            for field in ("material_id", "source"):
+                if row.get(field):
+                    record[field] = str(row[field])
             if isinstance(struct, dict):
                 record["structure"] = struct
             data["entries"][key] = record
@@ -251,18 +261,70 @@ def import_vasprun_results(
     return {"status": "imported", "added": added, "skipped": skipped}
 
 
-def compute_gs_global_dft_ehull(
-    gs_dft_records: list[dict[str, Any]],
-    competing_entries: list[dict[str, Any]],
-    *,
-    stability_tolerance_ev_per_atom: float = 1e-4,
-) -> dict[str, Any]:
-    """Evaluate pure-DFT global Ehull of GS structures against MP competing DFT phases."""
-    if not gs_dft_records:
-        return {"status": "no_gs_dft_records", "entries": []}
-    if not competing_entries:
-        return {"status": "missing_competing_phases", "entries": []}
+def reference_protocol(config):
+    """An explicit protocol ID names the effective settings beyond input overrides."""
+    options = config.get("mp_competing_phases") or {}
+    protocol_id = options.get("protocol_id")
+    if not isinstance(protocol_id, str) or not protocol_id.strip():
+        return None
+    parameters = options.get("dft_parameters")
+    if parameters is None:
+        parameters = (config.get("dft") or {}).get("parameters") or {}
+    return {"protocol_id": protocol_id, "dft_parameters": parameters}
 
+
+def reference_entries(state, config, elements):
+    """Use a single disclosed reference scope for the assessment and report."""
+    options = config.get("mp_competing_phases") or {}
+    if options.get("enabled", True) is False:
+        return [], {"status": "disabled"}
+    scope = state.get("mp_competing_reference_scope")
+    protocol = reference_protocol(config)
+    if scope:
+        if (scope["protocol"] != protocol or not set(elements).issubset(scope["elements"])
+            or Path(options.get("shared_repo_path") or "").resolve() != Path(scope["repo_path"])
+            or options.get("max_arity", len(scope["elements"])) != scope["max_arity"]):
+            return [], {"status": "reference_scope_changed"}
+        try:
+            rows = CompetingPhaseRepo(scope["repo_path"]).lookup(
+                scope["elements"], protocol, max_arity=scope["max_arity"]
+            )
+        except (OSError, ValueError):
+            return [], {"status": "reference_repository_unavailable"}
+        required = set(scope["required_ids"])
+        matching = [row for row in rows if row["geometry_sha256"] in required]
+        missing = required - {row["geometry_sha256"] for row in matching}
+        if missing:
+            candidates = {row["geometry_sha256"]: row for row in scope.get("mp_candidates") or []}
+            return [], {
+                "status": "missing_competing_phases",
+                "missing_count": len(missing),
+                "missing_references": [
+                    {"geometry_sha256": key, "material_id": candidates.get(key, {}).get("material_id"),
+                     "composition": candidates.get(key, {}).get("composition")}
+                    for key in sorted(missing)
+                ],
+            }
+        return matching, {"status": "ready", "max_arity": scope["max_arity"]}
+    if protocol is not None:
+        return [], {"status": "reference_scope_not_prepared"}
+    # Read configurations published before the explicit reference scope existed.
+    rows = state.get("mp_competing_dft_entries") or []
+    path = options.get("shared_repo_path") or state.get("mp_competing_repo_path")
+    if not rows and path:
+        parameters = ((config.get("dft") or {}).get("parameters")
+                      or state.get("mp_competing_dft_parameters") or {})
+        try:
+            rows = CompetingPhaseRepo(path).lookup(
+                elements, parameters, max_arity=options.get("max_arity", 2)
+            )
+        except (OSError, ValueError):
+            return [], {"status": "reference_repository_unavailable"}
+    return rows, {"status": "legacy_reference_set" if rows else "missing_competing_phases"}
+
+
+def build_global_dft_hull(gs_dft_records, competing_entries):
+    """Build one DFT hull for both numerical diagnostics and the thermodynamic map."""
     from pymatgen.analysis.phase_diagram import PDEntry, PhaseDiagram
     from pymatgen.core import Composition
 
@@ -281,11 +343,12 @@ def compute_gs_global_dft_ehull(
             PDEntry(
                 Composition(comp),
                 float(energy),
-                name=str(row.get("mp_id") or row.get("formula") or "competing"),
+                name=str(row.get("material_id") or row.get("mp_id") or row.get("formula")
+                         or Composition(comp).reduced_formula),
             )
         )
     if not comp_pd_entries:
-        return {"status": "missing_competing_phases", "entries": []}
+        return None, [], {"status": "missing_competing_phases"}
 
     gs_pd_entries = []
     valid_gs = []
@@ -307,12 +370,39 @@ def compute_gs_global_dft_ehull(
         gs_pd_entries.append(entry)
         valid_gs.append(rec)
 
-    if not gs_pd_entries:
-        return {"status": "no_valid_gs_dft_energies", "entries": []}
+    entries = [*comp_pd_entries, *gs_pd_entries]
+    elements = {el for entry in entries for el in entry.composition.elements}
+    terminal_elements = {entry.composition.elements[0] for entry in comp_pd_entries
+                         if entry.composition.is_element}
+    if elements - terminal_elements:
+        return None, [], {"status": "missing_elemental_references",
+                "missing_elements": sorted(str(el) for el in elements - terminal_elements)}
+    diagram = PhaseDiagram(entries)
+    return diagram, list(zip(valid_gs, gs_pd_entries)), {"status": "ready"}
 
-    diagram = PhaseDiagram([*comp_pd_entries, *gs_pd_entries])
+
+def compute_gs_global_dft_ehull(
+    gs_dft_records: list[dict[str, Any]],
+    competing_entries: list[dict[str, Any]],
+    *,
+    stability_tolerance_ev_per_atom: float = 1e-4,
+) -> dict[str, Any]:
+    """Evaluate target structures using the same DFT hull as the phase map."""
+    if not gs_dft_records:
+        return {"status": "no_gs_dft_records", "entries": []}
+    diagram, matched, status = build_global_dft_hull(gs_dft_records, competing_entries)
+    if diagram is None:
+        return {**status, "entries": []}
+    if not matched:
+        return {"status": "no_valid_gs_dft_energies", "entries": []}
+    return evaluate_global_dft_targets(
+        diagram, matched, stability_tolerance_ev_per_atom=stability_tolerance_ev_per_atom
+    )
+
+
+def evaluate_global_dft_targets(diagram, matched, *, stability_tolerance_ev_per_atom=1e-4):
     results = []
-    for rec, entry in zip(valid_gs, gs_pd_entries):
+    for rec, entry in matched:
         decomp, ehull = diagram.get_decomp_and_e_above_hull(entry, allow_negative=True)
         ehull_val = max(0.0, float(ehull))
         results.append(
@@ -333,7 +423,7 @@ def compute_gs_global_dft_ehull(
     return {
         "status": "evaluated",
         "energy_basis": "pure_dft_only",
-        "competing_phase_count": len(comp_pd_entries),
+        "competing_phase_count": len(diagram.all_entries) - len(matched),
         "gs_count": len(results),
         "max_gs_global_ehull_eV_per_atom": max_ehull,
         "unstable_gs_count": unstable_count,

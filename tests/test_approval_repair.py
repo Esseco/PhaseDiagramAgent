@@ -156,9 +156,16 @@ def test_cached_response_partitioned_after_control_change(tmp_path):
     assert calls == ["first", "second"]
 
 
-def branch_fixture(tmp_path):
+def branch_fixture(tmp_path, *, clean_workspace=False):
     root = tmp_path / "project"
-    path = root / "workflow_state/state.json"
+    if clean_workspace:
+        from phase_agent.configuration.session.resolve_workspace_paths import CLEAN_WORKSPACE_PATHS
+
+        path = root / CLEAN_WORKSPACE_PATHS["state"]
+        ledger_path = root / CLEAN_WORKSPACE_PATHS["ledger"]
+    else:
+        path = root / "workflow_state/state.json"
+        ledger_path = path.parent / "ledgers/phase_data.json"
     state = {
         "workspace_layout": {"workspace_root": str(root)},
         "active_model_version": "m",
@@ -166,6 +173,10 @@ def branch_fixture(tmp_path):
         "pending_execution_policies": {},
         "tasks": [],
     }
+    if clean_workspace:
+        state["confirmed_config"] = {
+            "storage": {"workspace_root": str(root), "paths": CLEAN_WORKSPACE_PATHS}
+        }
     action = {"tool": "generate_branches", "task_key": "key", "parameters": {}}
     identity = {
         "invocation_id": "old",
@@ -182,7 +193,7 @@ def branch_fixture(tmp_path):
         "branches": {"b": {"P": "O3", "H": h, "x": "1", "T": ["Fe"], "structure_ids": ["s"]}},
         "structures": {"s": {"branch_id": "b", "source_path": str(source)}},
     }
-    write_json(path.parent / "ledgers/phase_data.json", ledger)
+    write_json(ledger_path, ledger)
     inventory = artifact_path(state, "key", {})
     raw = {
         "status": "completed",
@@ -230,8 +241,11 @@ ATTEST = {
 }
 
 
-def test_registered_branch_effects_reconcile_without_calculation_tasks(tmp_path):
-    path, state, identity, source, inventory = branch_fixture(tmp_path)
+@pytest.mark.parametrize("clean_workspace", [False, True], ids=["legacy", "clean"])
+def test_registered_branch_effects_reconcile_without_calculation_tasks(tmp_path, clean_workspace):
+    path, state, identity, source, inventory = branch_fixture(
+        tmp_path, clean_workspace=clean_workspace
+    )
     receipt = (path.parent / "execution_receipts.sqlite").read_bytes()
     proposed = propose_reconciliation(path, state, "old", "verified_registered_effects", ATTEST)
     checks = proposed["state"]["pending_execution_recoveries"][proposed["plan_id"]]["proposal"][

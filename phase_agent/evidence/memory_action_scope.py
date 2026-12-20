@@ -5,11 +5,13 @@ def memory_action_scope(state):
     explicit = state.get("decision_action")
     if explicit:
         return {"action": explicit, "source": "explicit_decision_action"}
-    remote_sampling = state.get("remote_dft_sampling") or {}
-    if any(
-        isinstance(row, dict) and row.get("status") == "accepted"
-        for row in remote_sampling.values()
-    ) and not any(
+    from phase_agent.tools.workflows.post_mc_dft_policy import SamplingConflict, current_sampling
+
+    try:
+        sampling = current_sampling(state)
+    except SamplingConflict:
+        sampling = None  # An ambiguous return cannot establish a memory scope.
+    if sampling and not any(
         t.get("stage") in {"dft_single_point", "dft_relax"}
         and t.get("status") in {"pending", "running", "submitted"}
         for t in state.get("tasks") or []

@@ -16,6 +16,16 @@ REQUIRED_RULES = (
 )
 
 
+def feedback_rules(rules):
+    """Use the same confirmed error limits for training decisions and final checks."""
+    config = _normalize_rules({k: v for k, v in rules.items() if v is not None})
+    return {
+        "stable_feedback_cycles": 1, "minimum_ground_state_dft_fraction": 0.6,
+        "final_energy_mae_tolerance": 0.005, "final_force_rmse_tolerance": 0.05,
+        **config,
+    }
+
+
 def check_global_convergence(
     state: dict[str, Any], *, rules: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -115,6 +125,11 @@ def check_global_convergence(
     ):
         errors_known = metrics["enough_checks"]
         recent_mae = metrics["energy_per_atom"]["mae"]
+
+    def within(value, key):
+        limit = float(config[key])
+        return value < limit if feedback else value <= limit
+
     checks = {
         "model_update_epoch_count": enough_epochs,
         "hull_stable": hull_values_known
@@ -125,11 +140,7 @@ def check_global_convergence(
         and all(row.get("ground_state_unchanged") is True for row in tail),
         "final_frame_dft_calibrated": errors_known
         and recent_mae is not None
-        and (
-            recent_mae < float(config["final_energy_mae_tolerance"])
-            if feedback
-            else recent_mae <= float(config["final_energy_mae_tolerance"])
-        ),
+        and within(recent_mae, "final_energy_mae_tolerance"),
     }
     if config.get("phase_competition_gap_ev_per_atom") is not None:
         checks["competing_phases_agree"] = validation["phase_competition"]["passed"]
@@ -143,7 +154,7 @@ def check_global_convergence(
             checks[rule] = (
                 errors_known
                 and value is not None
-                and (value < float(config[rule]) if feedback else value <= float(config[rule]))
+                and within(value, rule)
             )
     if feedback:
         from phase_agent.analysis.convergence.independent_evidence import ground_state_validation
@@ -223,6 +234,9 @@ def check_global_convergence(
 def _normalize_rules(rules):
     config = dict(rules)
     for old, new in (
+        ("stable_rounds", "stable_iterations"),
+        ("coverage_threshold", "minimum_coverage_fraction"),
+        ("dft_correction_tolerance", "final_frame_error_tolerance"),
         ("stable_iterations", "stable_model_update_epochs"),
         ("final_frame_error_tolerance", "final_energy_mae_tolerance"),
         ("hull_tolerance", "hull_change_tolerance"),

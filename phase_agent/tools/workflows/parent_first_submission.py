@@ -62,7 +62,6 @@ def prepare_parent_first_submission(
         template = Path(__file__).parents[1] / "remote" / "mlip_gpu_template.sh"
         script = template.read_text(encoding="utf8").replace("__JOB_NAME__", "parent-first")
         command = (
-            'export PYTHONPATH="/data/home/lichaoyue/PhaseDiagramAgent_repo:/data/home/lichaoyue/Process_code:${PYTHONPATH:-}"\n'
             "export TF_USE_LEGACY_KERAS=1\n"
             'cd "${SLURM_SUBMIT_DIR:?}"\n'
             "python3 -m phase_agent.science.mlip.parent_first_pipeline "

@@ -3,6 +3,7 @@
 from copy import deepcopy
 import os
 from pathlib import Path
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.persistence.memory.transaction import memory_transaction
 
 
@@ -130,7 +131,7 @@ class LocalAgentControl:
                 decision_id=decision_id,
                 repair_id=repair_id,
                 user_message=user_message,
-                workspace_root=self.state_path.parent.parent,
+                workspace_root=workspace_root_from_state(self.state_path),
                 _owned=True,
             )
             commit_control(
@@ -213,7 +214,13 @@ class LocalAgentControl:
         )
         ledger_path = run_config.get("ledger_path") or kwargs.get("ledger_path")
         with handler.lock:
-            return project_overview(self.state_path, config_path, ledger_path, publish=publish)
+            return project_overview(
+                self.state_path,
+                config_path,
+                ledger_path,
+                analysis_directory=run_config.get("phase_diagram_directory"),
+                publish=publish,
+            )
 
     def resolve_operation(self, body):
         validate_control_request("/phase/operations/resolve", body)
@@ -239,7 +246,7 @@ class LocalAgentControl:
             if state.get("pending_execution_policies") or recovery_report(path, state)["unsettled"]:
                 raise ValueError("direct_dft_pending_or_unsettled_action")
             result = name_direct_dft_handoff(
-                state, path.parent.parent, record_id, source_sha256, remote_root
+                state, workspace_root_from_state(path), record_id, source_sha256, remote_root
             )
             write_json_if_version(path, state, version)
             self._codex_context_cache = None
@@ -472,7 +479,7 @@ class LocalAgentControl:
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 state = read_json(path, {}) or {}
                 record = create_record(state, observation)
-                if Path(record["project_root"]) != path.resolve().parent.parent:
+                if Path(record["project_root"]) != workspace_root_from_state(path.resolve()):
                     raise ValueError("unsubmitted_evidence_project_root_mismatch")
                 previous = read_control(path)
                 updated = {**state, FIELD: [*(state.get(FIELD) or []), record]}
@@ -611,6 +618,23 @@ class LocalAgentControl:
         summary["waiting_state"] = progress["waiting_state"]
         summary["refresh_result_facts"] = progress.get("refresh_result_facts", {})
         summary["recovery_report"] = progress["recovery_report"]
+        if state.get("analysis_output_directory"):
+            from phase_agent.analysis.feedback.review_recovery import recovery_status
+
+            recovered = recovery_status(state["analysis_output_directory"])
+            if recovered:
+                from phase_agent.analysis.feedback.review_recovery import externally_finished
+
+                pending = {tid for ids in externally_finished(state).values() for tid in ids}
+                summary["external_computation"] = recovered
+                if pending:
+                    summary["ledger_task_counts"] = dict(summary["task_counts"])
+                    counts = summary["task_counts"]
+                    counts["pending"] -= len(pending)
+                    counts["external_completed_pending_verification"] = len(pending)
+                    summary["pending_task_ids"] = [
+                        tid for tid in summary["pending_task_ids"] if tid not in pending
+                    ]
         summary["ui_operations"] = self.operations.recent()
         summary["result_recoveries"] = progress.get("result_recoveries", [])
         summary["dft_failure_reviews"] = (state.get("dft_failure_reviews") or [])[-5:]
@@ -683,9 +707,17 @@ class LocalAgentControl:
         from phase_agent.persistence.state.state_view import read_state_view
 
         view = read_state_view(self.state_path)
+        from phase_agent.analysis.feedback.review_recovery import externally_finished
+
+        rows = view.get("task_rows") or []
+        if (Path(self.state_path).parent / "analysis" / "external_recovery.json").is_file():
+            state = read_json(self.state_path, {}) or {}
+            finished = {tid for ids in externally_finished(state).values() for tid in ids}
+            rows = [{**r, "status": "external_completed_pending_verification"}
+                    if r.get("task_id") in finished else r for r in rows]
         return validate_control_response(
             TasksResponse,
-            {"tasks": view.get("task_rows") or []},
+            {"tasks": rows},
         )
 
     @read_only_view
@@ -790,11 +822,12 @@ class LocalAgentControl:
         )
         state = read_json(self.state_path, {}) or {}
         root = Path(
-            self.config().get("config", {}).get("storage", {}).get("workspace_root")
+            (state.get("workspace_layout") or {}).get("workspace_root")
+            or self.config().get("config", {}).get("storage", {}).get("workspace_root")
             or self.state_path
         ).resolve()
         if root.is_file() or root.suffix == ".json":
-            root = root.parent.parent
+            root = workspace_root_from_state(root)
         draft = Path(draft_directory).resolve()
         if root not in draft.parents or draft.parent.name != "knowledge_export":
             raise ValueError("draft must be inside this project's knowledge_export directory")
@@ -837,7 +870,7 @@ class LocalAgentControl:
         editable = getattr(handler, "editable_config_path", None)
         if not editable:
             editable = (
-                Path(self.state_path).resolve().parent.parent
+                workspace_root_from_state(self.state_path)
                 / "parameters"
                 / "search_config.project.json"
             )
@@ -1033,7 +1066,25 @@ class LocalAgentControl:
                     or diagram.get("model_version") != model
                 ):
                     raise ValueError("current_model_phase_diagram_required")
-                candidates = post_mc_candidates(state, model)
+                accepted_remote = any(
+                    sampling.get("status") == "accepted"
+                    and sampling.get("model_version") == model
+                    and (state.get("relax_mc_batches") or {}).get(bundle_id, {}).get("status")
+                    == "completed"
+                    for bundle_id, sampling in (state.get("remote_dft_sampling") or {}).items()
+                )
+                if accepted_remote:
+                    from phase_agent.analysis.phase.phase_dft_candidates import phase_review_candidates
+
+                    candidates = phase_review_candidates(state, state.get("qbc_candidates") or [])
+                    for candidate in candidates:
+                        if candidate.get("phase_diagram_version") != diagram["version"]:
+                            candidate.pop("ground_state_record_ids", None)
+                            candidate.pop("ground_state_frame_sha256", None)
+                            if candidate.get("candidate_origin") == "current_hull_ground_state":
+                                candidate["candidate_origin"] = "prior_geometry"
+                else:
+                    candidates = post_mc_candidates(state, model)
                 if not candidates:
                     raise ValueError("candidate_refresh_empty")
                 state["qbc_candidates"] = candidates
@@ -1149,6 +1200,7 @@ class LocalAgentControl:
         *,
         refresh_analysis=False,
         organize_analysis=False,
+        recovered_evidence=None,
         training_parity=False,
         round_dft_parity=False,
         round_error_trend=False,
@@ -1185,6 +1237,13 @@ class LocalAgentControl:
                     raise ValueError(
                         "No registered analysis output directory; recover saved results first"
                     )
+                if recovered_evidence is not None:
+                    from phase_agent.analysis.feedback.review_recovery import organize_clean_outputs
+
+                    if not organize_analysis or any((refresh_analysis, organize_dft, training_parity,
+                                                      round_dft_parity, round_error_trend)):
+                        raise ValueError("recovery_requires_separate_organization")
+                    return organize_clean_outputs(state, directory, recovered_evidence)
                 if organize_dft:
                     from phase_agent.analysis.feedback.folder_navigation import (
                         publish_folder_navigation,
@@ -1279,9 +1338,9 @@ class LocalAgentControl:
                     "reply": (
                         "已根据已登记的 DFT 与同帧模型预测生成逐轮对比；科学状态未修改。"
                         if round_dft_parity and not refresh_analysis and not organize_analysis
-                        else "已更新逐轮 DFT 误差和 K-fold 折外误差；可用性详见报告。"
+                    else "已更新逐轮 DFT 误差和微调模型评估，具体范围见报告。"
                         if round_error_trend and not refresh_analysis and not organize_analysis
-                        else "已生成已登记训练数据的折外对比图；科学状态未修改。"
+                    else "已按登记的评估方式生成微调对比图。科学状态未修改。"
                         if training_parity and not refresh_analysis and not organize_analysis
                         else "已刷新已登记数据的分析归档和 latest；科学状态未修改。"
                         if refresh_analysis
@@ -1718,6 +1777,11 @@ class LocalAgentControl:
             record = (state.get("pending_execution_policies") or {}).get(plan_id)
             if not isinstance(record, dict) or not record.get("agent_proposal"):
                 raise ValueError("pending_plan_not_found")
+            # A run created before the first isolated action still holds the source snapshot.
+            kwargs = getattr(self.chat_handler, "workflow_kwargs", {}) or {}
+            layout = (kwargs.get("run_config") or {}).get("workspace_layout")
+            if layout:
+                state["workspace_layout"] = layout
             result = {
                 "status": "awaiting_approval",
                 "agent_proposal": record["agent_proposal"],
@@ -1806,7 +1870,10 @@ class LocalAgentControl:
             )
         from phase_agent.agents.common.action_contracts import action_contract_errors
 
+        from phase_agent.agents.common.proposal_validation import prerequisite_errors
+
         preflight_errors.extend(action_contract_errors(candidate))
+        preflight_errors.extend(prerequisite_errors(candidate, snapshot["decision_context"]))
         from phase_agent.agents.strategic.round_budget_review import round_budget_review_errors
 
         preflight_errors.extend(round_budget_review_errors(candidate, snapshot["decision_context"]))
@@ -1849,6 +1916,8 @@ class LocalAgentControl:
             )
         candidate["decision_context"] = deepcopy(snapshot["decision_context"])
 
+        from phase_agent.agents.simulation.program_checks import is_bound_branch_relax
+
         class CodexAction:
             _validates_original_facts = True
             _decision_source = "codex"
@@ -1865,6 +1934,10 @@ class LocalAgentControl:
             )
             # Set only after the normal project identity, context and rule preflight.
             _frozen_generation_draft = tool == "generate_branches"
+            _bound_branch_relax_draft = bool(
+                (candidate.get("_decision_team") or {}).get("backend") == "codex_native"
+                and is_bound_branch_relax(candidate)
+            )
             _frozen_mc_action = deepcopy(candidate) if tool == "allocate_mc_bohb" else None
             _frozen_dft_action = (
                 deepcopy(candidate)
@@ -1913,13 +1986,14 @@ class LocalAgentControl:
             self.chat_handler.workflow_kwargs["agent_client"] = CodexAction()
             self.chat_handler.conversation_id = conversation_id
             try:
-                if _on_dispatch is not None:
-                    _on_dispatch()
                 resume = getattr(_on_dispatch, "resume_checkpoint", None)
+                request_id = resume["request_id"] if resume else new_invocation()
+                if _on_dispatch is not None:
+                    CodexAction._proposal_binding = _on_dispatch(request_id)
                 if resume:
                     self.chat_handler.workflow_kwargs["resume_verified_checkpoint"] = resume
                 result = self.chat_handler._run(
-                    resume["request_id"] if resume else new_invocation(),
+                    request_id,
                     None,
                     "Codex 结构化提案：提交到原有验证与审批流程。",
                 )
@@ -1958,7 +2032,7 @@ class LocalAgentControl:
             }
         }
         for event in reversed(result.get("events") or []):
-            for key in ("execution_authorization", "simulation_report"):
+            for key in ("execution_authorization", "simulation_report", "proposal_rejection"):
                 if key in event:
                     response["reply"].setdefault(key, deepcopy(event[key]))
         if result.get("status") == "awaiting_approval":

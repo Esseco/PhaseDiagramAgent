@@ -39,7 +39,11 @@ def prepare_parent_first_recovery(*, action, context):
             "reason": "parent_first_approval_or_config_invalid",
         }
     epoch = model_epoch(state, active_model)
-    if params.get("scope_id") == "initial_direct" and epoch is None:
+    initial = params.get("scope_id") == "initial_direct"
+    epoch_recovery = (
+        not initial and params.get("extrapolation_policy_version") == "epoch_refresh_v1"
+    )
+    if initial and epoch is None:
         epoch = "epoch0"
     if not isinstance(epoch, str) or not epoch.startswith("epoch") or not epoch[5:].isdigit():
         return {
@@ -48,7 +52,7 @@ def prepare_parent_first_recovery(*, action, context):
             "submitted": False,
             "reason": "parent_first_epoch_unavailable",
         }
-    if params.get("scope_id") == "initial_direct":
+    if initial:
         if state.get("dft_dataset_records") or state.get("initial_direct_sampling"):
             return {
                 "status": "not_configured",
@@ -56,7 +60,7 @@ def prepare_parent_first_recovery(*, action, context):
                 "submitted": False,
                 "reason": "initial_direct_already_completed_use_kmeans_recovery",
             }
-    elif params.get("extrapolation_policy_version") == "epoch_refresh_v1":
+    elif epoch_recovery:
         from phase_agent.agents.reliability.extrapolation_round import required_direct_round
         from phase_agent.evidence.extrapolation_recovery import epoch_recovery_policy
 
@@ -85,15 +89,7 @@ def prepare_parent_first_recovery(*, action, context):
             "reason": "parent_first_existing_batch_requires_reconciliation",
         }
     prefix = "parent-first-"
-    if params.get("scope_id") == "initial_direct":
-        if state.get("dft_dataset_records") or state.get("initial_direct_sampling"):
-            return {
-                "status": "not_configured",
-                "state": state,
-                "submitted": False,
-                "reason": "initial_direct_already_completed_use_kmeans_recovery",
-            }
-    elif params.get("extrapolation_policy_version") == "epoch_refresh_v1":
+    if epoch_recovery:
         from phase_agent.evidence.extrapolation_recovery import recovery_label_facts
 
         cycle = state.get("extrapolation_recovery_cycle") or {}
@@ -115,20 +111,25 @@ def prepare_parent_first_recovery(*, action, context):
         "parameters": deepcopy(params["dft_parameters"]),
     }
     mlip_cfg = config.get("mlip") or {}
-    direct_cfg = config.get("direct") or {}
     effective_params = deepcopy(params)
+    method = effective_params.setdefault("sampling_method", "direct" if initial else "kmeans_pp")
     if not effective_params.get("model_sha256") and mlip_cfg.get("model_sha256"):
         effective_params["model_sha256"] = mlip_cfg["model_sha256"]
-    f_path = (
-        effective_params.get("feature_model_path")
-        or direct_cfg.get("feature_model_path")
-        or mlip_cfg.get("feature_model_path")
-    )
-    f_sha = (
-        effective_params.get("feature_model_sha256")
-        or direct_cfg.get("feature_model_sha256")
-        or mlip_cfg.get("feature_model_sha256")
-    )
+    direct_cfg = config.get("direct") or {}
+    if method == "kmeans_pp" and "distance_power" in direct_cfg:
+        effective_params["distance_power"] = direct_cfg["distance_power"]
+        if direct_cfg.get("fixed_history_features"):
+            for key in ("feature_model_path", "feature_model_sha256"):
+                effective_params.setdefault(key, direct_cfg[key])
+    f_path = effective_params.get("feature_model_path")
+    f_sha = effective_params.get("feature_model_sha256")
+    if method == "direct":
+        f_path = (
+            f_path or direct_cfg.get("feature_model_path") or mlip_cfg.get("feature_model_path")
+        )
+        f_sha = (
+            f_sha or direct_cfg.get("feature_model_sha256") or mlip_cfg.get("feature_model_sha256")
+        )
     result = prepare_parent_first_submission(
         state,
         manager.data,
@@ -156,15 +157,7 @@ def prepare_parent_first_recovery(*, action, context):
         "input_dir": result["input_dir"],
         "handoff": result["handoff"],
     }
-    if params.get("scope_id") == "initial_direct":
-        if state.get("dft_dataset_records") or state.get("initial_direct_sampling"):
-            return {
-                "status": "not_configured",
-                "state": state,
-                "submitted": False,
-                "reason": "initial_direct_already_completed_use_kmeans_recovery",
-            }
-    elif params.get("extrapolation_policy_version") == "epoch_refresh_v1":
+    if epoch_recovery:
         batch["policy_version"] = "epoch_refresh_v1"
     current.setdefault("parent_first_recovery_batches", {})[identity] = batch
     return {

@@ -1,4 +1,5 @@
 import hashlib
+import pytest
 from ase import Atoms
 from ase.io import write
 from phase_agent.analysis.phase.latest_mlip_lineage import latest_mlip_records
@@ -156,6 +157,60 @@ def test_duplicate_task_identity_is_rejected(tmp_path):
         latest_mlip_records(
             [row(a, ha, "m0", "a")], [{"task_id": "t"}, {"task_id": "t"}], {"m0": 1}
         )
+
+
+@pytest.mark.parametrize("case", ["equivalent", "energy", "batch", "geometry", "phase"])
+def test_equivalent_external_fp32_refresh_keeps_original_task_aliases(tmp_path, case):
+    a, ha = make(tmp_path, "a.vasp", [[0, 0, 0], [1, 1, 1]])
+    offset = 0.01 if case == "geometry" else 0.000004
+    b, hb = make(tmp_path, "b.vasp", [[0, 0, 0], [1 + offset, 1, 1]])
+    records = [
+        {
+            **row(path, digest, "m1", rid),
+            "source_task_id": rid,
+            "composition": {"Na": 1, "O": 1},
+            "phase": "O3",
+            "energy_unit": "eV",
+            "energy": energy,
+        }
+        for path, digest, rid, energy in [
+            (a, ha, "a", -2.0),
+            (b, hb, "b", -1.9 if case == "energy" else -1.999997),
+        ]
+    ]
+    if case == "phase":
+        records[1]["phase"] = "P3"
+    tasks = [
+        {
+            "task_id": record["record_id"],
+            "structure_id": "S",
+            "model_version": "m1",
+            "status": "completed",
+            "checks_passed": True,
+            "converged": True,
+            "stage": "relax_and_feature",
+            "model_refresh_id": "formal-refresh",
+            "config_version": "config-1",
+            "source_archive_member": record["record_id"] + ".vasp",
+            "external_task_id": record["record_id"],
+            "parameters": {"mace_default_dtype": "float32", "mace_head": "target_head"},
+            "outputs": {"structure_checksum": record["structure_sha256"]},
+        }
+        for record in records
+    ]
+    if case == "batch":
+        tasks[1]["model_refresh_id"] = "other-refresh"
+    selected, issues, aliases = latest_mlip_records(
+        records, tasks, {"m1": 1}, return_aliases=True
+    )
+    if case == "equivalent":
+        assert selected == [records[1]] and not issues and aliases == {"a": "b"}
+        assert [r["energy"] for r in records] == [-2.0, -1.999997]
+    elif case == "geometry":
+        assert selected == records and not issues and not aliases
+    else:
+        assert not selected and not aliases
+        assert issues[0]["reason"] == "ambiguous_same_epoch_latest"
 
 
 def test_model_epoch_collision_is_rejected(tmp_path):

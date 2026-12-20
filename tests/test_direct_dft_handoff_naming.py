@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_dft_handoff_repair import fixture
+from phase_agent.tools.remote.dft_handoff_repair import repair_dft_handoff
 from phase_agent.tools.remote.direct_dft_handoff_naming import name_direct_dft_handoff
 from phase_agent.tools.remote.input_validation import validate_handoff
 
@@ -14,7 +15,10 @@ def valid_receipt(monkeypatch):
 
 
 def setup(tmp_path):
-    root, state, old, digest = fixture(tmp_path)
+    root, state, _, digest = fixture(tmp_path)
+    repaired = repair_dft_handoff(state, root, "decision", digest, 2)
+    old = Path(repaired["handoff"]["folder"])
+    digest = hashlib.sha256((old / "inputs.zip").read_bytes()).hexdigest()
     state["direct_sampling_results"] = {"epoch_refresh": {"selected_count": 2, "selected": [
         {"candidate_id": t["object_id"], "structure_sha256": t["input_structure_sha256"]}
         for t in state["tasks"]]}}
@@ -34,6 +38,8 @@ def test_named_handoff_preserves_input_and_records(tmp_path):
     assert all(b["handoff"]["folder"] == str(folder) and b["superseded_handoffs"] for b in state["slurm_batches"])
     assert result["handoff"]["remote_input_directory"] == "/remote/project/epoch1/" + folder.name
     assert result["submitted"] is False
+    assert result["handoff"]["requires_dft_confirmation"] is True
+    assert result["handoff"]["command"].endswith(digest[:24])
     with pytest.raises(ValueError, match="already_exists"):
         name_direct_dft_handoff(state, root, "decision", digest, "/remote/project")
 

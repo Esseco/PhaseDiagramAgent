@@ -73,6 +73,41 @@ def test_only_na0_cache_scope_changes_and_old_o3_evidence_is_replaced(tmp_path):
     assert identify_result_phase(result, manager)["actual_phase"] == "O1"
 
 
+def test_explicit_endpoint_rechecks_legacy_unscoped_composition_in_both_readers(tmp_path):
+    from phase_agent.analysis.phase.ensure_phase_identification import ensure_phase_identification
+
+    manager, result = setup_result(
+        tmp_path, {"at_x": {"0": ["O1"], "1": ["O3"]}, "intermediate": ["O3", "P3"]}
+    )
+    result["task_id"] = "legacy"
+    current = identify_result_phase(result, manager)["outputs"]["phase_identification"]
+    legacy = {
+        "status": "identified",
+        "method": "reference_supercell",
+        "phase": "O3",
+        "structure_sha256": current["structure_sha256"],
+        "classification_scope": _classification_scope(manager, {}),
+    }
+    result["outputs"]["phase_identification"] = legacy
+    assert identify_result_phase(result, manager)["actual_phase"] == "O1"
+    checked, _ = ensure_phase_identification({"tasks": [result]}, manager)
+    assert checked["tasks"][0]["actual_phase"] == "O1"
+    with patch("pymatgen.core.Structure.from_file", side_effect=AssertionError("valid cache")):
+        assert identify_result_phase(checked["tasks"][0], manager)["actual_phase"] == "O1"
+
+
+def test_explicit_endpoint_rejects_conflicting_sidecar_evidence(tmp_path):
+    manager, result = setup_result(
+        tmp_path, {"at_x": {"0": ["P3"], "1": ["O3"]}, "intermediate": ["O1", "O3"]}
+    )
+    cache = {}
+    first = identify_result_phase(result, manager, cache=cache)
+    assert first["actual_phase"] == "P3"
+    evidence, = cache.values()
+    evidence["phase"] = "O1"
+    assert identify_result_phase(result, manager, cache=cache)["actual_phase"] == "P3"
+
+
 def test_legacy_co_multiphase_list_defaults_na0_to_o1(tmp_path):
     manager, result = setup_result(tmp_path, ["O3", "P3", "P2", "OP2", "O1"])
     result["phase_identification_reason"] = "ValueError: P/H 匹配不唯一"

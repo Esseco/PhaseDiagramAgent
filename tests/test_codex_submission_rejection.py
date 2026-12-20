@@ -2,7 +2,6 @@ import hashlib
 import json
 import sqlite3
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -52,6 +51,22 @@ def fixture(tmp_path, change=None):
         "checkpoint_sha256": hashlib.sha256(data).hexdigest(),
     }
     return control, session, proof
+
+
+def test_blocked_activation_requires_terminal_proof(tmp_path):
+    reason = "llm_failed: ValueError: Invalid LLM action: LangGraph proposal validation failed: action.tool: not allowed in this request"
+    def change(values):
+        response = values["completed_response"]
+        response["reason"] = response["events"][0]["reason"] = reason
+    c, s, p = fixture(tmp_path, change)
+    s["submission"]["reason"] = reason
+    with pytest.raises(ValueError):
+        rejection_checkpoint(c.state_path, s, **p)
+    s["draft"]["action"].update(operation="activate_mlip_candidate", parameters={
+        "action": "ACTIVATE_CANDIDATE_MODEL", "candidate_model_version": "test"})
+    assert rejection_checkpoint(c.state_path, s, **p)["executed"] is False
+    with pytest.raises(ValueError):
+        rejection_checkpoint(c.state_path, s, **dict(p, request_id="other"))
 
 
 def test_completed_proposal_validation_failure_is_not_a_scientific_execution(tmp_path):
@@ -234,9 +249,14 @@ def test_simulation_index_rejection_requires_proof_and_no_execution(tmp_path):
         rejection_checkpoint(control.state_path, session, **proof)
 
 
-def test_dft_validation_rejection_requires_terminal_proof(tmp_path):
+@pytest.mark.parametrize("details", [
+    "dft_DH_group_requires_selection_or_reasoned_deferral:D:group; independent_dft_audit_required",
+    "dft_DH_group_requires_selection_or_reasoned_deferral:D:group:S-1; "
+    "dft_DH_group_requires_selection_or_reasoned_deferral:H:group:S-2；DFT 的 D/H 独立疑点未完整审阅",
+])
+def test_dft_validation_rejection_requires_terminal_proof(tmp_path, details):
     c, s, p = fixture(tmp_path)
-    reason = "DFT 身份或D/H审阅未通过：dft_DH_group_requires_selection_or_reasoned_deferral:D:group; independent_dft_audit_required"
+    reason = "DFT 身份或D/H审阅未通过：" + details
     s["submission"] = {"status": "rejected", "reason": reason}
     s["draft"]["action"] = {"tool": "select_dft_candidates", "parameters": {"decisions": []}}
     db = tmp_path / "langgraph_lifecycle.sqlite"
@@ -596,3 +616,83 @@ def test_registered_dft_input_recovery_rejection_is_reconciled_without_execution
         conn.execute("INSERT INTO receipts VALUES (?)", (json.dumps({"invocation_id": "req1"}),))
     with pytest.raises(ValueError, match="execution_receipt"):
         rejection_checkpoint(c.state_path, session, **proof)
+
+
+def test_new_rejection_uses_its_bound_draft_and_durable_event_without_matching_text(tmp_path, monkeypatch):
+    from importlib import import_module
+    from phase_agent.runtime import run_workflow
+    from tests.test_event_loop import _session
+    from tests.test_codex_native_team import make_control, team as create_team, advice
+
+    control, _ = make_control(tmp_path)
+    control.chat_handler.workflow_kwargs = {}
+
+    def reject(frame):
+        return {"state": frame["current"], "status": "rejected", "reason": "new diagnostic 123"}
+
+    def run(request_id, *_):
+        return run_workflow(None, {}, {"state_path": str(control.state_path)}, _session(),
+                            invocation_id=request_id, **control.chat_handler.workflow_kwargs)
+
+    control.chat_handler._run = run
+    monkeypatch.setattr(import_module("phase_agent.tools.workflows.run_tool_step"), "_prepare_tool_proposal", reject)
+    run("initialize")
+    original = json.loads(control.state_path.read_bytes())
+    team = create_team(control)
+    view = team.start(question="compare next steps", consult=["exploration"])
+    team.advise(view["team_id"], 1, advice(view))
+    team.draft(view["team_id"], 1, {"tool": "pause_search"}, rationale="review")
+    team.feedback(view["team_id"], 1, "accept", "接受方向")
+    reply = team.propose(view["team_id"], 1)["reply"]
+    assert json.loads(control.state_path.read_bytes()) == original
+    assert reply["status"] == "rejected" and reply["steps_executed"] == 0
+    assert reply["proposal_rejection"]["execution_started"] is False
+    saved = team._load()
+    assert saved["status"] == "validation_rejected"
+    proof = saved["events"][-1]["proof"]
+    assert not proof["executed"] and proof["request_id"] == saved["dispatch_request_id"]
+    keys = {key: proof[key] for key in ("checkpoint_id", "request_id", "checkpoint_sha256")}
+    assert rejection_checkpoint(control.state_path, saved, **keys) == proof
+    translated = deepcopy(saved)
+    translated["submission"]["reason"] = "本地化后的提示不参与恢复判定"
+    assert rejection_checkpoint(control.state_path, translated, **keys) == proof
+    unbound = deepcopy(saved)
+    unbound["submission"].pop("proposal_rejection")
+    with pytest.raises(ValueError, match="binding_mismatch"):
+        rejection_checkpoint(control.state_path, unbound, **keys)
+    altered = deepcopy(saved)
+    altered["draft"]["action"]["reason"] = "changed"
+    with pytest.raises(ValueError, match="binding_mismatch"):
+        rejection_checkpoint(control.state_path, altered, **keys)
+    with pytest.raises(ValueError, match="review_required"):
+        team.draft(view["team_id"], 1, {"tool": "generate_branches"},
+                   rationale="new scope", replace_draft=True)
+    revised = team.draft(view["team_id"], 1, {"tool": "pause_search", "reason": "specified"},
+                         rationale="same scope", replace_draft=True)
+    assert revised["advice"] == saved["advice"] and not revised["requests"]
+    assert revised["status"] == "awaiting_human_input" and not revised["execution_approved"]
+    assert not revised.get("direction_review") and not revised.get("submission")
+    with sqlite3.connect(tmp_path / "execution_receipts.sqlite") as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS receipts (identity TEXT)")
+        conn.execute("INSERT INTO receipts (identity) VALUES (?)", (json.dumps({"invocation_id": proof["request_id"]}),))
+    with pytest.raises(ValueError, match="execution_receipt"):
+        rejection_checkpoint(control.state_path, saved, **keys)
+
+
+def test_bound_dispatch_cannot_use_only_a_diagnostic_as_proof(tmp_path):
+    from tests.test_codex_native_team import prepared
+
+    control, _, team, view = prepared(tmp_path)
+    team.draft(view["team_id"], 1, {"tool": "pause_search"}, rationale="review")
+    team.feedback(view["team_id"], 1, "accept", "接受方向")
+
+    def reject(action, **kwargs):
+        kwargs["_on_dispatch"]("real-request")
+        return {"reply": {"status": "rejected", "submitted": False,
+                          "steps_executed": 0, "validation": {"valid": False}}}
+
+    control._propose_codex = reject
+    team.propose(view["team_id"], 1)
+    assert team._load()["status"] == "submission_uncertain"
+    with pytest.raises(ValueError, match="submission_already_started"):
+        team.feedback(view["team_id"], 1, "revise", "确认是否执行")

@@ -151,7 +151,7 @@ def verify_transition(state, bundle_id, raw_path, raw_sha256, receipts_path, rec
                     raise ValueError("transition_final_checksum_invalid")
                 row = reassess_verified_task(task, result)
                 from pymatgen.io.vasp import Poscar
-                from Process_AL_MC.MC_sample import _relaxation_input_identity
+                from mlip_kit.layered_mc.engine import _relaxation_input_identity
 
                 try:
                     structure = Poscar.from_str(initial_bytes.decode("utf-8-sig")).structure

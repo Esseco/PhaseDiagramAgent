@@ -253,7 +253,7 @@ def preview(params, manager, references, config, state):
         raise ValueError(";".join(problems))
     from phase_agent.science.structures.boundary_utils import (
         allowed_phases,
-        allowed_phases_at_x,
+        source_phases_at_x,
         allowed_supercells,
         det_H,
         load_structure,
@@ -341,7 +341,7 @@ def preview(params, manager, references, config, state):
                 x = Fraction(2 * count, oxygen * size)
                 if roles.get("x") == "fixed" and x != Fraction(str(fixed["x"])):
                     continue
-                if phase not in allowed_phases_at_x(boundary["P"], x):
+                if phase not in source_phases_at_x(boundary["P"], x):
                     continue
                 if region["na_min"] <= float(x) <= region["na_max"]:
                     key = (phase, json.dumps(matrix, separators=(",", ":")), str(x))

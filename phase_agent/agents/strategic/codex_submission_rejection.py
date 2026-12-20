@@ -7,18 +7,19 @@ from pathlib import Path
 import sqlite3
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.persistence.compact_checkpoints import CompressedSerde
 from phase_agent.persistence.sqlite_paths import readonly_uri
 
 
-def _checkpoint_project_bound(frame, path, action):
+def _checkpoint_project_bound(frame, path, action, *, compact_dft_coverage=False):
     saved = frame.get("runtime_state_path")
     if saved:
         return Path(saved).resolve() == path
     # Older compact terminal frames omit runtime_state_path.  Accept their
-    # inline project paths only for branch validation, with both frozen
+    # inline project paths for supported pre-execution rejections, with both frozen
     # configuration and model identities, and retain all other proof gates.
-    if action.get("tool") != "generate_branches":
+    if action.get("tool") != "generate_branches" and not compact_dft_coverage:
         return False
     fields = (frame.get("loaded_state") or {}).get("__phase_state_fields_v1__") or {}
     def inline(name):
@@ -27,18 +28,39 @@ def _checkpoint_project_bound(frame, path, action):
     ledger = inline("branch_energy_pool_ledger_path")
     output = inline("output_index_path")
     decision = action.get("scientific_decision") or {}
-    return bool(
+    if not (
         ledger and output and decision.get("config_version") and decision.get("model_version")
-        and Path(ledger).resolve() == (path.parent / "ledgers" / "branch_energy_pools.json").resolve()
-        and Path(output).resolve() == (path.parent / "analysis" / "output_index.md").resolve()
         and inline("confirmed_config_version") == decision["config_version"]
         and inline("active_model_version") == decision["model_version"]
+    ):
+        return False
+    pair = (Path(ledger).resolve(), Path(output).resolve())
+    canonical = (
+        (path.parent / "ledgers" / "branch_energy_pools.json").resolve(),
+        (path.parent / "analysis" / "output_index.md").resolve(),
+    )
+    if pair == canonical and not compact_dft_coverage:
+        return True
+    from phase_agent.tools.step_runner.file_protocol import read_json
+
+    project = workspace_root_from_state(path)
+    if any(not item.is_relative_to(project) for item in pair):
+        return False
+    state = read_json(path, {}) or {}
+    return (
+        all(
+            state.get(key) and Path(state[key]).resolve() == item
+            for key, item in zip(("branch_energy_pool_ledger_path", "output_index_path"), pair, strict=True)
+        )
+        and state.get("workflow_control_revision")
+        and state["workflow_control_revision"] == inline("workflow_control_revision")
+        and state.get("confirmed_config_version") == decision["config_version"]
+        and state.get("active_model_version") == decision["model_version"]
     )
 
 
-def rejection_checkpoint(
-    state_path, session, *, checkpoint_id, request_id, checkpoint_sha256, include_frame=False
-):
+def _legacy_rejection(session):
+    """Historical checkpoints predate structured evidence. Do not extend text matching."""
     submission = session.get("submission") or {}
     reason = submission.get("reason") or ""
     marker = "llm_failed: ValueError: Invalid budget trade-off: "
@@ -143,6 +165,19 @@ def rejection_checkpoint(
         and "dft_DH_group_requires_selection_or_reasoned_deferral:" in reason
         and "independent_dft_audit_required" in reason
     )
+    coverage_prefix = "DFT 身份或D/H审阅未通过："
+    coverage_details, _, _ = reason.removeprefix(coverage_prefix).partition("；")
+    coverage_items = coverage_details.split("; ")
+    dft_coverage_only = (
+        submission.get("status") == "rejected"
+        and session["draft"]["action"].get("tool") == "select_dft_candidates"
+        and reason.startswith(coverage_prefix)
+        and all(
+            item.startswith("dft_DH_group_requires_selection_or_reasoned_deferral:")
+            for item in coverage_items
+        )
+    )
+    dft_rejection = dft_rejection or dft_coverage_only
     # GS admission rejection is safe to reconcile only for the exact validator
     # error form; the checkpoint and execution receipt still prove zero execution.
     import ast
@@ -282,6 +317,13 @@ def rejection_checkpoint(
     )
     proven_reason = (
         proven_reason
+        or (
+            action.get("tool") == "update_mlip"
+            and action.get("operation") == "activate_mlip_candidate"
+            and (action.get("parameters") or {}).get("action") == "ACTIVATE_CANDIDATE_MODEL"
+            and bool(action["parameters"].get("candidate_model_version"))
+            and reason.endswith("llm_failed: ValueError: Invalid LLM action: LangGraph proposal validation failed: action.tool: not allowed in this request")
+        )
         or direct_refresh_gate
         or direct_policy_rejection
         or dft_input_recovery_rejection
@@ -315,6 +357,44 @@ def rejection_checkpoint(
         or mc_task_limit_rejection
         else "not_configured"
     )
+    classification = (
+        "dft_input_recovery_gate_rejected" if dft_input_recovery_rejection
+        else "dft_legacy_stage_limit_rejected" if dft_stage_rejection
+        else "proposal_validation_rejected"
+    )
+    return expected_status, classification, dft_coverage_only
+
+
+def rejection_checkpoint(
+    state_path, session, *, checkpoint_id, request_id, checkpoint_sha256, include_frame=False
+):
+    submission = session.get("submission") or {}
+    reason = submission.get("reason") or ""
+    rejection = submission.get("proposal_rejection")
+    if "proposal_rejection" in submission or session.get("dispatch_request_id"):
+        from phase_agent.runtime.codex.context import _json_digest
+
+        expected_status = submission.get("status")
+        classification = "proposal_validation_rejected"
+        dft_coverage_only = False
+        if (
+            expected_status not in {"rejected", "not_configured"}
+            or not isinstance(rejection, dict)
+            or not request_id
+            or session.get("dispatch_request_id") != request_id
+            or rejection != {
+                "request_id": request_id,
+                "action_sha256": _json_digest(session["draft"]["action"]),
+                "error_code": classification,
+                "execution_started": False,
+                "submitted": False,
+            }
+            or rejection.get("execution_started") is not False
+            or rejection.get("submitted") is not False
+        ):
+            raise ValueError("submission_rejection_binding_mismatch")
+    else:
+        expected_status, classification, dft_coverage_only = _legacy_rejection(session)
     path = Path(state_path).resolve()
     with closing(
         sqlite3.connect(readonly_uri(path.parent / "langgraph_lifecycle.sqlite"), uri=True)
@@ -323,6 +403,9 @@ def rejection_checkpoint(
             "SELECT thread_id,checkpoint_id,type,checkpoint FROM checkpoints "
             "WHERE checkpoint_ns='' ORDER BY checkpoint_id DESC LIMIT 1"
         ).fetchone()
+        if row and rejection and checkpoint_id is None and checkpoint_sha256 is None:
+            # Immediate reconciliation under the lifecycle lock binds the latest snapshot.
+            checkpoint_id, checkpoint_sha256 = row[1], hashlib.sha256(row[3]).hexdigest()
         if (
             not row
             or row[1] != checkpoint_id
@@ -341,10 +424,12 @@ def rejection_checkpoint(
         or values.get("phase") != "finalized"
         or values.get("current_node") != "prepare_inputs_and_finalize"
         or values.get("node_status") != "completed"
-        or not _checkpoint_project_bound(frame, path, session["draft"]["action"])
+        or not _checkpoint_project_bound(
+            frame, path, session["draft"]["action"], compact_dft_coverage=dft_coverage_only
+        )
         or response.get("status") != expected_status
         or response.get("submitted") is not False
-        or response.get("reason") != reason
+        or (rejection is None and response.get("reason") != reason)
         or any(
             response.get(k)
             for k in ("record_id", "agent_proposal", "execution", "execution_result")
@@ -356,7 +441,14 @@ def rejection_checkpoint(
         not isinstance(events, list)
         or len(events) != 1
         or events[0].get("status") != expected_status
-        or events[0].get("reason") != reason
+        or (rejection is None and events[0].get("reason") != reason)
+        or any(events[0].get(k) for k in (
+            "record_id", "agent_proposal", "execution", "execution_result", "submitted"
+        ))
+        or events[0].get("proposal_rejection") != rejection
+        or (rejection is not None and (
+            type(response.get("steps_executed")) is not int or response["steps_executed"] != 0
+        ))
     ):
         raise ValueError("submission_checkpoint_has_other_events")
     receipt_path = path.parent / "execution_receipts.sqlite"
@@ -372,9 +464,28 @@ def rejection_checkpoint(
         "checkpoint_sha256": checkpoint_sha256,
         "request_id": request_id,
         "thread_id": row[0],
-        "classification": ("dft_input_recovery_gate_rejected" if dft_input_recovery_rejection
-                           else "dft_legacy_stage_limit_rejected" if dft_stage_rejection
-                           else "proposal_validation_rejected"),
+        "classification": classification,
         "executed": False,
     }
     return (proof, frame) if include_frame else proof
+
+
+def verify_rejected_dispatch(state_path, session, reply):
+    """Use the same read-only proof as manual recovery, under the lifecycle lock."""
+    from filelock import FileLock
+
+    if (
+        reply.get("submitted") is not False
+        or type(reply.get("steps_executed")) is not int or reply["steps_executed"] != 0
+        or any(reply.get(k) for k in ("record_id", "agent_proposal", "execution", "execution_result"))
+    ):
+        return None
+    lock = Path(state_path).resolve().parent / "langgraph_lifecycle.sqlite.lock"
+    try:
+        with FileLock(str(lock), timeout=10):
+            return rejection_checkpoint(
+                state_path, session, request_id=session["dispatch_request_id"],
+                checkpoint_id=None, checkpoint_sha256=None,
+            )
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return None

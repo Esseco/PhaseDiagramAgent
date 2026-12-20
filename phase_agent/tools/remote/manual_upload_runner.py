@@ -113,7 +113,7 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
             if not mlip_batch:
                 job_name = _slurm_job_name(stage, entry["task_id"])
                 script = _render_job_name(template.read_text(encoding="utf-8"), job_name)
-                vasp_command = "mpirun -np $SLURM_NPROCS vasp_std"
+                vasp_command = 'mpirun -np "${SLURM_NTASKS:?}" vasp_std'
                 if script.count(vasp_command) != 1:
                     raise ValueError("DFT GPU 模板必须恰有一处 VASP 入口")
                 script = script.replace(
@@ -121,7 +121,7 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
                     'cd "${SLURM_SUBMIT_DIR:-.}"\n'
                     "export PHASE_TASK_STARTED_EPOCH=$(date +%s)\n"
                     "set +e\n" + vasp_command + "\nvasp_exit_code=$?\nset -e\n"
-                    "python3 _handoff_finalize_vasp.py "
+                    "/data/home/lichaoyue/.conda/envs/mace/bin/python _handoff_finalize_vasp.py "
                     '--directory . --exit-code "$vasp_exit_code"',
                 )
                 write_unix_shell_script(task_directory / "GPU.sh", script)
@@ -130,19 +130,31 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
                 _bundle_mc_backend(directory)
             _portable_transfer_worker(directory, "run_mlip_batch", "_handoff_mlip_batch")
             executor = _executor_reference(self.worker_command)
-            inline_refresh = any(
-                (
-                    json.loads((directory / entry["input_path"]).read_text(encoding="utf8")).get(
-                        "parameters"
-                    )
-                    or {}
-                ).get("refresh_force_threshold")
-                is not None
+            task_parameters = [
+                json.loads((directory / entry["input_path"]).read_text(encoding="utf8")).get(
+                    "parameters"
+                )
+                or {}
                 for entry in manifest
+            ]
+            inline_refresh = any(
+                p.get("refresh_force_threshold") is not None for p in task_parameters
+            )
+            custom_refresh = any(
+                p.get("model_refresh_operation") and (
+                    p.get("feature_difference_threshold") in (30.0, 500.0, 1000.0)
+                    or p.get("refresh_feature_mode") == "record_only"
+                )
+                for p in task_parameters
             )
             energy_repair = _needs_energy_repair_worker(directory, manifest)
             pure_refresh = False
-            if inline_refresh or energy_repair or _needs_scoped_mc_worker(directory, manifest):
+            if (
+                inline_refresh
+                or custom_refresh
+                or energy_repair
+                or _needs_scoped_mc_worker(directory, manifest)
+            ):
                 executor = "_handoff_refresh_executor:execute_mlip_task"
                 from phase_agent.science.mlip import slurm_executor, mace_worker, refresh_inline
 
@@ -150,8 +162,8 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
                     Path(slurm_executor.__file__)
                     .read_text(encoding="utf8")
                     .replace(
-                        "from phase_agent.science.mlip.mace_worker import run_mace_worker",
-                        "from _handoff_refresh_worker import run_mace_worker",
+                        "from phase_agent.science.mlip.mace_worker import ",
+                        "from _handoff_refresh_worker import ",
                     )
                 )
                 worker_source = (
@@ -162,6 +174,14 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
                         "from _handoff_refresh_inline import run_inline_refresh",
                     )
                 )
+                record_only = any(p.get("refresh_feature_mode") == "record_only" for p in task_parameters)
+                if record_only:
+                    from phase_agent.science.mlip import mace_collapse_monitor
+
+                    worker_source = worker_source.replace(
+                        "from phase_agent.science.mlip.mace_collapse_monitor import ",
+                        "from _handoff_refresh_monitor import ",
+                    )
                 if energy_repair:
                     from phase_agent.science.mlip import predict_structure
 
@@ -195,6 +215,10 @@ class ManualUploadBatchRunner(RemoteBatchRunner):
                     if energy_repair:
                         (task_directory / "_handoff_energy_predict.py").write_bytes(
                             Path(predict_structure.__file__).read_bytes()
+                        )
+                    if record_only:
+                        (task_directory / "_handoff_refresh_monitor.py").write_bytes(
+                            Path(mace_collapse_monitor.__file__).read_bytes()
                         )
                     (task_directory / "_handoff_refresh_executor.py").write_text(
                         executor_source, encoding="utf8"
@@ -368,26 +392,17 @@ def _needs_scoped_mc_worker(directory, manifest):
 def _bundle_mc_backend(directory):
     """Carry the exact backend used by new MC jobs instead of a stale cluster copy."""
     import shutil
-    import Process_AL_MC
+    from mlip_kit import layered_mc
 
-    source = Path(Process_AL_MC.__file__).parent
-    target = Path(directory) / "mc_backend/Process_AL_MC"
-    target.mkdir(parents=True, exist_ok=True)
-    for name in (
-        "__init__.py",
-        "MC_sample.py",
-        "occupation_history.py",
-        "relax.py",
-        "structure_check.py",
-    ):
-        shutil.copy2(source / name, target / name)
-    if (source / "ordering").is_dir():
-        shutil.copytree(
-            source / "ordering",
-            target / "ordering",
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
+    source = Path(layered_mc.__file__).parents[1]
+    target = Path(directory) / "mc_backend/mlip_kit"
+    # Freeze the package as one unit so the installed version cannot shadow MC.
+    for file in source.rglob("*"):
+        if file.suffix not in {".py", ".json"} or not file.is_file():
+            continue
+        destination = target / file.relative_to(source)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(file, destination)
 
 
 def _portable_transfer_worker(directory, source_name, module_name):

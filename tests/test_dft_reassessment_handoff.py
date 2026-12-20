@@ -41,7 +41,7 @@ def test_actual_selection_reassessment_pair_import_and_training_inputs(tmp_path,
     input_folder=Path(derived['folder'])
     assert {p.name for p in input_folder.iterdir()}=={'inputs.zip','submit_all.sh','recover_results.py'}
     script=(input_folder/'submit_all.sh').read_text()
-    assert 'source /data/app/anaconda3/2024.10-1/bin/activate' in script
+    assert 'source /data/app/anaconda3/2024.10-1/etc/profile.d/conda.sh' in script
     assert 'conda activate mace' in script and 'python3 recover_results.py' in script
     source=tmp_path/'hpc'/Path(original['folder']).name
     source.mkdir(parents=True)

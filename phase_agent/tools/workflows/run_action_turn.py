@@ -105,16 +105,20 @@ def run_action_turn(
     )
     current = response["state"]
     event = compact_action_history(response)
-    current.setdefault("event_history", []).append(event)
-    current["event_index"] = int(current.get("event_index", 0)) + (
-        0 if response.get("idempotent_replay") else 1
-    )
-    current = call_with_optimizations(
-        update_state_snapshot,
-        current,
-        config_version=current.get("confirmed_config_version"),
-        _optimizations={"_owned": True},
-    )
+    # A bound pre-dispatch rejection belongs to the checkpoint and team audit.
+    # Do not advance scientific history or replace the experts' evidence snapshot.
+    rejected = bool(event.get("proposal_rejection"))
+    if not rejected:
+        current.setdefault("event_history", []).append(event)
+        current["event_index"] = int(current.get("event_index", 0)) + (
+            0 if response.get("idempotent_replay") else 1
+        )
+        current = call_with_optimizations(
+            update_state_snapshot,
+            current,
+            config_version=current.get("confirmed_config_version"),
+            _optimizations={"_owned": True},
+        )
     final_status = response["status"]
     _save_state(current, state_path)
     from phase_agent.runtime.turn_process import process_event
@@ -129,7 +133,8 @@ def run_action_turn(
             "event_index": current.get("event_index"),
             "task_count": len(current.get("tasks") or []),
             "waiting_results": sum(awaiting_task_result(t) for t in current.get("tasks") or []),
-            "含义": "动作结果已入账；等待任务时暂停，下一轮重新读取事实，不表示科学收敛。",
+            "含义": "方案未通过预检，未执行科学动作。" if rejected else
+            "动作结果已入账。等待任务时暂停，下一轮重新读取事实。",
         },
     )
     if final_status == "awaiting_approval" and approval_directory:
@@ -148,7 +153,7 @@ def run_action_turn(
         "state": current,
         "events": [event],
         "reconciled": reconciliation["reconciled"],
-        "steps_executed": 1,
+        "steps_executed": 0 if rejected else 1,
     }
 
 

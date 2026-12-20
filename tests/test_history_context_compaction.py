@@ -69,7 +69,7 @@ def test_state_history_compaction_is_idempotent():
     }
 
     assert compact_state_history_once(state) is True
-    assert state["_history_compaction_version"] == 2
+    assert state["_history_compaction_version"] == 3
     assert "relax_mc_preview" not in state["event_history"][0]["agent_proposal"]["raw_action"]["parameters"]
     before = dict(state)
     assert compact_state_history_once(state) is False

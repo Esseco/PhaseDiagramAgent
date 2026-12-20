@@ -48,7 +48,7 @@ OPERATIONS = {
     ),
     "prepare_ordering_search": _spec(
         "prepare_local_batch_files",
-        "调用Process_AL_MC规划并准备独立TM/Na+TM搜索；需phase、tm_ratios、na_content，以及max_det_H或h_matrices二选一，可传oxidation_states与options",
+        "调用mlip_kit.layered_mc规划并准备独立TM/Na+TM搜索；需phase、tm_ratios、na_content，以及max_det_H或h_matrices二选一，可传oxidation_states与options",
         parameters={"mode": "ordering_search_inputs"},
         targets="none",
         outputs=("ordering_search_preview", "input_archive", "workload"),
@@ -127,6 +127,13 @@ OPERATIONS = {
         targets="registered_task_ids",
         outputs=("upload_paths",),
     ),
+    "prepare_mp_competing_dft": _spec(
+        "prepare_local_batch_files",
+        "查 MP 稳定竞争相，对账历史 DFT 并仅为缺项准备全局 Ehull 参考计算",
+        parameters={"mode": "mp_competing_dft_inputs"},
+        targets="none",
+        outputs=("mp_competing_reused_count", "handoffs"),
+    ),
     "prepare_mlip_training": _spec(
         "update_mlip",
         "使用合格 DFT 数据准备远端微调；可在已审核动作中明确选择验证通过后自动切换并单独审批刷新",
@@ -203,6 +210,8 @@ def new_operation_errors(action):
 
 def operation_readiness(facts):
     """Cheap known prerequisites, never full input verification or authorization."""
+    from phase_agent.policies.branch_conditions import operation_blocker
+
     context = facts.get("decision_context") or {}
     gate = context.get("mc_entry_conditions") or {}
     rows = [*(facts.get("scientific_operations") or []), *(facts.get("module_operations") or [])]
@@ -212,6 +221,11 @@ def operation_readiness(facts):
         reasons = new_operation_errors(row)
         state = "unsupported_new_proposal" if reasons else "unknown"
         sources = ["policies.execution_policy.build_agent_proposal"] if reasons else []
+        blocker = operation_blocker(row, context.get("branch_conditions") or {})
+        if blocker:
+            state = "waiting_dependency"
+            reasons = [blocker]
+            sources = ["decision_context.branch_conditions"]
         if not reasons and name in {"allocate_mlip_mc", "prepare_mlip_mc"} and gate.get("required"):
             state = "known_prerequisites_passed" if gate.get("ready") else "waiting_dependency"
             reasons = (
@@ -287,7 +301,14 @@ def operation_binding_errors(action, *, config_version, model_version):
 def with_operation_contracts(payload):
     current = dict(payload)
     if current.get("allowed_tools"):
-        current["scientific_operations"] = operation_catalog(current["allowed_tools"])
+        from phase_agent.policies.branch_conditions import operation_blocker
+
+        conditions = (current.get("decision_context") or {}).get("branch_conditions") or {}
+        current["scientific_operations"] = [
+            row
+            for row in operation_catalog(current["allowed_tools"])
+            if not operation_blocker(row, conditions)
+        ]
         brief = (current.get("decision_context") or {}).get("scientific_decision_brief") or {}
         if (brief.get("policy") or {}).get("schema_version") == 1:
             decisions = {

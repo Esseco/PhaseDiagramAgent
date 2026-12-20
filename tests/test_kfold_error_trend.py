@@ -36,15 +36,15 @@ def test_verified_mae_by_resulting_epoch_and_unknowns(tmp_path):
     assert result["rows"][2]["status"] == "unavailable"
     assert result["rows"][3]["status"] == "unavailable"
     for kind in ("E", "F"):
-        assert (root / "latest" / f"KFold_Error_{kind}_MAE_by_epoch.png").read_bytes()[
+        assert (root / "summary" / f"KFold_Error_{kind}_MAE_by_epoch.png").read_bytes()[
             :8
         ] == b"\x89PNG\r\n\x1a\n"
-    with (root / "latest/KFold_Error_MAE_by_epoch.csv").open(encoding="utf-8-sig", newline="") as f:
+    with (root / "summary/KFold_Error_MAE_by_epoch.csv").open(encoding="utf-8-sig", newline="") as f:
         assert len(list(csv.DictReader(f))) == 4
     assert (
-        json.loads((root / "latest/KFold_Error_MAE_by_epoch.json").read_text(encoding="utf8"))[
+        json.loads((root / "summary/KFold_Error_MAE_by_epoch.json").read_text(encoding="utf8"))[
             "evaluation_type"
         ]
         == "kfold_out_of_fold"
     )
-    assert not list((root / "latest").glob("*.pdf"))
+    assert not list((root / "summary").glob("*.pdf"))

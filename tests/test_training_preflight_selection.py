@@ -5,6 +5,20 @@ import pytest
 from phase_agent.science.training.training_preflight_selection import selected_records, split_independent_holdout
 
 
+def test_activated_independent_holdout_stays_out_of_later_training():
+    from phase_agent.science.training.cumulative_training_records import cumulative_training_records, reserved_holdouts
+
+    rows = [{"data_id": k, "checks_passed": True} for k in ("old", "holdout", "new")]
+    job = {"activated": True, "report": {"independent_holdout": {
+        "data_ids": ["holdout"], "geometry_ids": ["g"]}}}
+    state = {"dft_training_records": rows, "new_dft_records": rows[-1:], "remote_finetune_jobs": {"j": job}}
+    assert reserved_holdouts(state) == ({"holdout"}, {"g"})
+    assert [(r["data_id"], r["is_current_round"]) for r in cumulative_training_records(state)] == [
+        ("old", False), ("new", True),
+    ]
+    assert len(state["dft_training_records"]) == 3
+
+
 def fake_state():
     old = [{'data_id': f'data-{i}', 'task_id': f'task-{i}', 'branch_id': f'b-{i}',
             'geometry': f'geo-{i}', 'checks_passed': True, 'training_ready': True,
@@ -109,7 +123,7 @@ def test_prepared_package_reserves_test_from_all_training_and_cv(tmp_path, monke
 
     state = {}
     for index in range(10):
-        add_result(state, task_id=f'T{index}')
+        add_result(state, task_id=f'T{index}', cell=5 + index / 50)
     state['training_preflight_policy'] = {'test': True}
     def selected(current, policy):
         return cumulative_training_records(current)
@@ -135,15 +149,14 @@ def test_prepared_package_reserves_test_from_all_training_and_cv(tmp_path, monke
     train = read(root / '_shared_data/train.xyz', index=':')
     test = read(root / '_shared_data/test.xyz', index=':')
     ids = {a.info['data_id'] for a in test}
-    assert len(train) == 8 and len(test) == 2
+    assert len(train) == 7 and len(test) == 2
     assert ids.isdisjoint(a.info['data_id'] for a in train)
-    assert plan['independent_holdout']['status'] == 'reserved_not_evaluated'
-    assert plan['main_model']['independent_test'] is False
+    assert plan['independent_holdout']['status'] == 'reserved_for_main_model_test'
+    assert plan['main_model']['evaluation_type'] == 'grouped_holdout'
     assert set(plan['training_snapshot']['training_data_ids']).isdisjoint(ids)
-    for i in range(1, 6):
-        for split_name in ('train', 'valid'):
-            cv = read(root / f'main_cv_{i}' / f'{split_name}.xyz', index=':')
-            assert ids.isdisjoint(a.info['data_id'] for a in cv)
+    validation = read(root / '_shared_data/valid.xyz', index=':')
+    assert len(validation) == 1 and ids.isdisjoint(a.info['data_id'] for a in validation)
+    assert not list(root.glob("main_cv_*"))
 
 
 def test_equivalent_structures_share_cv_group():

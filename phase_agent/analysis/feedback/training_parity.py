@@ -1,14 +1,16 @@
-"""Publish K-fold out-of-fold training figures from registered returned evidence."""
+"""Publish test and historical out-of-fold plots from verified training receipts."""
 
 import csv
 import hashlib
 import json
+from os.path import relpath
 from pathlib import Path
 import re
 
 from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
+from phase_agent.analysis.feedback.output_paths import summary_paths
 from phase_agent.evidence.model_epoch import model_epoch
-from phase_agent.tools.local.recover_remote_training import FILES
+from phase_agent.tools.local.recover_remote_training import training_result_files
 
 
 def _verified(job, key):
@@ -26,10 +28,10 @@ def _verified(job, key):
     manifest = Path(selected) if selected else root / "models.json"
     if manifest.resolve().parent != root.resolve():
         raise ValueError("模型清单路径不属于该训练结果")
-    paths = {name: root / name for name in FILES}
+    paths = {name: root / name for name in training_result_files(job)}
     paths["models.json"] = manifest
     digest = hashlib.sha256()
-    for name in FILES:
+    for name in paths:
         digest.update(name.encode())
         with paths[name].open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -53,18 +55,21 @@ def _verified(job, key):
     energies, forces, metrics = (
         rows("energy_comparison.csv"),
         rows("force_comparison.csv"),
-        rows("kfold_metrics.csv"),
+        rows("test_metrics.csv" if "test_metrics.csv" in paths else "kfold_metrics.csv"),
     )
-    totals = [r for r in metrics if r.get("fold") == "all_out_of_fold"]
+    holdout = "test_metrics.csv" in paths
+    totals = [r for r in metrics if r.get("split") == "test"] if holdout else [
+        r for r in metrics if r.get("fold") == "all_out_of_fold"
+    ]
     if (
         len(totals) != 1
         or int(totals[0]["structures"]) != len(energies)
         or int(totals[0]["force_components"]) != len(forces)
-        or marker.get("out_of_fold_structures") != len(energies)
+        or marker.get("test_structures" if holdout else "out_of_fold_structures") != len(energies)
     ):
-        raise ValueError("折外点数与训练汇总不一致")
+        raise ValueError("评估点数与训练汇总不一致")
     folds = {r.get("fold") for r in energies}
-    if (
+    if not holdout and (
         None in folds
         or len(folds) != marker.get("folds")
         or {r.get("fold") for r in forces} != folds
@@ -91,11 +96,34 @@ def _verified(job, key):
     return fingerprint, version, energy, force
 
 
+def _publish_loss(folder, history):
+    from io import BytesIO
+    from matplotlib.figure import Figure
+
+    if not history:
+        return False
+    fig = Figure(figsize=(6.4, 4.2), layout="constrained")
+    ax = fig.subplots()
+    for split, color in (("train", "#2F5D9B"), ("valid", "#C66A32")):
+        for member in sorted({r["member"] for r in history if r["split"] == split}):
+            rows = sorted((r["epoch"], r["loss"]) for r in history
+                          if r["member"] == member and r["split"] == split)
+            ax.plot(*zip(*rows), color=color, marker=".", alpha=.8, label=f"{member} {split}")
+    ax.set(xlabel="Epoch", ylabel="Loss")
+    ax.legend(frameon=False, fontsize=8, bbox_to_anchor=(1, 1), loc="upper left")
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", dpi=240)
+    _publish_bytes(folder / "loss.png", buffer.getvalue())
+    return True
+
+
 def publish_training_parity(state, directory):
     from phase_agent.analysis.feedback.dft_parity_plots import export_parity_plots
 
     root = Path(directory).resolve()
-    if root.name != "analysis_outputs" or not root.is_dir():
+    registered = state.get("analysis_output_directory")
+    clean_layout = registered and root.name == "outputs" and root == Path(registered).resolve()
+    if not root.is_dir() or (root.name != "analysis_outputs" and not clean_layout):
         raise ValueError("分析输出目录未登记")
     from phase_agent.evidence.dft_extrapolation import failed_dft_task_ids
 
@@ -106,8 +134,13 @@ def publish_training_parity(state, directory):
     for key, job in (state.get("remote_finetune_jobs") or {}).items():
         if not re.fullmatch(r"[A-Za-z0-9_-]+", str(key)):
             continue
+        holdout = "test_metrics.csv" in training_result_files(job)
+        scope = "Held-out test" if holdout else "K-fold out-of-fold"
+        if ((job.get("report") or {}).get("history_dft_scope") or {}).get("monitoring_only"):
+            scope = "Historical monitoring"
         epoch = model_epoch(state, job.get("original_model_version"))
         row = {"job_id": key, "source_epoch": epoch, "status": "unavailable",
+               "evaluation_type": "grouped_holdout" if holdout else "kfold_out_of_fold",
                "model_version": (job.get("training_handoff") or {}).get("candidate_model_version")}
         try:
             if not epoch:
@@ -120,7 +153,7 @@ def publish_training_parity(state, directory):
             round_name = Path(job["directory"]).name
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", round_name) or round_name in {".", ".."}:
                 raise ValueError("训练轮次名称不可安全用于目录")
-            parent = root / epoch / "KFold_Error"
+            parent = root / epoch / ("Test_Error" if holdout else "KFold_Error")
             folder = parent / round_name
             number = 2
             while folder.exists():
@@ -141,8 +174,8 @@ def publish_training_parity(state, directory):
                     )
                     archive.parent.mkdir(parents=True, exist_ok=True)
                     folder.rename(archive)
-                raise ValueError("剔除外推失败结构后没有完整折外配对")
-            label = f"K-fold out-of-fold | {epoch} | {key}"
+                raise ValueError("剔除外推失败结构后没有完整评估配对")
+            label = f"{scope} | {epoch} | {key}"
             if excluded:
                 from phase_agent.analysis.feedback.dft_parity_plots import archive_filtered_parity
 
@@ -150,6 +183,9 @@ def publish_training_parity(state, directory):
             plot = export_parity_plots(energies, forces, folder, label)
             if plot.get("status") != "completed":
                 raise ValueError(plot.get("reason", "绘图失败"))
+            receipt = Path(job["directory"]) / "results" / "training.finished.json"
+            history = json.loads(receipt.read_text(encoding="utf-8-sig")).get("loss_history")
+            row["loss_available"] = _publish_loss(folder, history)
             _publish_bytes(
                 folder / "training_identity.json",
                 (
@@ -169,7 +205,10 @@ def publish_training_parity(state, directory):
             _publish_bytes(
                 folder / "README.md",
                 (
-                    f"# K折折外预测 | {epoch} | {key}\n\n训练方法的折外评估，不是最终全数据模型的独立测试；图中剔除已确认外推失败的结构，原折模型没有重新训练。\n\n[能量](energy_parity.png) · [受力](force_parity.png) · [指标](parity_metrics.json)\n"
+                    f"# {scope} | {epoch} | {key}\n\n"
+                    + ("[Loss](loss.png)\n\n" if row["loss_available"] else "Loss unavailable.\n\n")
+                    + ("主模型在本轮独立留出的测试集上评估。" if holdout else "折外预测只评估训练方法。")
+                    + "图中剔除已确认外推失败的结构，未重新训练。\n\n[能量](energy_parity.png) · [受力](force_parity.png) · [指标](parity_metrics.json)\n"
                 ).encode("utf8"),
             )
             if version == active and job.get("activated") is True:
@@ -177,33 +216,39 @@ def publish_training_parity(state, directory):
         except (OSError, ValueError, KeyError, TypeError) as error:
             row["reason"] = str(error)
         outcomes.append(row)
-    latest = root / "latest" / "KFold_Error"
+    is_test = len(candidates) == 1 and candidates[0][0]["evaluation_type"] == "grouped_holdout"
+    latest = root / "latest" / ("Test_Error" if is_test else "KFold_Error")
     old_status_path = root / "latest" / "training_parity_status.json"
     try:
         old_status = json.loads(old_status_path.read_text(encoding="utf8"))
     except (OSError, ValueError):
         old_status = {}
     current_identity = candidates[0][0]["fingerprint"] if len(candidates) == 1 else None
-    if latest.is_dir() and (
-        not current_identity or old_status.get("fingerprint") != current_identity
-    ):
+    for previous in (root / "latest/KFold_Error", root / "latest/Test_Error"):
+        if not previous.is_dir() or (
+            previous == latest and current_identity and old_status.get("fingerprint") == current_identity
+        ):
+            continue
         import uuid
 
         archive = root / "history" / "training_parity" / ("previous-" + uuid.uuid4().hex)
         archive.parent.mkdir(parents=True, exist_ok=True)
-        latest.rename(archive)
+        previous.rename(archive)
     status = {
         "status": "unavailable",
         "model_version": active,
-        "reason": "当前模型没有唯一匹配且已校验的微调折外结果",
+        "reason": "当前模型没有唯一匹配且已校验的微调评估结果",
     }
     if len(candidates) == 1:
         row, energies, forces = candidates[0]
-        label = f"K-fold out-of-fold | {row['source_epoch']} | {row['job_id']}"
+        scope = "Held-out test" if is_test else "K-fold out-of-fold"
+        label = f"{scope} | {row['source_epoch']} | {row['job_id']}"
         if row.get("excluded_extrapolation_failed_task_ids"):
             from phase_agent.analysis.feedback.dft_parity_plots import archive_filtered_parity
 
             archive_filtered_parity(root, latest, energies, forces, label)
+        if row.get("loss_available"):
+            _publish_bytes(latest / "loss.png", (Path(row["directory"]) / "loss.png").read_bytes())
         plot = export_parity_plots(energies, forces, latest, label)
         if plot.get("status") == "completed":
             status = {
@@ -211,48 +256,63 @@ def publish_training_parity(state, directory):
                 "model_version": active,
                 "job_id": row["job_id"],
                 "source_epoch": row["source_epoch"],
+                "loss_available": row.get("loss_available", False),
                 "fingerprint": row["fingerprint"],
                 "metrics": plot["metrics"],
+                "evaluation_type": row["evaluation_type"],
             }
     _publish_bytes(
         root / "latest" / "training_parity_status.json",
         (json.dumps(status, ensure_ascii=False, indent=2) + "\n").encode("utf8"),
     )
+    reports, trends = summary_paths(root)
+    trend_prefix = "latest/" if trends != reports else ""
+    current = Path(relpath(latest, reports)).as_posix()
     report = {
         "latest": status,
         "jobs": outcomes,
-        "interpretation": "K折折外预测；非最终模型的独立测试",
+        "interpretation": "主模型测试集和历史 K 折结果分开统计，跨轮比较需注意样本变化。",
     }
     _publish_bytes(
-        root / "training_parity_index.json",
+        reports / "training_parity_index.json",
         (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf8"),
     )
     from phase_agent.analysis.feedback.kfold_error_trend import publish_kfold_error_trend
 
-    report["trend"] = publish_kfold_error_trend(state, root, outcomes)
-    lines = [
-        "# 微调训练 K 折折外对比图",
-        "",
-        "[按模型 epoch 的能量误差](latest/KFold_Error_E_MAE_by_epoch.png) · [受力误差](latest/KFold_Error_F_MAE_by_epoch.png) · [数据和不可用原因](latest/KFold_Error_MAE_by_epoch.csv)",
-        "",
-        "K 折折外预测评估训练方法，不是最终全数据模型的独立测试；图中剔除已确认外推失败的结构，原折模型没有重新训练。",
-        "",
-    ]
-    if status["status"] == "completed":
+    lines = ["# 微调模型误差", "", report["interpretation"], ""]
+    for holdout, prefix, title in (
+        (True, "Test_Error", "主模型留出测试集"),
+        (False, "KFold_Error", "历史 K 折折外评估"),
+    ):
+        jobs = [row for row in outcomes if (row["evaluation_type"] == "grouped_holdout") == holdout]
+        if not jobs:
+            continue
+        trend = publish_kfold_error_trend(state, root, jobs, holdout=holdout)
+        if holdout == is_test or "trend" not in report:
+            report["trend"] = trend
         lines.append(
-            "当前模型：[能量](latest/KFold_Error/energy_parity.png) · [受力](latest/KFold_Error/force_parity.png)"
+            f"- {title} · [能量]({trend_prefix}{prefix}_E_MAE_by_epoch.png) · "
+            f"[受力]({trend_prefix}{prefix}_F_MAE_by_epoch.png) · [数据]({trend_prefix}{prefix}_MAE_by_epoch.csv)"
         )
+    def figure_links(folder, row):
+        links = [f"[能量]({folder}/energy_parity.png)", f"[受力]({folder}/force_parity.png)"]
+        if row.get("loss_available"):
+            links.append(f"[Loss]({folder}/loss.png)")
+        return " · ".join(links)
+
+    if status["status"] == "completed":
+        lines.append("当前模型：" + figure_links(current, status))
     else:
         lines.append("当前模型不可用：" + str(status["reason"]))
     for item in outcomes:
         lines.append("")
         title = f"{item.get('source_epoch') or '轮次未知'} · {item['job_id']}"
         if item["status"] == "completed":
-            folder = Path(item["directory"]).relative_to(root).as_posix()
+            folder = Path(relpath(item["directory"], reports)).as_posix()
             lines.append(
-                f"- {title}：[能量]({folder}/energy_parity.png) · [受力]({folder}/force_parity.png) · [说明]({folder}/README.md)"
+                f"- {title}：{figure_links(folder, item)} · [说明]({folder}/README.md)"
             )
         else:
             lines.append(f"- {title}：未生成；{item.get('reason', '未知原因')}")
-    _publish_bytes(root / "training_parity.md", ("\n".join(lines) + "\n").encode("utf8"))
+    _publish_bytes(reports / "training_parity.md", ("\n".join(lines) + "\n").encode("utf8"))
     return report

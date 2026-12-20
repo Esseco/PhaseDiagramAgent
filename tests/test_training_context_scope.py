@@ -150,8 +150,10 @@ def test_compact_transport_keeps_current_facts_and_scoped_status():
 
 def test_scientific_request_exposes_search_and_dft_without_forcing_action():
     from phase_agent.agents.strategic.propose_tool_action import propose_agent_tool_action
+    from tests.test_decision_team import FakeTeam
 
     s = state()
+    s["qbc_candidates"] = [{"candidate_id": "s1", "structure_id": "s1"}]
     s["decision_context"] = build_decision_context(s)
     requests = []
 
@@ -172,6 +174,8 @@ def test_scientific_request_exposes_search_and_dft_without_forcing_action():
             "evidence_refs": ["candidate:s1"],
         }
 
+    agent.supports_expert_advice = True
+    agent.expert_client = FakeTeam(roles=["reliability"])
     result = propose_agent_tool_action(
         s,
         allowed_tools=["generate_branches", "select_dft_candidates", "pause_search"],
@@ -189,4 +193,5 @@ def test_scientific_request_exposes_search_and_dft_without_forcing_action():
         == request["decision_context"]["post_refresh_search"]["instruction"]
     )
     assert result["tool"] == "select_dft_candidates"
+    assert [opinion["role"] for opinion in result["_decision_team"]["advice"]] == ["reliability"]
     assert "严禁update_mlip" not in request["instruction"]

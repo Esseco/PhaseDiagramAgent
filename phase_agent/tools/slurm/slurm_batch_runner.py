@@ -130,7 +130,15 @@ class SlurmBatchRunner:
             "job_id": None,
             "compatibility_key": _compatibility_key(selected[0]),
         }
-        if self.submit:
+        # DFT must go through the persisted per-batch submission check.
+        if self.submit and is_dft_batch:
+            batch["requires_dft_confirmation"] = True
+        if self.submit and not is_dft_batch:
+            from phase_agent.tools.slurm.hpc_policy import inspect_job
+
+            inspect_job(script_path.read_bytes())
+            if any(arg.startswith("-") for arg in self.sbatch_command[1:] if arg != "--parsable"):
+                raise ValueError("place resource options in the checked Slurm script")
             completed = self.command_runner(
                 [*self.sbatch_command, str(script_path)],
                 check=True,

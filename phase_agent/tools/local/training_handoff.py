@@ -19,6 +19,30 @@ def digest_file(path):
     return digest.hexdigest()
 
 
+def review_artifacts_match(job):
+    """Verify the training result and the exact reviewed artifact before activation."""
+    from phase_agent.tools.local.recover_remote_training import inspect_training_results
+
+    handoff = job["training_handoff"]
+    filename = {
+        "grouped_cross_validation_review": "cv_baseline_review.json",
+        "heldout_test_review": "test_baseline_review.json",
+    }.get(handoff.get("evidence_type"))
+    expected = handoff.get("review_sha256" if filename else "validation_sha256")
+    if not filename and handoff.get("request_id"):
+        filename = "validation-" + handoff["request_id"] + ".json"
+    if not (job.get("directory") and filename and expected and handoff.get("training_fingerprint")):
+        return False
+    result = inspect_training_results(job)
+    artifact = Path(job["directory"]) / "results" / filename
+    return bool(
+        result
+        and result.get("fingerprint") == handoff["training_fingerprint"]
+        and artifact.is_file()
+        and digest_file(artifact) == expected
+    )
+
+
 def write_job(inputs, filename, command, config):
     import shlex
 
@@ -191,7 +215,10 @@ def recover_validation(current, request, handoff, *, job=None):
     )
 
     transition = (job or {}).get("post_training_transition") or {}
-    if validation.get("passed") and transition.get("mode") == "activate_then_refresh_approval":
+    if (
+        stage == "awaiting_activation_approval"
+        and transition.get("mode") == "activate_then_refresh_approval"
+    ):
         from phase_agent.tools.workflows.create_model_update_handler import (
             complete_candidate_activation,
         )
@@ -262,6 +289,71 @@ def prepare_validation_job(job, config, request, handoff):
         "Validation",
         handoff,
     )
+
+
+def _review_returned_model(current, key, job, config, result, handoff):
+    request = validation_request(current, key, job, config, result)
+    if not request.get("missing"):
+        handoff.update(
+            request_id=request["plan"]["request_id"],
+            candidate_model_version=request["new"]["version"],
+        )
+        if Path(request["returned"]).is_file():
+            return recover_validation(current, request, handoff, job=job)
+        return current, prepare_validation_job(job, config, request, handoff)
+
+    from phase_agent.tools.local.training_cv_review import prepare_cv_review, register_cv_candidate
+
+    review, message = prepare_cv_review(current, job, result)
+    handoff.update(
+        stage="validation_prerequisites_required", missing=request["missing"], reason=message
+    )
+    handoff["test_review" if "test_metrics" in result else "cv_review"] = review
+    settings = config.get("remote_training_validation") or {}
+    if settings.get("review_mode", "grouped_holdout") in {"grouped_cv", "grouped_holdout"}:
+        register_cv_candidate(current, key, job, result, review, handoff)
+    return current, handoff
+
+
+def prepare_training_handoff(current, key, config):
+    """Inspect one job and prepare its next handoff without submitting work."""
+    from phase_agent.tools.local.recover_remote_training import receive_training_results
+
+    job = current["remote_finetune_jobs"][key]
+    if job.get("activated"):
+        return current, None
+    result = receive_training_results(job)
+    if result is None:
+        return current, None
+    fingerprint = result.get("fingerprint")
+    handoff = {"training_fingerprint": fingerprint, "submitted": False}
+    if fingerprint and current.get("active_model_version") == f"remote-{key}-{fingerprint[:12]}":
+        handoff.update(stage="activated", reason="模型已激活，转入现有刷新与轮次收益评估流程。")
+        return current, handoff
+    status = result["status"]
+    try:
+        if status == "invalid_results":
+            handoff.update(
+                stage="results_invalid", reason="训练回传待修正：" + "；".join(result["issues"])
+            )
+        elif status == "metadata_required":
+            handoff = prepare_manifest_job(job, config, handoff)
+        elif status == "validation_required":
+            # Publish candidate changes only after all review artifacts have been verified.
+            staged = dict(current)
+            if "candidate_models" in current:
+                staged["candidate_models"] = dict(current["candidate_models"])
+            return _review_returned_model(staged, key, job, config, result, handoff)
+        else:
+            raise ValueError(f"unknown_training_result_status:{status}")
+    except (OSError, ValueError, TypeError, KeyError, StopIteration) as error:
+        handoff = dict(
+            training_fingerprint=fingerprint,
+            submitted=False,
+            stage="handoff_error",
+            reason="训练交接待修正：" + str(error),
+        )
+    return current, handoff
 
 
 def record_handoff(current, key, handoff):

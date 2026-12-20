@@ -6,6 +6,11 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from phase_agent.configuration.session.resolve_workspace_paths import (
+    state_storage,
+    workspace_root_from_state,
+)
+
 
 def inspect_abandoned_region_generation(state_path, state, identity):
     from phase_agent.policies.file_approval import proposal_hash
@@ -28,8 +33,12 @@ def inspect_abandoned_region_generation(state_path, state, identity):
     key = action.get("task_key")
     if not isinstance(key, str) or not key:
         raise ValueError("region_staging_task_key_invalid")
-    root = Path(state_path).resolve().parent.parent
-    ledger_path = root / "workflow_state" / "ledgers" / "phase_data.json"
+    root = workspace_root_from_state(state_path)
+    storage = state_storage(state)
+    ledger = (storage.get("paths") or {}).get("ledger", "workflow_state/ledgers/phase_data.json")
+    ledger_path = (root / ledger).resolve()
+    if not ledger_path.is_relative_to(root):
+        raise ValueError("region_staging_outside_project")
     ledger_bytes = ledger_path.read_bytes()
     ledger = json.loads(ledger_bytes.decode("utf-8-sig"))
     frozen = (params.get("region_preview") or {}).get("ledger_fingerprint")
@@ -37,8 +46,6 @@ def inspect_abandoned_region_generation(state_path, state, identity):
         raise ValueError("region_staging_ledger_changed")
     if any(r.get("task_key") == key for r in state.get("generation_history") or []):
         raise ValueError("region_staging_already_registered")
-    config = state.get("confirmed_config") or {}
-    storage = (config.get("config") or config).get("storage") or {}
     base = Path((storage.get("paths") or {}).get("structures", "structures/candidate_structures"))
     base = (base if base.is_absolute() else root / base).resolve()
     if not base.is_relative_to(root):

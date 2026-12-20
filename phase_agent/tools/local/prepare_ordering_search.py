@@ -1,4 +1,4 @@
-"""Thin approved adapter to Process_AL_MC; no duplicate scientific search."""
+"""Thin approved adapter to mlip_kit.layered_mc; no duplicate scientific search."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -41,7 +41,7 @@ def resolve_request(action, state, context, config):
         or (config.get("calculation") or {}).get("mlip_version")
         or model.get("name")
     )
-    from Process_AL_MC.ordering.common import freeze_model
+    from mlip_kit.layered_mc.ordering.common import freeze_model
 
     model = freeze_model(model)
     request = {
@@ -58,7 +58,7 @@ def resolve_request(action, state, context, config):
         if name in params
     }
     request.update(reference=reference, model=model)
-    from Process_AL_MC.ordering.common import digest
+    from mlip_kit.layered_mc.ordering.common import digest
 
     binding = digest(
         {**{k: v for k, v in request.items() if k != "reference"}, "reference": reference.as_dict()}
@@ -72,7 +72,7 @@ def attach_ordering_preview(action, state, context, config):
         or (action.get("parameters") or {}).get("mode") != "ordering_search_inputs"
     ):
         return action
-    from Process_AL_MC import plan_ordering_search
+    from mlip_kit.layered_mc import plan_ordering_search
 
     result = deepcopy(action)
     request, binding = resolve_request(result, state, context, config)
@@ -145,7 +145,7 @@ def prepare_ordering_inputs(*, action, context):
     error = stale_ordering_error(action, state, context, config)
     if error:
         return {"status": "rejected", "state": state, "reason": error, "submitted": False}
-    from Process_AL_MC import prepare_ordering_search
+    from mlip_kit.layered_mc import prepare_ordering_search
 
     plan = action["ordering_search_plan"]
     base = config.get("upload_batches_directory") or config.get("local_action_directory")
@@ -169,10 +169,10 @@ def prepare_ordering_inputs(*, action, context):
 
     import tempfile
 
-    target_backend = root / "runtime" / "Process_AL_MC"
+    target_backend = root / "runtime" / "mlip_kit"
     with tempfile.TemporaryDirectory(prefix=".ordering-backend-", dir=root.parent) as temporary:
         _bundle_mc_backend(Path(temporary))
-        backend = Path(temporary) / "mc_backend" / "Process_AL_MC"
+        backend = Path(temporary) / "mc_backend" / "mlip_kit"
         if not target_backend.exists():
             target_backend.parent.mkdir(exist_ok=True)
             backend.rename(target_backend)
@@ -223,8 +223,8 @@ def prepare_ordering_inputs(*, action, context):
         [
             p
             for p in input_files(root)
-            if p.relative_to(root).parts[:2] == ("runtime", "Process_AL_MC")
-            and p.suffix == ".py"
+            if p.relative_to(root).parts[:2] == ("runtime", "mlip_kit")
+            and p.suffix in {".py", ".json"}
             or p.parent == root
             and p.name
             in {
@@ -262,7 +262,7 @@ def prepare_ordering_inputs(*, action, context):
 
 
 def recover_ordering_results(*, action, context):
-    from Process_AL_MC.ordering.api import inspect_ordering_search
+    from mlip_kit.layered_mc.ordering.api import inspect_ordering_search
 
     state = deepcopy(context.get("event_state") or {})
     params = action.get("parameters") or {}

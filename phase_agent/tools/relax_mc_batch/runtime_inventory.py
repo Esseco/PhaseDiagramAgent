@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 
 ROOTS = (
     "phase_agent.tools.relax_mc_batch.cli",
+    "phase_agent.tools.relax_mc_batch.recover_initial_submission",
     "phase_agent.tools.relax_mc_batch.prepare",
     "phase_agent.tools.relax_mc_batch.upload_driver",
     "phase_agent.tools.slurm.run_slurm_array_task",
@@ -105,7 +106,7 @@ def configured_worker_roots(worker):
 
 
 def copy_runtime(source, destination, worker):
-    """Copy the conservative code closure and non-code runtime assets."""
+    """Stage the selected runtime and return its Python payloads for create_bundle."""
     import shutil
     from pathlib import Path
 
@@ -133,4 +134,14 @@ def copy_runtime(source, destination, worker):
                     result.append(name)
         return result
 
-    return shutil.copytree(source, destination, ignore=ignored)
+    def copy_file(src, target):
+        name = "phase_agent/" + Path(src).relative_to(source).as_posix()
+        if name not in selected:
+            return shutil.copy2(src, target)
+        # Stage the exact source inspected above and pass the same bytes to the ZIP writer.
+        Path(target).write_bytes(sources[name])
+        shutil.copystat(src, target)
+        return target
+
+    shutil.copytree(source, destination, ignore=ignored, copy_function=copy_file)
+    return {"runtime/" + name: sources[name] for name in selected}

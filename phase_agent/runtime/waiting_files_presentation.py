@@ -19,6 +19,11 @@ def waiting_file_lines(state):
         recovery_lines.append(
             "下一步：已有结果等待你的回收批准；回复“回收”或“同意回收”执行本地校验与入账，无需重新上传输入或提交计算。"
         )
+    from phase_agent.analysis.feedback.review_recovery import externally_finished
+
+    for ids in externally_finished(state).values():
+        covered.update(ids)
+        recovery_lines.append(f"已有 {len(ids)} 项外部计算回执，等待科学验收，不要重投。")
     from phase_agent.tools.remote.legacy_recovery import recovery_handoffs
 
     pending = {
@@ -51,11 +56,33 @@ def waiting_file_lines(state):
 
 
 def _ordinary_waiting_file_lines(state):
-    owned = [
-        row
-        for row in state.get("tasks", [])
-        if awaiting_task_result(row) and row.get("relax_mc_bundle_id")
-    ]
+    from phase_agent.evidence.dft_round_status import is_dft_batch
+
+    tasks = [t for t in state.get("tasks", []) if awaiting_task_result(t)]
+    if any(t.get("status") == "submission_unknown" for t in tasks):
+        return ["存在未核实的提交回执。请先核对原作业和回传目录，勿重复提交。"]
+    pending = {t["task_id"]: t for t in tasks if t.get("task_id")}
+    batches = state.get("slurm_batches", [])
+    legacy = set()
+    for batch in batches:
+        handoff = batch.get("handoff") or {}
+        members = [pending[k] for k in batch.get("task_ids", []) if k in pending]
+        if (members and handoff.get("folder") and not handoff.get("requires_dft_confirmation")
+                and is_dft_batch(batch, members)):
+            legacy.add(handoff["folder"])
+    if legacy:
+        covered, lines = set(), []
+        for batch in batches:
+            handoff = batch.get("handoff") or {}
+            folder = handoff.get("folder")
+            if folder in legacy:
+                covered.update(batch.get("task_ids", []))
+                lines.extend([f"旧 DFT 包原提交路径：`{folder}`（仅核对，禁止直接提交）。",
+                              "先核对远端作业与回执，已提交只回收，确认未提交后重新打包并征得用户同意。",
+                              "原回收目录：" + str(handoff.get("return_directory") or "未登记")])
+        other = {**state, "tasks": [t for t in state["tasks"] if t.get("task_id") not in covered]}
+        return list(dict.fromkeys(lines)) + _ordinary_waiting_file_lines(other)
+    owned = [t for t in tasks if t.get("relax_mc_bundle_id")]
     if owned:
         lines = []
         for bid in dict.fromkeys(row["relax_mc_bundle_id"] for row in owned):
@@ -128,32 +155,22 @@ def _ordinary_waiting_file_lines(state):
             "tasks": [row for row in state.get("tasks", []) if not row.get("relax_mc_bundle_id")],
         }
         return lines + _ordinary_waiting_file_lines(other)
-    if not detailed_response():
-        return _brief_waiting_file_lines(state)
-    return _detailed_waiting_file_lines(state)
-
-
-def _brief_waiting_file_lines(state):
-    refresh = state.get("model_refresh") or {}
-    refresh_ids = (
-        set(refresh.get("task_ids") or []) if refresh.get("status") == "waiting_results" else None
-    )
-    if refresh_ids is not None and not any(
-        awaiting_task_result(row) and row.get("task_id") in refresh_ids
-        for row in state.get("tasks", [])
-    ):
-        refresh_ids = None
-    tasks = [
-        row
-        for row in state.get("tasks", [])
-        if awaiting_task_result(row) and (refresh_ids is None or row.get("task_id") in refresh_ids)
-    ]
     if not tasks:
         return []
-    ids = {row.get("task_id") for row in tasks}
-    batches = [
-        row for row in state.get("slurm_batches", []) if ids.intersection(row.get("task_ids") or [])
-    ]
+    refresh = state.get("model_refresh") or {}
+    refreshing = []
+    if refresh.get("status") == "waiting_results":
+        refresh_ids = set(refresh.get("task_ids") or [])
+        refreshing = [row for row in tasks if row.get("task_id") in refresh_ids]
+    tasks = refreshing or tasks
+    ids = {row["task_id"] for row in tasks if row.get("task_id")}
+    batches = [row for row in batches if ids.intersection(row.get("task_ids") or [])]
+    if detailed_response():
+        return _detailed_waiting_file_lines(tasks, batches, ids, bool(refreshing))
+    return _brief_waiting_file_lines(tasks, batches)
+
+
+def _brief_waiting_file_lines(tasks, batches):
     handoffs = [row.get("handoff") or {} for row in batches]
     failed = next(
         (
@@ -205,7 +222,14 @@ def _brief_waiting_file_lines(state):
     if models:
         lines[0] += " · 模型 " + "、".join(models)
     scripts = "、".join(f"`{folder / 'submit_all.sh'}`" for folder in folders)
-    lines.append(f"提交脚本：{scripts}；在各自超算上传目录执行 `sbatch submit_all.sh`。")
+    if any(h.get("requires_dft_confirmation") for h in handoffs):
+        lines.append(f"DFT 待确认，共 {len(tasks)} 个任务。每次提交前请先核对本批范围和预算。")
+        lines.extend(dict.fromkeys(
+            f"用户确认后在 {h['folder']} 执行 `{h.get('command') or 'sbatch submit_all.sh'}`。"
+            for h in handoffs if h.get("folder")
+        ))
+    else:
+        lines.append(f"提交脚本：{scripts}；在各自超算上传目录执行 `sbatch submit_all.sh`。")
     returns = list(
         dict.fromkeys(
             (row.get("handoff") or {}).get("return_directory")
@@ -238,27 +262,7 @@ def _brief_waiting_file_lines(state):
     return lines
 
 
-def _detailed_waiting_file_lines(state):
-    refresh = state.get("model_refresh") or {}
-    refresh_ids = (
-        set(refresh.get("task_ids") or []) if refresh.get("status") == "waiting_results" else None
-    )
-    if refresh_ids is not None and not any(
-        awaiting_task_result(row) and row.get("task_id") in refresh_ids
-        for row in state.get("tasks", [])
-    ):
-        refresh_ids = None
-    tasks = [
-        row
-        for row in state.get("tasks", [])
-        if awaiting_task_result(row) and (refresh_ids is None or row.get("task_id") in refresh_ids)
-    ]
-    if not tasks:
-        return []
-    ids = {row.get("task_id") for row in tasks}
-    batches = [
-        row for row in state.get("slurm_batches", []) if ids.intersection(row.get("task_ids") or [])
-    ]
+def _detailed_waiting_file_lines(tasks, batches, ids, refreshing):
     if not batches:
         inputs = list(dict.fromkeys(row["input_path"] for row in tasks if row.get("input_path")))
         results = list(
@@ -277,7 +281,7 @@ def _detailed_waiting_file_lines(state):
         )
         return lines
     lines = [f"本次待回传 {len(tasks)} 个任务，涉及 {len(batches)} 个提交批次。"]
-    if refresh_ids is not None:
+    if refreshing:
         predict = sum(
             len(ids.intersection(row.get("task_ids") or []))
             for row in batches
@@ -303,8 +307,11 @@ def _detailed_waiting_file_lines(state):
             if key not in shown_handoffs:
                 shown_handoffs.add(key)
                 folder = handoff.get("folder") or str(Path(key[0]).parent)
+                if handoff.get("requires_dft_confirmation"):
+                    lines.append("本批 DFT 每次提交前均需用户明确确认。")
+                command = handoff.get("command") or f"sbatch {Path(key[1]).name}"
                 lines.append(
-                    f"提交路径：`{folder}`（本地上传文件夹）；提交脚本：`{key[1]}`；提交命令：`sbatch {Path(key[1]).name}`。"
+                    f"提交路径：`{folder}`（本地上传文件夹）；提交脚本：`{key[1]}`；提交命令：`{command}`。"
                 )
                 lines.append(
                     "超算端结果目录：对应批次的 `_output` 文件夹；整体下载至下方回收路径，无需手动解压。"

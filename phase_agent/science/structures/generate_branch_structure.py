@@ -15,7 +15,7 @@ from pymatgen.core import Element, Structure
 
 from phase_agent.science.structures.boundary_utils import (
     allowed_phases,
-    allowed_phases_at_x,
+    source_phases_at_x,
     allowed_supercells,
     load_structure,
     normalize_H,
@@ -54,7 +54,7 @@ def generate_branch_structure(
     phase = phase.upper()
     if phase not in allowed_phases(boundary["P"]):
         raise ValueError(f"相 {phase!r} 不在 boundary['P'] 中")
-    if enforce_phase_composition and phase not in allowed_phases_at_x(boundary["P"], x):
+    if enforce_phase_composition and phase not in source_phases_at_x(boundary["P"], x):
         raise ValueError(f"相 {phase!r} 不允许在 x={x} 生成")
     references = {str(key).upper(): value for key, value in phase_references.items()}
     if phase not in references:

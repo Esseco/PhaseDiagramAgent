@@ -6,7 +6,7 @@ from math import isfinite
 from pathlib import Path
 
 
-VOLTAGE_RULE_VERSION = "hull-segment-average-v2"
+VOLTAGE_RULE_VERSION = "hull-segment-average-v3"
 DEFAULT_NA_REFERENCE_EVPERATOM = -1.288
 _FIELDS = (
     "status",
@@ -144,22 +144,14 @@ def write_voltage_outputs(snapshot, state, png_path, csv_path, status_path):
     FigureCanvasAgg(fig)
     axis = fig.subplots()
     if rows:
-        # Draw one connected step curve: horizontal voltage plateaus joined by
-        # vertical transitions at composition boundaries.  Keep the figure
-        # uncluttered; exact values remain in the CSV and status metadata.
-        x_values = [rows[0]["x_start_Na_per_O2"]]
-        voltage_values = [rows[0]["voltage_V"]]
-        for index, row in enumerate(rows):
-            x_values.append(row["x_end_Na_per_O2"])
-            voltage_values.append(row["voltage_V"])
-            if index + 1 < len(rows):
-                x_values.append(row["x_end_Na_per_O2"])
-                voltage_values.append(rows[index + 1]["voltage_V"])
-        axis.plot(x_values, voltage_values, linewidth=2.5, color="#245a9b")
-        axis.set_ylabel("Average voltage (V)")
-        axis.set_xlabel("Na content (Na/O2)")
-        axis.grid(True, alpha=0.25)
-        axis.set_title(f"Na voltage plateaus | {snapshot.get('model_version')}")
+        edges = [rows[0]["x_start_Na_per_O2"], *(r["x_end_Na_per_O2"] for r in rows)]
+        axis.stairs([r["voltage_V"] for r in rows], edges, baseline=None,
+                    linewidth=2.5, color="#2F5D9B")
+        axis.set_ylabel(r"Voltage vs. $\mathrm{Na}^{+}/\mathrm{Na}$ (V)")
+        axis.set_xlabel(r"$x$ (Na per O$_2$)")
+        axis.tick_params(direction="in", top=True, right=True)
+        axis.grid(True, color="#E4E7EC", linewidth=.6)
+        axis.set_axisbelow(True)
     else:
         axis.axis("off")
         axis.text(0.5, 0.5, "Voltage curve not ready\\n" + str(status.get("reason")), ha="center", va="center")

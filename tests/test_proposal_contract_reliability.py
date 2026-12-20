@@ -17,6 +17,7 @@ from phase_agent.models.prepare_llm_request import prepare_llm_request
 from phase_agent.agents.strategic.revise_tool_proposal import revise_tool_proposal
 from phase_agent.models.transport_tables import expand_evidence_tables
 from phase_agent.graphs.decision_team.graph import request_with_langgraph
+from tests.test_decision_team import with_specialists
 
 
 @pytest.fixture(autouse=True)
@@ -156,7 +157,7 @@ def test_common_schema_failure_gets_one_model_correction_and_same_validation(bad
     )
     first = {**deepcopy(bad), "_llm_usage": usage(0.1)}
     second = {**deepcopy(corrected), "_llm_usage": usage(0.2)}
-    client = Mock(side_effect=[first, second])
+    client = Mock(spec=[], side_effect=[first, second])
     request = payload(allowed_tools=[bad["tool"]], human_comment="Correct the interface only")
     before = deepcopy(request)
     result = request_with_langgraph(client, request)
@@ -179,7 +180,7 @@ def test_common_schema_failure_gets_one_model_correction_and_same_validation(bad
 
 def test_repeated_schema_failure_stops_at_two_with_usage_and_original_pending():
     bad = action(budget="30", _llm_usage=usage(None))
-    client = Mock(side_effect=[deepcopy(bad), deepcopy(bad)])
+    client = Mock(spec=[], side_effect=[deepcopy(bad), deepcopy(bad)])
     client.decision_backend = "langgraph"
     original = {"raw_action": action(), "reason": "pending original"}
     before = deepcopy(original)
@@ -204,7 +205,7 @@ def test_repeated_schema_failure_stops_at_two_with_usage_and_original_pending():
 
 
 def test_valid_schema_does_not_make_an_extra_model_call():
-    client = Mock(return_value=action(_llm_usage=usage(0.1)))
+    client = Mock(spec=[], return_value=action(_llm_usage=usage(0.1)))
     assert request_with_langgraph(client, payload())["parameters"] == action()["parameters"]
     client.assert_called_once()
 
@@ -216,7 +217,7 @@ def test_network_error_is_not_retried_or_wrapped(first_invalid):
     responses = (
         [action(budget="30", _llm_usage=usage(0.1)), failure] if first_invalid else [failure]
     )
-    client = Mock(side_effect=responses)
+    client = Mock(spec=[], side_effect=responses)
     with pytest.raises(ConnectionError) as caught:
         request_with_langgraph(client, payload())
     assert caught.value is failure
@@ -226,7 +227,7 @@ def test_network_error_is_not_retried_or_wrapped(first_invalid):
 
 
 def test_business_prerequisite_failure_is_not_a_schema_retry():
-    client = Mock(return_value={"tool": "allocate_mc_bohb", "parameters": {"mc_budget": 2}})
+    client = Mock(spec=[], return_value={"tool": "allocate_mc_bohb", "parameters": {"mc_budget": 2}})
     with pytest.raises(ValueError, match="prerequisite"):
         request_with_langgraph(
             client,
@@ -239,14 +240,14 @@ def test_business_prerequisite_failure_is_not_a_schema_retry():
 
 
 def test_correction_is_still_subject_to_allowed_tool_policy():
-    client = Mock(side_effect=[action(budget="30"), {"tool": "pause_search"}])
+    client = Mock(spec=[], side_effect=[action(budget="30"), {"tool": "pause_search"}])
     with pytest.raises(ValueError, match="not allowed"):
         request_with_langgraph(client, payload())
     assert client.call_count == 2
 
 
 def test_non_object_response_is_presented_unchanged_for_one_correction():
-    client = Mock(side_effect=[["malformed action"], action()])
+    client = Mock(spec=[], side_effect=[["malformed action"], action()])
     result = request_with_langgraph(client, payload())
     assert client.call_count == 2
     assert client.call_args.args[0]["current_proposal"] == ["malformed action"]
@@ -293,7 +294,7 @@ def test_real_deep_harness_transmits_contract_feedback_without_parameter_pruning
 def test_saved_review_validation_never_reasks_the_model():
     from phase_agent.agents.common.post_dft_review import request_review_repair
 
-    client = Mock(side_effect=AssertionError("saved review cannot call a model"))
+    client = Mock(spec=[], side_effect=AssertionError("saved review cannot call a model"))
     with pytest.raises(ValueError, match="post_dft_review"):
         request_review_repair(client, {}, {"tool": "update_mlip"})
     client.assert_not_called()
@@ -303,7 +304,7 @@ def test_review_choice_consistency_is_not_a_schema_retry():
     from tests.test_post_dft_review import review
     from phase_agent.agents.common.post_dft_review import request_validated_action
 
-    client = Mock(return_value={"tool": "update_mlip", "post_dft_review": review()})
+    client = Mock(spec=[], return_value={"tool": "update_mlip", "post_dft_review": review()})
     with pytest.raises(ValueError, match="finetune"):
         request_validated_action(
             client,
@@ -325,7 +326,7 @@ def test_existing_review_wire_alias_is_validated_on_a_copy_without_extra_call():
         "post_dft_review": {**review(), "choice": "update_mlip", "finetune_recommendation": "now"},
     }
     before = deepcopy(original)
-    client = Mock(return_value=original)
+    client = Mock(spec=[], return_value=original)
     result = request_validated_action(
         client,
         payload(
@@ -342,10 +343,10 @@ def test_existing_review_wire_alias_is_validated_on_a_copy_without_extra_call():
 def test_contract_correction_keeps_the_existing_hybrid_harness(harness):
     from phase_agent.models.hybrid_proposal import create_hybrid_client
 
-    legacy = Mock(side_effect=[action(budget="30"), action()])
-    deep = Mock(side_effect=[action(budget="30"), action()])
+    legacy = Mock(spec=[], side_effect=[action(budget="30"), action()])
+    deep = Mock(spec=[], side_effect=[action(budget="30"), action()])
     factory = Mock(return_value=deep)
-    client = create_hybrid_client(legacy, factory)
+    client = create_hybrid_client(with_specialists(legacy), factory)
     request = payload(mode="autonomous_search")
     if harness:
         request["analysis_harness"] = harness
@@ -368,7 +369,7 @@ def test_valid_generation_plan_derives_only_missing_totals_without_extra_model_c
         },
     }
     before = deepcopy(original)
-    client = Mock(return_value=original)
+    client = Mock(spec=[], return_value=original)
     result = request_with_langgraph(client, payload(allowed_tools=["generate_branches"]))
     client.assert_called_once()
     assert result["parameters"]["quotas"] == {"coverage": 2}
@@ -397,7 +398,7 @@ def test_generation_count_schema_correction_never_handles_region_mode(by_policy)
     else:
         original["parameters"]["sampling_mode"] = MODE
     before = deepcopy(original)
-    client = Mock(side_effect=AssertionError("region checks must remain with their existing path"))
+    client = Mock(spec=[], side_effect=AssertionError("region checks must remain with their existing path"))
     assert repair_proposal_schema(client, request, original) == before
     client.assert_not_called()
     assert original == before

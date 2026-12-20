@@ -31,10 +31,18 @@ def revise_pending_proposal(
         "tool"
     ) == "select_dft_candidates" and "qbc_candidates" in current:
         from phase_agent.tools.workflows.dft_proposal_evidence import refresh_dft_evidence
+        from phase_agent.tools.workflows.post_mc_dft_policy import SamplingConflict
 
-        refresh_dft_evidence(
-            current, decision_state, (context or {}).get("effective_config") or config
-        )
+        try:
+            refresh_dft_evidence(
+                current, decision_state, (context or {}).get("effective_config") or config
+            )
+        except SamplingConflict as error:
+            return {
+                "status": "rejected",
+                "state": current,
+                "reason": f"{error}。原待确认方案保留，未执行任务。",
+            }
     from phase_agent.agents.strategic.resolve_mc_budget_feedback import (
         resolve_mc_budget_feedback,
         resolve_mc_full_plan_steps,

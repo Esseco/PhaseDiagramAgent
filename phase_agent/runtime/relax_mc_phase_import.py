@@ -13,7 +13,7 @@ from phase_agent.tools.relax_mc_batch.transition_archive import (
 )
 from phase_agent.tools.relax_mc_batch.transition_materialize import materialize_verified_relax
 from phase_agent.tools.remote.transfer_bundle import checksum
-from phase_agent.tools.state.reconcile_task_results import reconcile_task_results
+from phase_agent.tools.state.reconcile_task_results import reconcile_verified_batch
 from phase_agent.tools.workflows.apply_scientific_feedback import apply_scientific_feedback
 
 
@@ -78,14 +78,9 @@ def import_relax_phase(control, bundle_id):
         results = materialize_verified_relax(
             transition["raw_archive_path"], transition["raw_archive_sha256"], evidence_dir, review
         )["results"]
-        reconciliation = reconcile_task_results(state, results)
-        if len(reconciliation["reconciled"]) != len(results) or any(
-            row.get("status") not in {"settled", "already_settled"}
-            for row in reconciliation["reconciled"]
-        ):
-            raise ValueError("transition_reconciliation_incomplete")
-        config = reconciliation["state"].get("confirmed_config") or {}
-        if (reconciliation["state"].get("shared_dft") or {}).get("enabled") or (
+        state = reconcile_verified_batch(state, results)
+        config = state.get("confirmed_config") or {}
+        if (state.get("shared_dft") or {}).get("enabled") or (
             config.get("shared_dft") or {}
         ).get("enabled"):
             raise ValueError("transition_shared_dft_requires_separate_transaction")
@@ -93,7 +88,7 @@ def import_relax_phase(control, bundle_id):
         if not references:
             raise ValueError("transition_phase_references_missing")
         feedback = apply_scientific_feedback(
-            reconciliation["state"],
+            state,
             results,
             manager=manager,
             active_model_version=review["model_version"],

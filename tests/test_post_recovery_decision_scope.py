@@ -158,7 +158,12 @@ def test_scientific_planner_receives_recovered_stage_routes(monkeypatch, stage):
             "recovery_acknowledgement": {"source_stages": [stage]},
         },
         mode="autonomous",
-        config={"agent": {"allowed_tools": tools}},
+        # Exercise the planner even when there are no QBC candidates. Otherwise
+        # the default post-MC policy can propose branch generation directly.
+        config={
+            "agent": {"allowed_tools": tools},
+            "workflow": {"allow_post_mc_hull_branching": False},
+        },
         context={"unified_dialogue": True},
         decision_state={},
         registry={name: {"handler": lambda: None} for name in tools},

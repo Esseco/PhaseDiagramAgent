@@ -25,7 +25,7 @@ DEFAULT_BATCH_SIZES = {
 REMOTE_STAGES = frozenset(DEFAULT_BATCH_SIZES) | {"offline_check_dedup"}
 
 
-def _upload_eligible(state, task):
+def _upload_eligible(state, task, *, frozen_refresh=False):
     if (
         task.get("stage") not in REMOTE_STAGES
         or task.get("status") != "pending"
@@ -40,6 +40,7 @@ def _upload_eligible(state, task):
         valid = set(gate.get("valid_structure_ids") or [])
         if gate.get("status") != "ready" or (
             valid
+            and not frozen_refresh
             and not (
                 task.get("stage") in DFT_STAGES and gate.get("source") == "local_generation_dedup"
             )
@@ -78,7 +79,7 @@ class RemoteBatchRunner:
         current = state if _owned else deepcopy(state)
         tasks = current.setdefault("tasks", [])
         scoped = self._scope_tasks(tasks)
-        eligible = [task for task in scoped if _upload_eligible(current, task)]
+        eligible = [task for task in scoped if self._upload_eligible(current, task)]
         _assign_upload_operations(current, eligible)
         selected = self._select(current, scoped)
         if not selected:
@@ -525,11 +526,14 @@ class RemoteBatchRunner:
             else [t for t in tasks if t.get("task_id") in self.task_ids]
         )
 
+    def _upload_eligible(self, state, task):
+        return _upload_eligible(state, task)
+
     def _select(self, state, tasks):
         chosen = []
         anchor = None
         for task in self._scope_tasks(tasks):
-            if not _upload_eligible(state, task):
+            if not self._upload_eligible(state, task):
                 continue
             candidate = _compatibility(task)
             if anchor is None:
@@ -578,6 +582,7 @@ class RemoteBatchRunner:
             body = (
                 'task_prefix=$(printf "%s/%05d-" "$batch_directory" "$SLURM_ARRAY_TASK_ID")\n'
                 'task_directory=$(compgen -G "${task_prefix}*" | head -n 1)\ncd "$task_directory"\n'
+                'if [ -f atomate_relax.py ] && [ -f workflow.py ]; then exec python3 workflow.py; fi\n'
                 f"set +e\n{command}\nexit_code=$?\nset -e\n"
                 'python3 -m phase_agent.tools.remote.finalize_vasp --directory . --exit-code "$exit_code"\n'
             )

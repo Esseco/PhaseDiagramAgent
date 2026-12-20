@@ -69,11 +69,24 @@ def _build(root, staged, execution_mode):
     (staged / "README.md").write_text(
         "# 项目工作区\n\n"
         "- `inputs/`：母结构、参考结构与 `search_config.json`\n"
-        "- `outputs/`：每轮相图（PNG/CSV）、DFT 误差与全局 `Ehull` 结果\n"
-        "- `runs/`：上传与回传计算包\n"
+        "- [结果总览](outputs/README.md) · 查看当前模型、各轮分析与跨轮对比\n"
+        "- [原始计算包](runs/) · 查看上传文件与回传结果\n"
         "- `.phase/`：内部运行状态、台账与审批记录\n\n"
         "检查入口：`python run_project.py --check`\n",
         encoding="utf-8",
+    )
+    from phase_agent.analysis.feedback.folder_navigation import START, END
+
+    (staged / "outputs").mkdir()
+    (staged / "outputs/README.md").write_text(
+        f"{START}\n# 结果总览\n\n首次发布后，这里会列出已生成的结果。\n\n"
+        "| 想看什么 | 位置 |\n| --- | --- |\n"
+        "| 当前模型相图和误差 | `latest/` |\n"
+        "| 每轮相图、选点与训练结果 | `epochN/` |\n"
+        "| 跨轮误差趋势与报告 | `summary/` |\n"
+        "| 导出的数据表 | `out_data/` |\n"
+        f"| 原始计算包 | [runs](../runs/) |\n{END}\n",
+        encoding="utf8",
     )
     write_project_entry(staged)
     # Use the real readers to verify the generated split documents before publication.

@@ -150,7 +150,14 @@ def test_legacy_single_point_reference_count_does_not_replace_total_cap():
     assert result["summary"]["selected"] == 3
 
 
-@pytest.mark.parametrize("value", [None, 0, -1, 101, True, 1.5, "100"])
+def test_explicit_budget_can_exceed_adaptive_minimum():
+    settings = config()
+    settings["dft"]["selection"]["max_tasks_per_round"] = 125
+    assert dft_task_limit(settings) == 125
+    assert dft_task_limit({}) == 100
+
+
+@pytest.mark.parametrize("value", [None, 0, -1, True, 1.5, "100"])
 def test_invalid_total_task_limits_are_explicit(value):
     settings = config()
     settings["dft"]["selection"]["max_tasks_per_round"] = value

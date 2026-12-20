@@ -123,12 +123,12 @@ def test_rejected_mc_stops_before_next_wave_and_returns_diagnostic(tmp_path, mon
 
     validate = result_validation.validate_scientific_result
 
-    def old_validator(result):
+    def old_validator(result, *, bound_task=None):
         if result.get("stage") == "deep_search" and result.get("status") == "completed":
             raise result_validation.InvalidScientificResult(
                 "result_output_object_required:pool_summary"
             )
-        return validate(result)
+        return validate(result, bound_task=bound_task)
 
     monkeypatch.setattr(result_validation, "validate_scientific_result", old_validator)
     if driver == "dependencies":

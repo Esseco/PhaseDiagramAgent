@@ -38,6 +38,29 @@ CLEAN_WORKSPACE_PATHS = {
 }
 
 
+def workspace_root_from_state(state_path) -> Path:
+    """Keep the lexical project root when its state directory is a junction."""
+    parent = Path(state_path).absolute().parent
+    # A run can itself be named "state" or "current". Its own descriptor wins.
+    if parent.name in {"workflow_state", "state", ".phase", "runtime", "current"}:
+        if not (parent / "agent_runtime.json").is_file():
+            return parent.parent
+    return parent
+
+
+def state_storage(state):
+    """Live output paths can differ from the confirmed scientific snapshot."""
+    config = state.get("confirmed_config") or {}
+    storage = config.get("storage") or (config.get("config") or {}).get("storage") or {}
+    layout = state.get("workspace_layout") or {}
+    if not layout.get("workspace_root"):
+        return storage
+    return {
+        "workspace_root": layout["workspace_root"],
+        "paths": layout.get("paths") or storage.get("paths") or {},
+    }
+
+
 def default_workspace_storage(workspace_root, *, path_overrides=None, base_directory=None) -> dict:
     """Return the editable storage section; paths are relative to one root."""
     root = Path(validate_workspace_root(str(workspace_root))).resolve()

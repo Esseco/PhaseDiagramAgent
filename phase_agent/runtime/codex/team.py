@@ -69,6 +69,7 @@ class Advice(Revision):
 
 
 class Draft(Revision):
+    single_review: bool = True
     action: dict
     rationale: str = Field(min_length=1, max_length=4000)
     memory_ids: list[str] = Field(default_factory=list, max_length=10)
@@ -134,7 +135,7 @@ _CONTRACTS = {
     ),
     "phase_team_draft": (
         Draft,
-        "协调者保存路线草案和取舍，等待用户介入；不会创建执行审批或执行任务。",
+        "保存路线草案。用户已指定且预检通过的固定输入或单一候选激活默认直接进入执行审批。设 single_review=false 可只存草案。不会批准执行。",
     ),
     "phase_team_feedback": (
         Feedback,
@@ -199,6 +200,7 @@ def call_team_tool(control, name, arguments):
             rationale=value.rationale,
             memory_ids=value.memory_ids,
             replace_draft=value.replace_draft,
+            single_review=value.single_review,
             simulation_plan=value.simulation_plan.model_dump() if value.simulation_plan else None,
             compact=value.compact,
         )
@@ -247,28 +249,18 @@ def native_team_workflow():
         "strategic": "current Codex; inherit the user's selected model",
         "roles": ["exploration", "reliability", "simulation"],
         "sequence": [
-            "If registered results have returned, phase_recover completes the canonical recovery and training handoff BEFORE starting expert consultation",
-            "For a failed recovery use phase_recovery_diagnostic with the returned batch_id before retrying. Expand only that batch for the log.",
-            "Use phase_team_read for saved status only; freshness is unchecked. Request only the required role, or phase_team_start for a new decision",
-            "Spawn the requested native Codex subagents with the exact self-contained returned requests and role instructions only; use a fresh child context when supported, rather than copying the coordinator chat. They return opinions only; report client limitations instead of claiming isolation",
-            "Use distinct role_tasks with completion_criteria under one question; initial opinions remain independent",
-            "For an unchanged-facts unaccepted draft edit use replace_draft=true; never reuse accepted direction or old Simulation plan",
-            "Only explicit human revision may supersede active guidance IDs; raw history remains available with include_history=true",
-            "For insufficient_evidence with evidence_gaps, phase_team_clarify permits one targeted same-snapshot follow-up per role/revision; new facts require revise",
-            "When a user explicitly chooses the direction, use human_directed=true on start or revise and convey the exact scope. Draft against current facts first. Address only required blockers or missing expert evidence and return to the same draft; reopen a choice only when a concrete conflict needs the user.",
-            "For an open scientific question choose consult explicitly from [], one role or both. Reuse sufficient evidence in the same revision.",
-            "Register each returned JSON with phase_team_advise; preserve its consultation_binding team_id/revision/snapshot_id. Registration returns a compact acknowledgement by default; reuse independently complete tasks already received from start/read, or read one missing role when needed",
-            "Requests contain complete role facts; the top snapshot may be metadata only. Use phase_team_read(request_role='strategic') for full coordinator facts or request_role for one pending task; include_history=true reads durable events",
-            "Compare opinions and retrieved memory; phase_team_draft records one action and rationale",
-            "If requests.simulation is returned, delegate to the native Simulation Agent and register its plan with phase_team_simulate",
-            "If awaiting_human_input, show the draft and wait for human direction; ready_to_propose may instead reflect an explicit confirmed policy grant",
-            "phase_team_feedback conveys only that explicit reply; revise invalidates old advice",
-            "After accept, phase_team_propose enters the existing execution approval",
-            "Show the pending plan; phase_decide only after explicit approval of that specific action",
-            "A completed policy-authorized action must not be approved or replayed again. Inspect its execution_authorization and receipts",
-            "For failed DFT, phase_dft_recalculation_review returns a bound, read-only Simulation diagnosis request for exact task IDs. Human decides whether to retry; if so bind the returned diagnosis and failure_evidence_digest into a dft_recalculation restart_failed_task draft with exact per-task strategies and budget. Register retries only after separate execution approval; input preparation requires a new approval.",
-            "When simulation_report.diagnosis_request or dft_failure_reviews[*].diagnosis_request is present, delegate that read-only diagnosis to native Simulation; report findings and limitations without calling the project model or retrying",
+            "Observe with phase_recover. To continue after returns, set advance=true once. Show pending reviews directly. On failure inspect that batch_id with phase_recovery_diagnostic.",
+            "phase_team_read returns saved facts without checking freshness. Use request_role for a pending task or strategic facts, phase_team_evidence for details, include_history=true for history.",
+            "phase_team_start or revise with target_tool and inferred roles. Set human_directed=true only for explicit scope. Only human revision supersedes guidance IDs.",
+            "Delegate only requested roles, each with its own returned task, criteria and instructions in a fresh context. Assess exploration coverage and ordering risk independently. Register original JSON and consultation_binding via phase_team_advise.",
+            "Check remaining_roles and missing_roles. Reuse advice within the revision. phase_team_clarify allows one follow-up per role/revision for evidence_gaps. Revise on changed facts.",
+            "Weigh stability_comparison, DFT, coverage and dissent. phase_team_draft records one action, rationale and reversal conditions. For requests.simulation register the independent plan via phase_team_simulate.",
+            "When awaiting_human_input relay only explicit replies via phase_team_feedback. After acceptance or a policy grant use phase_team_propose. For awaiting_approval show the pending action directly, including single_review inputs and activation.",
+            "Use phase_decide only with explicit approval of the exact action. Confirm each DFT batch separately. Never replay completed work. Check execution_authorization and receipts.",
+            "For unchanged scope and facts, replace_draft=true corrects an unaccepted or proven unexecuted rejected draft. Never inherit approval or Simulation plans. Stop on submission_uncertain.",
+            "Respect frozen splits. FT validation controls early stopping, one grouped test evaluates the main model. PT excludes FT and uses original-model labels, DIRECT then KMeans++ FPS.",
+            "DFT diagnosis_request is read-only for Simulation. For retries bind exact task IDs, diagnosis, failure_evidence_digest, strategies and budget to dft_recalculation. Retry registration and input preparation require separate approvals.",
         ],
-        "memory": "Reviewed applicable knowledge is in decision_context.memory_context; propose durable lessons separately, and never auto-approve them.",
-        "limitations": "MCP does not spawn agents or authenticate natural-language human intent. Native Codex must perform delegation and faithfully convey user feedback; role instructions do not create a separate sandbox.",
+        "memory": "Use decision_context.memory_context. Propose durable lessons separately for review.",
+        "limitations": "MCP cannot spawn agents or authenticate intent. Report delegation limits. Maintenance discovery uses --tool-view all.",
     }

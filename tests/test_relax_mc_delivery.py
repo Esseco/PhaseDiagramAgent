@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
 
@@ -57,3 +56,64 @@ def test_source_digest_is_required(tmp_path):
     with pytest.raises(ValueError, match="checksum_mismatch"):
         deliver(c, bundle_id="b", archive_path=str(archive), archive_sha256="bad")
     assert not target.exists()
+
+
+@pytest.mark.parametrize("name", ["other", "state", "current"])
+def test_isolated_run_rejects_registered_return_into_a_sibling(tmp_path, name):
+    control, archive, target = fixture(tmp_path)
+    other = tmp_path / name
+    other.mkdir()
+    if name != "other":
+        (other / "agent_runtime.json").write_text('{"state_path":"state.json"}', encoding="utf-8")
+    state = json.loads(control.state_path.read_bytes())
+    control.state_path = other / "state.json"
+    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    args = dict(bundle_id="b", archive_path=archive, archive_sha256=checksum(archive))
+    with pytest.raises(ValueError, match="return_delivery_invalid_target"):
+        deliver(control, **args)
+    assert not target.exists()
+
+    own = other / "batch_output" / "results.zip"
+    own.parent.mkdir()
+    state["relax_mc_batches"]["b"]["expected_results_archive"] = str(own)
+    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    assert deliver(control, **args)["status"] == "delivered"
+    assert deliver(control, **args)["status"] == "already_present"
+    assert own.read_bytes() == archive.read_bytes() and not target.exists()
+
+
+def test_manual_return_is_confined_to_the_selected_run(tmp_path):
+    from phase_agent.runtime.manual_return_delivery import deliver as deliver_manual
+
+    run = tmp_path / "run"
+    run.mkdir()
+    control = SimpleNamespace(state_path=run / "state.json", chat_handler=SimpleNamespace(lock=RLock()))
+    payload = tmp_path / "task.json"
+    payload.write_text("{}", encoding="utf-8")
+    archive = tmp_path / "manual.results.zip"
+    create_bundle(
+        tmp_path, [payload], archive, kind="results",
+        binding={"batch": "manual", "input_sha256": checksum(payload)},
+    )
+    archives = [{"archive_path": archive, "archive_sha256": checksum(archive)}]
+    for root in (tmp_path / "sibling", run):
+        output = root / "manual_output"
+        output.mkdir(parents=True)
+        handoff = {
+            "layout_version": 4,
+            "folder": str(root / "manual_input"),
+            "return_directory": str(output),
+            "import_directory": str(root / "import"),
+            "upload_archive": str(payload),
+        }
+        control.state_path.write_text(
+            json.dumps({"slurm_batches": [{"handoff": handoff}]}), encoding="utf-8"
+        )
+        if root != run:
+            with pytest.raises(ValueError, match="manual_return_directory_invalid"):
+                deliver_manual(control, return_directory=output, archives=archives)
+            assert not list(output.iterdir())
+        else:
+            result = deliver_manual(control, return_directory=output, archives=archives)
+            assert result["status"] == "delivered"
+            assert (output / archive.name).read_bytes() == archive.read_bytes()

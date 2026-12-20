@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 import pytest
+from tests.test_decision_team import with_specialists
 from tests.test_unified_react_dialogue import make_handler
 from phase_agent.tools.step_runner.file_protocol import read_json
 from phase_agent.agents.common.dialogue_contract import dialogue_errors, dialogue_output_contract
@@ -12,14 +13,17 @@ def test_complete_conversation_view_discuss_reject_restart_approve(tmp_path):
     calls, executed = [], []
     action = {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "核对现有数据"}
     outcomes = [
-        action,
+        action,  # dialogue identifies a scientific request
+        action,  # Strategic chooses after receiving both opinions
         {"kind": "answer", "answer": "解释方案"},
         {"kind": "inspect_configuration", "answer": "查看当前参数"},
         {"kind": "answer", "answer": "暂不批准，继续讨论"},
         {"kind": "answer", "answer": "重启后仍能理解前文"},
         action,
+        action,
     ]
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
         return deepcopy(outcomes[len(calls) - 1])
@@ -115,6 +119,7 @@ def test_scientific_proposal_reuse_or_refresh_preserves_usage(tmp_path, changed)
 
     calls = []
 
+    @with_specialists
     def model(payload):
         calls.append(deepcopy(payload))
         return {
@@ -133,6 +138,7 @@ def test_scientific_proposal_reuse_or_refresh_preserves_usage(tmp_path, changed)
         # The scientific workflow supplies full evidence; the dialogue request is a summary.
         payload = {
             "mode": "autonomous_search",
+            "allowed_tools": ["check_convergence"],
             "state": build_state_snapshot({}, snapshot_index=0, config_version=None),
         }
         if changed:
@@ -140,11 +146,16 @@ def test_scientific_proposal_reuse_or_refresh_preserves_usage(tmp_path, changed)
         return handler.workflow_kwargs["agent_client"](payload)
 
     result = decide_from_saved_facts(handler, {}, "suggest next step", scientific)
-    assert len(calls) == (3 if changed else 1)  # Changed evidence requires summary + evidence read.
+    rounds = 2 if changed else 1
+    assert [p.get("agent_role") for p in calls] == [None] + ["strategic"] * rounds
+    assert [p["mode"] for p in model.expert_client.calls] == [
+        "team_consultation", "expert_assessment", "expert_assessment"
+    ] * rounds
     persisted = read_json(handler.state_path, {})["budget_usage"]["llm"]
     unrecorded = result.get("_llm_usage") or {}
-    assert persisted["calls"] + unrecorded.get("calls", 0) == len(calls)
-    assert persisted["input_tokens"] + unrecorded.get("input_tokens", 0) == 7 * len(calls)
+    experts = len(model.expert_client.calls)
+    assert persisted["calls"] + unrecorded.get("calls", 0) == len(calls) + experts
+    assert persisted["input_tokens"] + unrecorded.get("input_tokens", 0) == 7 * len(calls) + 2 * experts
     assert handler.workflow_kwargs["agent_client"] is model
 
 

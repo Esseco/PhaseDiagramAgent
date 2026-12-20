@@ -18,14 +18,34 @@ def _monitor_observation(task, *, round_kind=None, refresh_threshold=1.0):
     flag = monitor.get("extrapolation_failure")
     threshold = monitor.get("feature_difference_threshold", 1.0)
     effective_threshold = 3.0 if round_kind == "epoch_refresh" and refresh_threshold == 3.0 else 1.0
+    parameters = task.get("parameters") or {}
+    is_refresh = bool(parameters.get("model_refresh_operation"))
+    frozen_threshold = parameters.get("feature_difference_threshold")
+    legacy_threshold = threshold in (1.0, 3.0) and (
+        not (round_kind == "epoch_refresh" or is_refresh) or threshold in {1.0, effective_threshold}
+    )
+    mace_refresh_threshold = (
+        round_kind == "epoch_refresh"
+        and is_refresh
+        and output.get("mlip_name") == "MACE"
+        and (
+            (frozen_threshold is None and threshold == 20.0)
+            or (threshold in (20.0, 30.0, 500.0, 1000.0) and threshold == frozen_threshold)
+        )
+        and bool(output.get("relaxation_observation"))
+    )
+    mace_initial_threshold = (
+        round_kind == "relax_mc"
+        and not is_refresh
+        and output.get("mlip_name") == "MACE"
+        and threshold in (50.0, 500.0, 1000.0)
+        and frozen_threshold in (None, threshold)
+        and bool(output.get("relaxation_observation"))
+    )
     valid = (
         not isinstance(threshold, bool)
-        and threshold in (1.0, 3.0)
-        and (round_kind != "epoch_refresh" or threshold in {1.0, effective_threshold})
-        and (
-            not (task.get("parameters") or {}).get("model_refresh_operation")
-            or threshold in {1.0, effective_threshold}
-        )
+        and (legacy_threshold or mace_refresh_threshold or mace_initial_threshold)
+        and (not is_refresh or frozen_threshold not in (30.0, 500.0, 1000.0) or threshold == frozen_threshold)
         and isinstance(score, (int, float))
         and not isinstance(score, bool)
         and math.isfinite(score)
@@ -35,11 +55,14 @@ def _monitor_observation(task, *, round_kind=None, refresh_threshold=1.0):
         and flag == bool(failures)
         and (score <= threshold or flag)
     )
-    effective_flag = (
-        bool(score > effective_threshold)
-        if valid and effective_threshold == 3.0 and threshold == 1.0
-        else flag
-    )
+    effective_flag = flag
+    if valid and effective_threshold == 3.0 and threshold == 1.0:
+        from phase_agent.tools.relax_mc_batch.threshold_transition import reassess_legacy_monitor
+
+        try:
+            effective_flag = reassess_legacy_monitor(monitor)["effective_failure"]
+        except ValueError:
+            valid = False
     identity = output.get("relaxation_observation") or {}
     if not identity:
         from phase_agent.agents.reliability.legacy_refresh_identity import (
@@ -62,6 +85,25 @@ def _monitor_observation(task, *, round_kind=None, refresh_threshold=1.0):
     }
 
 
+def valid_endpoint_record(task):
+    """A measured change has no calibrated failure label."""
+    output = task.get("outputs") or {}
+    monitor = output.get("extrapolation_monitor") or {}
+    obs = output.get("relaxation_observation") or {}
+    score = monitor.get("final_feature_difference")
+    return bool(
+        (task.get("parameters") or {}).get("model_refresh_operation")
+        and output.get("mlip_name") == "MACE"
+        and monitor.get("refresh_feature_mode") == "record_only"
+        and monitor.get("extrapolation_failure") is None
+        and not monitor.get("failures")
+        and obs.get("monitor_complete") is True
+        and obs.get("identity_scheme") == "periodic_input_v1"
+        and obs.get("structure_id")
+        and type(score) in (float, int) and math.isfinite(score) and score >= 0
+    )
+
+
 def assess_recovered_round(
     tasks, *, model_version, scope_complete, round_kind, refresh_threshold=1.0
 ):
@@ -69,6 +111,7 @@ def assess_recovered_round(
     if round_kind not in {"epoch_refresh", "relax_mc"} or type(scope_complete) is not bool:
         raise ValueError("invalid_extrapolation_round_scope")
     rows = []
+    recorded = 0
     complete = scope_complete
     ids = set()
     for task in tasks:
@@ -101,6 +144,12 @@ def assess_recovered_round(
             followup = output.get("refresh_force_followup") or {}
             if output.get("single_point_completed") is True and followup.get("relaxed") is False:
                 continue
+            params = task.get("parameters") or {}
+            if round_kind == "epoch_refresh" and params.get("refresh_feature_mode") == "record_only":
+                if valid_endpoint_record(task):
+                    recorded += 1
+                else:
+                    complete = False
             rows.append(
                 _monitor_observation(
                     task, round_kind=round_kind, refresh_threshold=refresh_threshold
@@ -109,6 +158,10 @@ def assess_recovered_round(
     if any(row.get("identity_scheme") != "periodic_input_v1" for row in rows):
         complete = False
     result = assess_round(rows, scope_complete=complete)
+    if recorded and recorded == len(rows) and complete:
+        return {**result, "status": "record_only", "failure_count": None,
+                "round_kind": round_kind, "task_count": len(ids), "scope_complete": True,
+                "threshold": None, "reason": "仅记录弛豫前后特征差，尚未标定外推阈值"}
     return {
         **result,
         "round_kind": round_kind,
@@ -193,7 +246,7 @@ def assess_current_rounds(state):
             }
         # Historical endpoint classification is weaker than step monitoring, but
         # an independently verified lower bound can still prove the 10% trigger.
-        if result.get("direct_sampling_required") is None and complete:
+        if result.get("status") != "record_only" and result.get("direct_sampling_required") is None and complete:
             from phase_agent.evidence.extrapolation_review import extrapolation_review
 
             endpoint = extrapolation_review(state)

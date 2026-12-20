@@ -16,6 +16,7 @@ def test_training_parity_uses_bound_results_and_detects_changes(tmp_path):
                 "original_model_version": "old",
                 "out_of_fold_structures": 1,
                 "folds": 1,
+                "loss_history": [{"member": "m1", "split": "train", "epoch": 1, "loss": 0.1}],
             }
         ),
         "models.json": "[]",
@@ -46,6 +47,9 @@ def test_training_parity_uses_bound_results_and_detects_changes(tmp_path):
     assert report["latest"]["status"] == "completed"
     assert (root / "epoch0/KFold_Error/job/energy_parity.png").is_file()
     assert (root / "latest/KFold_Error/force_parity.png").is_file()
+    summary = (root / "summary/training_parity.md").read_text("utf8")
+    for path in ("latest/KFold_Error/loss.png", "epoch0/KFold_Error/job/loss.png"):
+        assert (root / path).is_file() and f"[Loss](../{path})" in summary
     (result / "energy_comparison.csv").write_text("modified", encoding="utf8")
     report = publish_training_parity(state, root)
     assert report["latest"]["status"] == "unavailable"

@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+
 
 def commit_quality_change(state_path, state, manager, transform, *, ledger_path, evidence):
     """No job execution; stale checkpoints fail closed after a data-changing review."""
@@ -82,7 +84,7 @@ def commit_human_quality_review(
 
     if not str(user_message).strip() or decision not in {"retain", "remove", "restore"}:
         raise ValueError("需要明确人工审查决定")
-    root = Path(state_path).resolve().parent.parent / "history_backups" / "phase_quality"
+    root = workspace_root_from_state(state_path) / "history_backups" / "phase_quality"
 
     def transform(saved, fresh):
         if decision == "restore":

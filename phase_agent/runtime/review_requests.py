@@ -30,10 +30,15 @@ def additional_reviews(state, session=None):
             if (
                 not evidence
                 and (candidate.get("validation") or {}).get("evaluation_type")
-                == "grouped_cross_validation_review"
+                in {"grouped_cross_validation_review", "heldout_test_review"}
             ):
                 evidence = "research_candidate"
-            boundary = "仅切换模型；结构刷新、搜索及提交另行审批"
+            first = proposal.get("first_refresh")
+            if first:
+                scope += f" 并准备首批 {first['count']} 个结构的本地刷新输入"
+                boundary = "只准备已展示的首批输入，不提交，追加和搜索另审"
+            else:
+                boundary = "仅切换模型；结构刷新、搜索及提交另行审批"
             if evidence == "research_candidate":
                 boundary += "；研究候选，尚未通过独立验证"
             elif evidence == "independently_validated":
@@ -100,7 +105,10 @@ def additional_reviews(state, session=None):
         row["revision"] = record.get("revision", 0)
         row["review_card"]["evidence_refs"] = proposal["checks"]
         if abandoned:
-            if staging.get("kind") == "abandoned_unsubmitted_refresh_staging":
+            if staging.get("kind") in {
+                "abandoned_unsubmitted_refresh_staging",
+                "abandoned_incomplete_refresh_staging",
+            }:
                 row["review_card"]["scope"] += f"；{staging['task_count']} 个未提交的旧刷新任务文件"
             elif staging.get("kind") == "abandoned_region_generation_staging":
                 row["review_card"]["scope"] += f"；弃用 {staging['structure_count']} 个未登记结构（{staging['file_count']} 个本地文件），保留文件供追溯"
@@ -137,6 +145,8 @@ def additional_reviews(state, session=None):
 
 
 def _row(plan_id, kind, identity, title, scope, boundary, reason, *, sensitive, version=None):
+    first = identity["proposal"].get("first_refresh") if kind == "model_activation" else None
+    cost = first["cost"] if first else 0
     return {
         "plan_id": plan_id,
         "invocation_id": plan_id,
@@ -147,14 +157,14 @@ def _row(plan_id, kind, identity, title, scope, boundary, reason, *, sensitive, 
         "target_ids": [version] if version else [],
         "parameters": identity,
         "reason": reason,
-        "estimated_cost": 0.0,
+        "estimated_cost": cost,
         "proposal_hash": proposal_hash(identity),
         "review_card": {
             "title": title,
             "scope": scope,
             "reason": reason,
             "purpose": title,
-            "budget": 0,
+            "budget": cost,
             "sensitive": sensitive,
             "approval_boundary": boundary,
         },
@@ -256,6 +266,9 @@ def review_additional(handler, state, row, decision, comment, *, expected_identi
                 else "not_executed"
             )
         )
+        first = row["review_identity"]["proposal"].get("first_refresh")
+        if status == "activated" and decision == "confirm_sensitive" and first:
+            updated["model_refresh"]["approved_first_inputs"] = deepcopy(first)
     else:
         from phase_agent.tools.local.review_direction_command import review_direction_command
 

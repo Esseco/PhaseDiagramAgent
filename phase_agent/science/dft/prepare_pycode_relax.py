@@ -1,13 +1,37 @@
-"""Reuse the installed Py-Code atomate2 relax generator without running VASP."""
+"""Prepare DFT inputs with the mat-core atomate2 generator."""
 
 from pathlib import Path
 from phase_agent.science.dft.incar_policy import layered_oxide_incar
 
 
+def default_atomate_script(script):
+    """Apply the BJ profile only to a newly generated mat-core task copy."""
+    from phase_agent.tools.slurm.hpc_policy import directives, inspect_job, site_rules
+
+    options, script = directives(script)
+    profile = site_rules("BJ")["profiles"]["vasp"]
+    if all(options.get(k) == profile[k] for k in ("partition", "gres")):
+        if "mem" in options:
+            script = script.replace(
+                f"#SBATCH --mem={options['mem']}\n", f"#SBATCH --mem={profile['mem']}\n", 1
+            )
+        if "/etc/profile.d/modules.sh" not in script:
+            script = script.replace(
+                "\nmodule load ",
+                "\nif ! type module >/dev/null 2>&1; then source /etc/profile.d/modules.sh; fi\nmodule load ",
+                1,
+            )
+        script = script.replace(
+            "/bin/activate\nconda activate ", "/etc/profile.d/conda.sh\nconda activate ", 1
+        )
+        inspect_job(script, site="BJ", strict=True)
+    return script
+
+
 def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None):
     stages = {"dft_relax": "relax", "dft_single_point": "static"}
     if task.get("stage") not in stages:
-        raise ValueError("Py-Code 接口只支持 DFT 优化或单点")
+        raise ValueError("DFT 输入生成仅支持优化或单点")
     calculation = stages[task["stage"]]
     parameters = dict(task.get("parameters") or {})
     unknown = set(parameters) - {"incar_settings", "kpoints_settings"}
@@ -22,7 +46,9 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
         raise ValueError("仅允许 relax/static 阶段 INCAR 参数")
     incar = {
         calculation: {
-            **layered_oxide_incar(incar.get(calculation), static=calculation == "static"),
+            **layered_oxide_incar(
+                incar.get(calculation), static=calculation == "static", structure_path=source
+            ),
             "GGA": None,
         }
     }
@@ -32,7 +58,8 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
     if any(stage not in {"relax", "static"} for stage in kpoints):
         raise ValueError("仅允许 relax/static 阶段 KPOINTS 参数")
     kpoints = {calculation: kpoints.get(calculation) or {}}
-    if generator is None:
+    use_default = generator is None
+    if use_default:
         from mat_core.vasp.inputs.generation import generate_atomate_input
 
         generator = generate_atomate_input
@@ -45,6 +72,10 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
         kpoints_settings=kpoints,
         job_name=f"DFT-{calculation}",
     )
+    if use_default and not task.get("reviewed_submit_script"):
+        script = directory / "submit_gpu.sh"
+        body = default_atomate_script(script.read_bytes())
+        script.write_text(body, encoding="utf-8", newline="\n")
     if calculation == "static":
         import json
 
@@ -75,7 +106,7 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
         "from atomate_runner import main",
     )
     if any(entry in code for entry in entries):
-        # Freeze the locally validated runner; the remote runtime may be older.
+        # Normalize historical entry names and freeze the mat-core runner for remote execution.
         from mat_core.vasp.workflows import atomate_runner
 
         (directory / "_handoff_atomate_runner.py").write_bytes(
@@ -85,31 +116,15 @@ def prepare_pycode_relax(task, *, manager, generator=None, comparison_model=None
             code = code.replace(entry, "from _handoff_atomate_runner import main")
         workflow.write_text(code, encoding="utf-8", newline="\n")
     workflow.rename(directory / "atomate_relax.py")
+    system = manager.data.get("system_config") or {}
+    policy = {
+        "is_layered_oxide": system.get("is_layered_oxide", not task.get("mp_reference_id")),
+        "dft_magnetic_abs_ranges": system.get("dft_magnetic_abs_ranges", {}),
+    }
     workflow.write_text(
-        '''"""Run one Py-Code relaxation and export the task result."""
-import runpy
-from pathlib import Path
-from phase_agent.tools.remote.finalize_vasp import finalize_vasp
-from phase_agent.tools.cost.runtime_observation import start_timer, runtime_observation
-import json
-
-root = Path(__file__).resolve().parent
-exit_code = 0
-workflow_error = None
-timer = start_timer()
-try:
-    runpy.run_path(str(root / "atomate_relax.py"), run_name="__main__")
-except BaseException as error:
-    exit_code = 1
-    workflow_error = {"type": type(error).__name__, "message": str(error)}
-    raise
-finally:
-    task = json.loads((root / "task.json").read_text(encoding="utf-8"))
-    runtime = runtime_observation(timer, task, {})
-    result = finalize_vasp(root, exit_code=exit_code, runtime=runtime, workflow_error=workflow_error)
-    if result["status"] != "completed" and exit_code == 0:
-        raise RuntimeError("DFT relaxation failed or did not converge")
-''',
+        "from pathlib import Path\n"
+        "from phase_agent.tools.remote.finalize_vasp import finalize_vasp, run_atomate_task\n"
+        f"run_atomate_task(Path(__file__).resolve().parent, {policy!r})\n",
         encoding="utf-8",
         newline="\n",
     )

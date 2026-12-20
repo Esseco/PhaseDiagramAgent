@@ -142,3 +142,117 @@ def test_workflow_turn_preserves_frozen_refresh_marker(tmp_path):
         "tool": "prepare_local_batch_files"
     }
     assert calls[0]["agent_client"]._codex_structured is True
+
+
+@pytest.mark.parametrize("approval", [False, True])
+@pytest.mark.parametrize("scope", ["target_ids", "all_registered"])
+def test_bound_branch_relax_uses_runtime_config(tmp_path, approval, scope):
+    from phase_agent.agents.simulation.program_checks import is_bound_branch_relax
+
+    action = {
+        "tool": "prepare_local_batch_files",
+        "operation": "prepare_mlip_relax",
+        "target_ids": ["B-one"],
+        "parameters": {"mode": "relax_inputs", "selection_scope": scope},
+        "_simulation_program": {
+            "protocol": "relax_inputs/v1",
+            "status": "passed",
+            "config_version": "bound",
+            "model_version": "ft",
+        },
+        "_decision_team": {"backend": "codex_native"},
+    }
+    bound = {"config_version": "bound", "config": {"mlip": {"name": "initial"}}}
+    session = {"status": "confirmed", "confirmed_snapshot": {"config_version": "later"}}
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "confirmed_config_version": bound["config_version"],
+            "confirmed_config": bound["config"],
+            "active_model_version": "ft",
+            "active_model": {"version": "ft"},
+            "pending_execution_policies": {"request": {"agent_proposal": {"raw_action": action}}},
+        }),
+        encoding="utf-8",
+    )
+    inputs = []
+    handler = SimpleNamespace(
+        state_path=state_path,
+        workflow_kwargs={
+            "config_session": session,
+            "agent_client": SimpleNamespace(_bound_branch_relax_draft=is_bound_branch_relax(action)),
+        },
+        workflow=lambda **kwargs: inputs.append(kwargs) or {"status": "observed"},
+        unified_dialogue=False,
+    )
+    feedback = {"decision": "approve"} if approval else None
+    run_workflow_turn(handler, "request", feedback, "Relax")
+    expected = bound if scope == "target_ids" else session["confirmed_snapshot"]
+    assert inputs[0]["config_session"]["confirmed_snapshot"] == expected
+    assert handler.workflow_kwargs["config_session"] == session
+
+
+@pytest.mark.parametrize("job_id", [None, "123"])
+def test_relax_dtype_revision_checks_unsubmitted_receipt(tmp_path, job_id):
+    from phase_agent.runtime.codex.relax_dtype_revision import _validated_source
+    from phase_agent.tools.remote.integrity import file_checksum
+
+    archive = tmp_path / "inputs.zip"
+    archive.write_bytes(b"frozen local inputs")
+    task = {
+        "parent_decision_id": "review",
+        "task_id": "relax",
+        "task_key": "key",
+        "branch_id": "B-one",
+        "model_version": "ft",
+        "stage": "relax_and_feature",
+        "status": "pending",
+        "job_id": job_id,
+        "input_path": str(tmp_path / "task.json"),
+        "result_path": str(tmp_path / "result.json"),
+        "parameters": {"mace_default_dtype": "float64"},
+    }
+    state = {
+        "active_model": {"framework": "mace", "version": "ft", "mace_default_dtype": "float32"},
+        "active_model_version": "ft",
+        "confirmed_config_version": "bound",
+        "tasks": [task],
+        "budget_reservations": {"key": {"status": "reserved"}},
+        "slurm_batches": [{
+            "status": "prepared",
+            "task_ids": ["relax"],
+            "handoff": {
+                "upload_archive": str(archive),
+                "return_directory": str(tmp_path / "return"),
+            },
+        }],
+    }
+    identity = {"invocation_id": "review"}
+    action = {
+        "tool": "prepare_local_batch_files",
+        "operation": "prepare_mlip_relax",
+        "target_ids": ["B-one"],
+        "parameters": {"mode": "relax_inputs", "selection_scope": "target_ids"},
+        "_simulation_program": {
+            "protocol": "relax_inputs/v1",
+            "status": "passed",
+            "config_version": "bound",
+            "model_version": "ft",
+        },
+        "_decision_team": {"backend": "codex_native"},
+    }
+    events = [
+        {"event": "claimed", "payload": {"identity": identity, "action": action}},
+        {"event": "tool_returned", "payload": {
+            "identity": identity, "outcome": "completed",
+            "evidence": {"result_status": "prepared", "returned_task_refs": [{"task_id": "relax"}]},
+        }},
+        {"event": "business_saved", "payload": {"identity": identity}},
+    ]
+    if job_id is not None:
+        with pytest.raises(ValueError, match="task_scope_changed"):
+            _validated_source(state, events, "review", file_checksum(archive))
+    else:
+        assert _validated_source(state, events, "review", file_checksum(archive))[1] == [task]
+        with pytest.raises(ValueError, match="archive_mismatch"):
+            _validated_source(state, events, "review", "wrong")

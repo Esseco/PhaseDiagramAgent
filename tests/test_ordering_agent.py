@@ -8,6 +8,7 @@ from phase_agent.tools.workflows.run_tool_step import run_tool_step
 from phase_agent.tools.workflows.create_workflow_handlers import create_workflow_handlers
 from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
 from tests.test_event_loop import _session
+from tests.test_decision_team import with_specialists
 
 
 def fixture(tmp_path):
@@ -56,14 +57,14 @@ def fixture(tmp_path):
 def test_agent_approval_prepares_frozen_library_plan_without_computing(tmp_path):
     session, context, action, registry = fixture(tmp_path)
     with patch(
-        "Process_AL_MC.MC_sample.LayeredOxide_MCOrderingClass",
+        "mlip_kit.layered_mc.engine.LayeredOxide_MCOrderingClass",
         side_effect=AssertionError("must not load models"),
     ):
         first = run_tool_step(
             {},
             session,
             registry=registry,
-            agent_client=lambda p: action,
+            agent_client=with_specialists(lambda p: action),
             context=context,
             execution_mode="interactive",
             invocation_id="ordering",
@@ -89,9 +90,9 @@ def test_agent_approval_prepares_frozen_library_plan_without_computing(tmp_path)
     assert approved["status"] == "prepared"
     record = next(iter(approved["state"]["ordering_searches"].values()))
     assert Path(record["directory"], "plan.json").is_file()
-    assert Path(record["directory"], "runtime", "Process_AL_MC", "ordering", "api.py").is_file()
+    assert Path(record["directory"], "runtime", "mlip_kit", "layered_mc", "ordering", "api.py").is_file()
     assert not approved.get("submitted")
-    from Process_AL_MC import run_ordering_search
+    from mlip_kit.layered_mc import run_ordering_search
     from phase_agent.tools.local.prepare_ordering_search import recover_ordering_results
 
     def evaluate(structure, ctx):
@@ -118,7 +119,7 @@ def test_reference_change_invalidates_frozen_ordering_approval(tmp_path):
         {},
         session,
         registry=registry,
-        agent_client=lambda p: action,
+        agent_client=with_specialists(lambda p: action),
         context=context,
         execution_mode="interactive",
         invocation_id="ordering",

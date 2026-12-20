@@ -74,8 +74,8 @@ def test_bad_model_binding_is_rejected(tmp_path, monkeypatch):
         staging.prepare_perturbation_inputs(state, {}, params, tmp_path / 'batch')
 
 
-def test_sampler_parameters_pass_through_to_process_mlip(tmp_path, monkeypatch):
-    from Process_MLIP import nepkit_sampling
+def test_sampler_receives_project_geometry_policy(tmp_path, monkeypatch):
+    from phase_agent.science.mlip import layered_perturbations as nepkit_sampling
     state, params, _ = fixture_data(tmp_path, monkeypatch)
     params.update(min_distance_A=0.9, volume_ratio=[0.8, 1.2])
     original = nepkit_sampling.perturb_layered_oxide_structure
@@ -122,7 +122,7 @@ def test_approved_perturbation_prepares_only_mh1_inputs(tmp_path, monkeypatch):
     ledger_path = tmp_path / 'ledger.json'
     manager.save(ledger_path)
     config = {'budgets': default_budget_rules(), 'ledger_path': str(ledger_path), 'upload_batches_directory': str(tmp_path / 'uploads'),
-              'supercomputer': {'worker': {'command': ['python', '-m', 'phase_agent.tools.remote.run_slurm_array_task',
+              'supercomputer': {'worker': {'command': ['python', '-m', 'phase_agent.tools.slurm.run_slurm_array_task',
                    '--executor', 'phase_agent.science.mlip.slurm_executor:execute_mlip_task']}}}
     context = {'event_state': state, 'manager': manager, 'effective_config': config,
                'config_version': 'cfg', 'approval_record_id': 'review'}

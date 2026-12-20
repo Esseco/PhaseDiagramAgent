@@ -7,6 +7,7 @@ from phase_agent.configuration.schema.action_state_schema import normalize_actio
 from phase_agent.policies.validate_tool_action import validate_tool_action
 from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
 from phase_agent.tools.workflows.run_tool_step import run_tool_step
+from tests.test_decision_team import with_specialists
 
 
 @pytest.mark.parametrize(
@@ -76,7 +77,7 @@ def test_legacy_cost_is_normalized_and_dispatched_identically():
         {},
         _session(),
         registry=registry,
-        agent_client=lambda _: {"tool": "check_convergence", "budget": 0},
+        agent_client=with_specialists(lambda _: {"tool": "check_convergence", "budget": 0}),
         execution_mode="autonomous",
     )
     assert result["validation"]["valid"]

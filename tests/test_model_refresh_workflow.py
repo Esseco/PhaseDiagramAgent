@@ -2,6 +2,7 @@ from copy import deepcopy
 import json
 from types import SimpleNamespace
 
+import pytest
 from ase import Atoms
 from ase.io import write
 
@@ -46,7 +47,7 @@ def setup(tmp_path):
                 "command": [
                     "python",
                     "-m",
-                    "phase_agent.tools.remote.run_slurm_array_task",
+                    "phase_agent.tools.slurm.run_slurm_array_task",
                     "--executor",
                     "phase_agent.science.mlip.slurm_executor:execute_mlip_task",
                 ]
@@ -88,6 +89,40 @@ def setup(tmp_path):
     context = {"manager": manager, "effective_config": config, "config_version": "c"}
     registry = {"prepare_local_batch_files": {"handler": prepare_local_batch_files}}
     return state, session, context, registry
+
+
+def test_history_replacement_original_is_revisited_after_training(tmp_path):
+    import hashlib
+    from phase_agent.tools.workflows.model_refresh_state import refresh_preview
+
+    state, _, context, _ = setup(tmp_path)
+    original = tmp_path / "historical-original.vasp"
+    atoms = Atoms("NaFeO2", positions=[[0, 0, 0], [1.1, 1, 1], [2, 2, 2], [3, 3, 3]],
+                  cell=[5, 5, 5], pbc=True)
+    write(original, atoms, format="vasp")
+    digest = hashlib.sha256(original.read_bytes()).hexdigest()
+    state["active_model"].update(training_provenance_complete=True,
+                                 training_data_ids=["history:pool:B"])
+    state["history_dft_replacements"] = [{"candidate_id": "A", "structure_id": "s",
+        "candidate_structure_path": str(original), "structure_sha256": digest,
+        "pool_version": "pool", "history_record_id": "B", "phase": "O3"}]
+    state["history_dft_replacements"].append({**state["history_dft_replacements"][0], "candidate_id": "A-alias"})
+    second = tmp_path / "second.vasp"
+    write(second, Atoms("FeO2", positions=[[1, 1, 1], [2, 2, 2], [3, 3, 3]],
+                        cell=[5, 5, 5], pbc=True), format="vasp")
+    second_digest = hashlib.sha256(second.read_bytes()).hexdigest()
+    state["active_model"]["training_data_ids"].append("history:pool:C")
+    state["history_dft_replacements"].append({**state["history_dft_replacements"][0],
+        "candidate_id": "C", "history_record_id": "C", "candidate_structure_path": str(second),
+        "structure_sha256": second_digest})
+    plan = refresh_preview(state, context["manager"], context["effective_config"])
+    first_rows = [row for row in plan["candidates"] if row["structure_sha256"] == digest]
+    assert len(first_rows) == 1 and first_rows[0]["operation"] == "predict"
+    assert set(first_rows[0]["history_replacement_ids"]) == {"A", "A-alias"}
+    assert any(row["structure_sha256"] == second_digest for row in plan["candidates"])
+    original.write_text("changed", encoding="utf8")
+    plan = refresh_preview(state, context["manager"], context["effective_config"])
+    assert any(row["reason"] == "history_replacement_original_unavailable" for row in plan["coverage_gaps"])
 
 
 def test_reopened_refresh_packages_only_missing_frames(tmp_path):
@@ -168,6 +203,8 @@ def test_refresh_requires_own_approval_and_generates_portable_single_point(tmp_p
     )
     assert portable["worker_job"]["operation"] == "predict"
     assert portable["worker_job"]["parameters"]["refresh_force_threshold"] == 0.1
+    assert portable["worker_job"]["parameters"]["refresh_feature_mode"] == "record_only"
+    assert "feature_difference_threshold" not in portable["worker_job"]["parameters"]
     task_dir = __import__("pathlib").Path(task["input_path"]).parent
     assert (task_dir / "_handoff_refresh_executor.py").is_file()
     assert (task_dir / "_handoff_refresh_worker.py").is_file()
@@ -185,12 +222,46 @@ def test_refresh_requires_own_approval_and_generates_portable_single_point(tmp_p
         assert any(name.endswith("/_handoff_refresh_executor.py") for name in names)
         assert any(name.endswith("/_handoff_refresh_worker.py") for name in names)
         assert any(name.endswith("/_handoff_refresh_inline.py") for name in names)
+        assert any(name.endswith("/_handoff_refresh_monitor.py") for name in names)
     assert portable["worker_job"]["model_path"] == "/models/new.model"
     assert portable["worker_job"]["structure_path"] == "initial.vasp"
     assert "structure_path" not in portable
     assert "Model-refresh-0001" in task["input_path"] and "Single-point" in task["input_path"]
     assert "epoch1" in __import__("pathlib").Path(task["input_path"]).parts
     assert second["state"]["model_refresh"]["wave"] == 0
+
+
+@pytest.mark.parametrize(("field", "threshold"), [("hull_refresh_threshold", 30.0), ("feature_difference_threshold", 1000.0)])
+def test_project_mace_refresh_threshold_is_frozen_and_bundled_for_direct_relax(tmp_path, field, threshold):
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    state, session, context, registry = setup(tmp_path)
+    state["model_refresh"]["old_diagram"]["entries"][0]["ehull"] = 0.0
+    context["effective_config"]["mlip"]["collapse_monitor"] = {field: threshold}
+    approved = {"decision": "approve", "comment": "同意"}
+    first = run_model_refresh_gate(
+        state, session, registry=registry, context=context, human_feedback=approved,
+    )
+    second = run_model_refresh_gate(
+        first["state"], session, registry=registry, context=context, human_feedback=approved,
+    )
+    assert second["status"] == "prepared", second.get("reason")
+    task = second["state"]["tasks"][0]
+    assert task["parameters"]["feature_difference_threshold"] == threshold
+    p = Path(task["input_path"])
+    portable = json.loads(p.read_text(encoding="utf-8"))
+    assert portable["worker_job"]["operation"] == "relax"
+    assert portable["worker_job"]["parameters"]["feature_difference_threshold"] == threshold
+    archive = next(
+        b["handoff"]["upload_archive"] for b in second["state"]["slurm_batches"]
+        if b.get("handoff") and task["task_id"] in b.get("task_ids", [])
+    )
+    with ZipFile(archive) as packaged:
+        assert any(name.endswith("/_handoff_refresh_worker.py") for name in packaged.namelist())
+    assert "_handoff_refresh_executor:execute_mlip_task" in (
+        p.parent.parent / "run_mlip_batch.py"
+    ).read_text(encoding="utf-8")
 
 
 def test_far_selected_task_has_inline_point_two_threshold(tmp_path):
@@ -570,3 +641,44 @@ def test_refresh_preview_collects_unassessed_structures_when_no_prior_mlip_resul
     assert len(plan["candidates"]) == 1
     assert plan["candidates"][0]["structure_id"] == sid
     assert plan["candidates"][0]["selection_reason"] == "unassessed"
+
+
+def test_new_refresh_records_endpoints_without_inheriting_initial_threshold(tmp_path):
+    from phase_agent.tools.workflows.model_refresh_state import refresh_preview
+    from phase_agent.science.mlip.mace_collapse_monitor import RefreshFeatureRecorder
+    from phase_agent.agents.reliability.extrapolation_round import assess_recovered_round
+
+    state, _, context, _ = setup(tmp_path)
+    config = context["effective_config"]
+    monitor = {"feature_difference_threshold": 500, "refresh_feature_mode": "record_only"}
+    config["mlip"].update(framework="mace", collapse_monitor=monitor)
+    plan = refresh_preview(state, context["manager"], config)
+    assert plan["refresh_feature_mode"] == "record_only"
+    assert "feature_difference_threshold" not in plan
+    monitor["hull_refresh_threshold"] = 30
+    assert refresh_preview(state, context["manager"], config)["feature_difference_threshold"] == 30
+
+    atoms = Atoms("Na", positions=[[0, 0, 0]])
+    recorder = RefreshFeatureRecorder(atoms)
+    atoms.calc = SimpleNamespace(get_descriptors=lambda a, **kw: a.positions)
+    atoms.positions[0] = [300, 400, 0]
+    assert recorder(atoms) is None
+    assert recorder.check_final(atoms) == 1200 and not recorder.failures
+    task = dict(task_id="a", stage="relax_and_feature", status="completed", model_version="new",
+                parameters=dict(model_refresh_operation="relax", refresh_feature_mode="record_only"),
+                outputs=dict(mlip_name="MACE", relaxation_observation=dict(
+                    structure_id="s", identity_scheme="periodic_input_v1", monitor_complete=True),
+                    extrapolation_monitor=dict(refresh_feature_mode="record_only",
+                                               final_feature_difference=1200)))
+    single = dict(task, task_id="b", outputs=dict(single_point_completed=True,
+                                                  refresh_force_followup=dict(relaxed=False)))
+    facts = assess_recovered_round([task, single], model_version="new", scope_complete=True,
+                                   round_kind="epoch_refresh")
+    assert facts["status"] == "record_only" and facts["structure_count"] == 1
+    assert facts["failure_fraction"] is None and facts["direct_sampling_required"] is None
+    from phase_agent.tools.workflows.model_refresh_reuse import _relaxation_ok
+
+    task["converged"] = task["outputs"]["optimizer_converged"] = True
+    assert _relaxation_ok(task, task["outputs"])
+    task["outputs"]["extrapolation_monitor"]["final_feature_difference"] = float("nan")
+    assert not _relaxation_ok(task, task["outputs"])

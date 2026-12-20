@@ -2,6 +2,7 @@
 
 from langgraph.runtime import Runtime
 from phase_agent.graphs.dialogue.state import TurnRuntime
+from phase_agent.policies.recovery_transition import RETURN_NOTICES
 
 
 def read_project(state, runtime: Runtime[TurnRuntime]):
@@ -193,24 +194,29 @@ def read_project(state, runtime: Runtime[TurnRuntime]):
                 handler, facts, normalized_message, pending=recovery["pending"]
             )
         )
+        if (
+            recovery["pending"] and recovery["returned"] and not recovery_error
+            and normalized_message.rstrip("。.!！") in {"继续", "continue", "继续原运行"}
+            and facts.get("confirmed_config_version") and facts.get("confirmed_config")
+            and not facts.get("pending_dft_recovery_question")
+            and not facts.get("pending_execution_recoveries")
+            and facts.get("deferred_return") != recovery["fingerprint"]
+        ):
+            from phase_agent.runtime.review_requests import pending_reviews
+
+            if not pending_reviews(facts):
+                recovery_intent = "continue_registered_return"
         if recovery["pending"]:
             process_event(
                 "回收授权判定",
                 {"pending_return": True, "intent": recovery_intent, "scientific_execution": False},
             )
-        recovery_approved = recovery_intent == "approve"
+        recovery_approved = recovery_intent in {"approve", "continue_registered_return"}
         recovery_rejected = recovery_intent == "reject"
         from phase_agent.tools.state.training_pending_validation import training_pending_validation
 
         training_analysis_requested = recovery_approved and training_pending_validation(facts)
-        return_notice = normalized_message.rstrip("。.!！") in {
-            "已回收",
-            "回收完毕",
-            "回收完成",
-            "已回传",
-            "结果已回传",
-            "回传完成",
-        }
+        return_notice = normalized_message.rstrip("。.!！") in RETURN_NOTICES
         if return_notice and not recovery["pending"]:
             from phase_agent.runtime.review_requests import pending_reviews
 
@@ -234,6 +240,8 @@ def read_project(state, runtime: Runtime[TurnRuntime]):
             }
         if recovery["pending"] and not recovery_approved and not bound_dft_reply:
             if recovery_rejected:
+                facts["deferred_return"] = recovery["fingerprint"]
+                write_json(handler.state_path, facts)
                 handler.last_turn_outcome = "answered"
                 return {
                     "reply": (
@@ -257,6 +265,8 @@ def read_project(state, runtime: Runtime[TurnRuntime]):
                 if bound_dft_reply
                 else recover_saved_results(facts, **handler.workflow_kwargs)
             )
+            if recovery_intent == "continue_registered_return" and recovered is facts:
+                return {"reply": "回收条件未就绪，未登记结果或执行下一步。", "operation": "done"}
             report = recovered.get("result_collection") or {}
             if report.get("recovery_error"):
                 raise ValueError(report["recovery_error"])
@@ -297,9 +307,11 @@ def read_project(state, runtime: Runtime[TurnRuntime]):
             # Any older unapproved plan was based on pre-recovery facts and must
             # not become an implicit approval or hide the new scientific choice.
             pending = facts.get("pending_execution_policies") or {}
+            facts.pop("deferred_return", None)
             facts["recovery_acknowledgement"] = {
                 "fingerprint": recovery.get("fingerprint"),
-                "scope": "explicit_user_recovery_approval",
+                "scope": "continue_registered_return" if recovery_intent == "continue_registered_return"
+                else "explicit_user_recovery_approval",
                 "source_stages": sorted(
                     {
                         row["stage"]
@@ -684,17 +696,7 @@ def decide(state, runtime: Runtime[TurnRuntime]):
     # Known continuation enters observation/planning directly, not semantic routing.
     if (
         state["message"].strip().lower().rstrip("。.!！")
-        in {
-            "继续",
-            "continue",
-            "继续原运行",
-            "已回收",
-            "回收完毕",
-            "回收完成",
-            "回传完成",
-            "结果已回传",
-            "已回传",
-        }
+        in RETURN_NOTICES | {"继续", "continue", "继续原运行"}
         and not pending
         and not state.get("recovery_error")
         and not state.get("recovery_just_approved")

@@ -48,7 +48,7 @@ def emitted_helper(root, producer):
 
     state = {}
     for index in range(10):
-        add_result(state, task_id=f"T{index}")
+        add_result(state, task_id=f"T{index}", cell=5 + index / 50)
     settings = default_mace_committee_config()
     settings["labels"]["include_stress"] = False
     prepared = prepare_remote_finetune(

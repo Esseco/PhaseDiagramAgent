@@ -55,11 +55,24 @@ def setup(tmp_path, monkeypatch, **kwargs):
     return root, FakeSlurm(root, execute, manager), calls
 
 
+def test_single_partition_preview_includes_balanced_gpu_shards(tmp_path):
+    from phase_agent.tools.relax_mc_batch.plan import attach_preview, profiles
+
+    _, state, config, context, action = _helpers.fixture(tmp_path, count=13)
+    stage_profiles = profiles(config)
+    stage_profiles["mlip_gpu"]["partition_pool"] = ["v100m3"]
+    config.setdefault("manual_upload", {})["stage_profiles"] = stage_profiles
+    preview = attach_preview(action, state, context, config)["parameters"]["relax_mc_preview"]
+    assert preview["stage_profiles"]["mlip_gpu"]["partition_pool"] == ["v100m3"]
+    assert preview["workload"]["gpu_jobs_upper_by_wave"] == [4, 3, 3, 3]
+
+
 def test_parallel_phase_dependencies_and_complete_feedback(tmp_path, monkeypatch):
     root, io, calls = setup(tmp_path, monkeypatch)
     first = run_batch(root, submit=True, io=io)
     assert first["status"] == "queued"
-    assert len(first["gpu_job_ids"]) == 3
+    # Two GPU partitions split 13 Relax tasks into 4+4+4+1 at a cap of five.
+    assert len(first["gpu_job_ids"]) == 4
     assert io.rows[-1][2] == "afterany:" + ":".join(first["gpu_job_ids"])
     assert "--partition=p1" in Path(io.rows[-1][1]).read_text()
     assert "--gres" not in Path(io.rows[-1][1]).read_text()
@@ -71,6 +84,7 @@ def test_parallel_phase_dependencies_and_complete_feedback(tmp_path, monkeypatch
         outcome = run_batch(root, submit=True, io=io, phase=phase)
         if phase < 3:
             assert outcome["status"] == "queued", outcome
+            assert len(outcome["gpu_job_ids"]) == 3
             assert io.rows[-1][2] == "afterany:" + ":".join(outcome["gpu_job_ids"])
             count = len(io.rows)
             assert run_batch(root, submit=True, io=io, phase=phase)["status"] == "stale_phase"
@@ -78,7 +92,7 @@ def test_parallel_phase_dependencies_and_complete_feedback(tmp_path, monkeypatch
         else:
             assert outcome["status"] == "completed", outcome
     assert len(calls) == 46
-    assert len(io.rows) == 16  # twelve GPU jobs and four short analysis jobs
+    assert len(io.rows) == 17  # thirteen GPU jobs and four short analysis jobs
     assert read(root / "workflow_state.json")["relax_mc_remote"]["completed_mc_waves"] == [0, 1, 2]
     assert run_batch(root, submit=True, io=io)["submitted"] is False
 
@@ -117,6 +131,7 @@ def test_sbatch_dependency_receipt(monkeypatch, tmp_path):
         return SimpleNamespace(stdout="234;cluster\n")
 
     monkeypatch.setattr(subprocess, "run", capture)
+    (tmp_path / "job.sh").write_bytes(b"#!/bin/bash\ntrue\n")
     assert SlurmIO().submit(tmp_path / "job.sh", dependency="afterany:1:2") == "234"
     assert calls[0][2] == "--dependency=afterany:1:2"
 
@@ -167,3 +182,137 @@ def test_missing_cpu_group_receipt_blocks_next_phase(tmp_path, monkeypatch):
     assert result["status"] == "failed"
     assert "phase_analysis_group_receipt_missing" in result["reason"]
     assert len(io.rows) == count
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_recover_initial_relax_to_all_mc_waves(tmp_path, monkeypatch, held):
+    import shutil
+    from phase_agent.tools.relax_mc_batch.files import write
+    from phase_agent.tools.relax_mc_batch.resume_relax import resume_relax
+    from phase_agent.tools.relax_mc_batch.upload_driver import prepare_work
+    from phase_agent.tools.remote.integrity import file_checksum
+
+    if held:
+        defaults = _helpers.default_layered_search_config
+
+        def small_wave_config():
+            config = defaults()
+            config["mlip"].setdefault("collapse_monitor", {})["initial_relax_threshold"] = 50
+            return config
+
+        monkeypatch.setattr(_helpers, "default_layered_search_config", small_wave_config)
+    manager, _, _, _, _, package_info = package(tmp_path, count=13 if held else 5)
+    directory = tmp_path / "original_input"
+    directory.mkdir()
+    shutil.copyfile(package_info["upload_archive"], directory / "inputs.zip")
+    source = prepare_work(directory)
+    execute, calls = fake_executor(monkeypatch)
+    io = FakeSlurm(source, execute, manager)
+    run_batch(source, submit=True, io=io)
+    state = read(source / "workflow_state.json")
+    state["relax_mc_remote"]["status"] = "paused"
+    if held:
+        state["relax_mc_remote"]["initial_submission_recovery"] = {
+            "status": "awaiting_relax_review"
+        }
+    retry = tmp_path / "retry"
+    for i, task in enumerate(state["tasks"]):
+        path = source / task["result_path"]
+        task["calculation_result_path"] = task["result_path"]
+        task["status"] = "completed"
+        raw = read(path)
+        geometry = path.parent / "initial_relaxed.vasp"
+        shutil.copyfile(path.parent / "final.vasp", geometry)
+        raw["outputs"].update(
+            optimizer_converged=True,
+            structure_path=str(geometry),
+            structure_checksum=file_checksum(geometry),
+        )
+        raw["result_path"] = str(geometry)
+        if held:
+            raw.update(
+                checks_passed=False,
+                result_disposition="excluded_extrapolation_failure",
+                relaxation_quality={"status": "rejected", "reason": "extrapolation_failure"},
+            )
+            raw["outputs"].update(
+                extrapolation_monitor=dict(
+                    feature_difference_threshold=50,
+                    final_feature_difference=300,
+                    extrapolation_failure=True,
+                    failures=[dict(trigger="final", threshold=50, score=300)],
+                ),
+                relaxation_observation=dict(
+                    identity_scheme="periodic_input_v1",
+                    monitor_complete=True,
+                    structure_id="hash",
+                    extrapolation_failure=True,
+                ),
+            )
+        write(path, raw)
+        marker = path.with_name("task.finished.json")
+        write(marker, {**read(marker), "result_checksum": file_checksum(path)})
+        if held:
+            task["status"] = "pending"
+            task.pop("calculation_result_path")
+            slot = Path(task["input_path"]).parent
+            target = (retry / "inputs" / slot.parent.name / slot.name) if i == 0 else source / slot
+            target.mkdir(parents=True, exist_ok=True)
+            for name in ("result.json", "task.finished.json", "initial_relaxed.vasp"):
+                if (path.parent / name).resolve() != (target / name).resolve():
+                    shutil.copyfile(path.parent / name, target / name)
+            (target / "initial_relax_traj.json").write_text("[{}]")
+        elif i == 0:
+            task["status"] = "failed"
+            shutil.copytree(path.parent, retry / "results" / path.parent.name)
+    write(source / "workflow_state.json", state)
+    args = dict(
+        source=source,
+        retry=retry,
+        bundle_id=read(source / "batch.json")["bundle_id"],
+        archive_sha256=file_checksum(directory / "inputs.zip"),
+    )
+    if held:
+        args["threshold"] = 500
+    preview = resume_relax(**args)
+    assert preview["relax_count"] == (13 if held else 5)
+    dest = tmp_path / "continued_input"
+    io.root = dest / "work"
+    args.update(destination=dest, expected_digest=preview["result_digest"], io=io)
+    before = len(calls)
+    if held:
+        from contextlib import nullcontext
+        from phase_agent.tools.remote import run_mlip_batch as workers
+
+        def local_batch(path, *, inprocess, archive_results):
+            assert not archive_results
+            saved = rebase(read(io.root / "workflow_state.json"), io.root)
+            batch = next(
+                b for b in saved["slurm_batches"] if Path(b["upload_directory"]) == path.parent
+            )
+            worker = read(path.parent / read(path)[0]["input_path"])
+            assert worker["worker_job"]["parameters"]["feature_difference_threshold"] == 500
+            execute(batch, saved, manager)
+            return []
+
+        monkeypatch.setenv("SLURM_JOB_ID", "123")
+        monkeypatch.setenv("SLURM_JOB_PARTITION", "v100m3")
+        monkeypatch.setenv("SLURM_MEM_PER_NODE", "30720")
+        monkeypatch.setattr(workers, "_run_mlip_batch", local_batch)
+        monkeypatch.setattr(workers, "_reuse_calculators", nullcontext)
+        args.update(io=None, allocated=True)
+        outcome = resume_relax(**args)
+        assert outcome["status"] == "completed", outcome
+        assert read(io.root / "result_summary.json")["completed_mc_waves"] == [0, 1, 2], outcome
+        assert len(calls) > before and all(c[0] == "deep_search" for c in calls[before:])
+        assert read(source / "workflow_state.json") == state
+        return
+    assert resume_relax(**args)["status"] == "queued"
+    with pytest.raises(FileExistsError):
+        resume_relax(**args)
+    for phase in (1, 2, 3):
+        outcome = run_batch(io.root, submit=True, io=io, phase=phase)
+    assert outcome["status"] == "completed", outcome
+    assert len(calls) > before and all(c[0] == "deep_search" for c in calls[before:])
+    assert (tmp_path / "continued_output" / "results.zip").is_file()
+    assert read(source / "workflow_state.json") == state

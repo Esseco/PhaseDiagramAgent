@@ -80,6 +80,7 @@ def test_readonly_views_preserve_files_and_skip_runtime(tmp_path, monkeypatch):
         "phase_memory",
         "phase_pending",
         "phase_recovery_diagnostic",
+        "phase_relax_mc_trials",
         "phase_dft_recalculation_review",
         "phase_list_projects",
         "phase_select_project",

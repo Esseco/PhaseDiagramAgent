@@ -120,11 +120,20 @@ def evidence_snapshot(payload):
     }
 
 
-# Only role-specific protocols are omitted. Measured pools, limitations, unknown
-# fields and cross-stage risks remain shared; no row/character budget truncates them.
+# Keep shared candidate metrics, constraints and risks. Send entire supporting
+# tables to their owner, without sampling rows or creating a second fact version.
 ROLE_PROTOCOLS = {
     "exploration": {"generation_region_contract", "branch_pool_review_contract"},
     "reliability": {"dft_selection_policy.reference_framework"},
+}
+ROLE_DETAILS = {
+    "exploration": {
+        "available_branches",
+        "branch_candidates",
+        "branch_pool_facts.existing_branches",
+        "recent_generation_allocations",
+    },
+    "reliability": {"dft_candidate_costs", "dft_dataset_records", "training_excluded_data_ids"},
 }
 
 
@@ -200,15 +209,25 @@ def role_context(snapshot, role):
                     section_name + ".memory_context." + canonical
                 )
                 del section[alias]
-    other_protocols = (
-        set().union(*(fields for owner, fields in ROLE_PROTOCOLS.items() if owner != role))
-        if role in ROLE_PROTOCOLS
-        else set()
-    )
-    for section_name, section in (("state", state), ("decision_context", context)):
-        for field in sorted(other_protocols):
+    sections = [("state", state), ("decision_context", context)]
+    if isinstance(nested, dict) and nested:
+        sections.append(("state.decision_context", nested))
+    other = {"exploration": "reliability", "reliability": "exploration"}.get(role)
+    other_protocols = ROLE_PROTOCOLS.get(other, set())
+    if other:
+        # Reserve program suggestions for Strategic. Both specialists see the measurements.
+        other_protocols = other_protocols | {
+            "post_dft_assessment.post_dft_decision_signals.recommended_route_hint"
+        }
+    other_details = ROLE_DETAILS.get(other, set())
+    detail_counts = {}
+    for section_name, section in sections:
+        for field in sorted(other_protocols | other_details):
             container = section
             parts = field.split(".")
+            # Differing sources survived deduplication. Keep both for review.
+            if sum(parts[0] in source for _, source in sections) > 1:
+                continue
             for part in parts[:-1]:
                 child = container.get(part) if isinstance(container, dict) else None
                 if isinstance(child, dict):
@@ -216,7 +235,18 @@ def role_context(snapshot, role):
                     container[part] = child
                 container = child
             if isinstance(container, dict) and parts[-1] in container:
-                omitted.append(section_name + "." + field)
+                path = section_name + "." + field
+                if field in other_details:
+                    rows = container[parts[-1]]
+                    if not isinstance(rows, list):
+                        continue
+                    if field == "branch_pool_facts.existing_branches" and not container.get(
+                        "coverage_and_marginal_matrix"
+                    ):
+                        continue
+                    detail_counts[path] = len(rows)
+                else:
+                    omitted.append(path)
                 del container[parts[-1]]
     omitted_operations = []
     if role in ROLE_PROTOCOLS:
@@ -246,10 +276,16 @@ def role_context(snapshot, role):
 
     focus_topics = {"mc", "convergence"} if role == "exploration" else {"dft", "model"}
     focus = set().union(*(TOPICS[topic] for topic in focus_topics))
+    if role == "exploration":
+        focus.update({"coverage_gaps", "recent_generation_allocations", "branch_ledger_facts"})
+    elif role == "reliability":
+        focus.update(
+            {"reliability_extrapolation_rounds", "dft_dataset_records", "dft_failure_guard"}
+        )
     projected["context_projection"] = {
         "role_evidence_fields": [
             section_name + "." + key
-            for section_name, section in (("state", state), ("decision_context", context))
+            for section_name, section in sections
             for key in sorted(section.keys() & focus)
         ]
         if role in ROLE_PROTOCOLS
@@ -261,6 +297,15 @@ def role_context(snapshot, role):
         "omitted_operation_contracts": sorted(set(omitted_operations)),
         "rule": "Identity, constraints, budgets, approvals, shared reviewed memory and scientific evidence remain authoritative. Only listed duplicate values, other-role protocols and unavailable specialist operation contracts are omitted. Missing evidence is unknown, never success or permission.",
     }
+    if other:
+        projected["context_projection"].update(
+            omitted_detail_counts=detail_counts,
+            rule=(
+                "Shared facts, constraints and risk signals use the same snapshot. Listed detail "
+                "tables are available to the other specialist and Strategic. Counts refer to rows, "
+                "not completed work. Missing evidence is unknown. Give independent advice."
+            ),
+        )
     from phase_agent.tools.dispatch.scientific_operations import operation_readiness
 
     if role in {"exploration", "reliability"} and isinstance(

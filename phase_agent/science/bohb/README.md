@@ -12,7 +12,7 @@
 保留随机探索与 Agent 区域约束。缺失 σ、Ehull 或凸包参考均记录为 unknown，不填成零。
 选中 Branch 从最低能 Relax 构型开始 MC。这里不训练 Branch 最低能预测器。
 
-MC fidelity 指实际 MC proposal 步数上限。根据 `Process_AL_MC` 源码，`max_steps`
+MC fidelity 指实际 MC proposal 步数上限。根据 `mlip_kit.layered_mc` 源码，`max_steps`
 就是实际步数上限，`patience` 才是可选的无改善提前停止窗口。完成状态按 Relax 正常
 返回和有效 pool 判断，不把 MC 搜索误当作几何或能量“收敛”测试。
 

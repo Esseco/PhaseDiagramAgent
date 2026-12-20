@@ -49,8 +49,9 @@ def approval_reply(proposal, state, *, state_path=None, config=None):
         (proposal.get("raw_action") or {}).get("tool") or proposal.get("recommended_action")
     ) == "select_dft_candidates":
         result += card["scope"] + "。"
+    team = card["team_review"]
     reason = proposal.get("reason") or (proposal.get("raw_action") or {}).get("reason")
-    if reason and reason != purpose:
+    if reason and reason != purpose and "决策取舍" not in team:
         result += str(reason).rstrip("。") + "。"
     scope_lines = []
     if tool == "generate_branches" and params.get("sampling_mode") != "region_adaptive":
@@ -254,7 +255,8 @@ def approval_reply(proposal, state, *, state_path=None, config=None):
             "本次：" + purpose,
             *revisions,
             "结果：" + result,
-            *(["建议依据：" + str(rationale)[:160]] if rationale else []),
+            *(label + "：" + value for label, value in team.items()),
+            *(["建议依据：" + str(rationale)[:160]] if rationale and "决策取舍" not in team else []),
             *[line for line in scope_lines if line],
             "预算：" + budget,
             *evidence_lines,

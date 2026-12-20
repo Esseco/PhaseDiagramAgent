@@ -21,7 +21,8 @@ def make_case(tmp_path, monkeypatch):
     (model / "weight").write_bytes(b"weights")
     monkeypatch.setitem(sys.modules, "maml", SimpleNamespace(__file__=str(module / "__init__.py")))
     digest = hashlib.sha256(b"weight\0weights").hexdigest()
-    from Process_MLIP.direct_sampling import features, workflow
+    from phase_agent.science.mlip import direct_sampling as workflow
+    from phase_agent.science.mlip import m3gnet_features as features
 
     monkeypatch.setattr(
         features, "M3GNetEmbedding", lambda path: SimpleNamespace(metadata={"model_sha256": digest})
@@ -30,6 +31,8 @@ def make_case(tmp_path, monkeypatch):
     def extract(paths, encoder, cache, *, progress=None):
         with h5py.File(cache, "w") as h:
             h.attrs["sources"] = json.dumps([str(x) for x in paths])
+            h["features"] = [[i, i * i] for i in range(len(paths))]
+            h["indices"] = [[i, 0] for i in range(len(paths))]
 
     def run(cache, out, target, reference_count=0):
         with h5py.File(cache, "r") as h:
@@ -96,7 +99,12 @@ def make_case(tmp_path, monkeypatch):
 
 def test_direct_uses_exact_failure_frames_and_dft_reference(tmp_path, monkeypatch):
     state, context, action, frame = make_case(tmp_path, monkeypatch)
+    state["upload_layout"] = {"model_rounds": {"m": 1}}
     result = prepare_direct_sampling(action=action, context=context)
+    step = tmp_path / "epoch0" / "phase_diagram" / "0_direct-1"
+    assert (step / "selection_pca.png").is_file()
+    assert "selection_pca.png" in (tmp_path / "epoch0" / "README.md").read_text(encoding="utf8")
+    assert "EXTRAP-t-0" in (step / "selection_pca.csv").read_text(encoding="utf8")
     assert result["status"] == "completed" and not result["submitted"]
     assert (
         result["direct_sampling"]["reference_count"] == 1
@@ -484,26 +492,30 @@ def test_synthetic_perturbation_pipeline_reaches_shared_training_scope(tmp_path,
     direct_action['parameters']['round_evidence_digest'] = round_digest
     from phase_agent.tools.workflows.initial_tool_proposal import select_initial_proposal
     monkeypatch.setattr(extrapolation_round, 'required_direct_round', lambda current: {'scope_id':'epoch_refresh','evidence_digest':round_digest})
-    planned = select_initial_proposal(current=recovered, mode='interactive', config={'agent':{'allowed_tools':['prepare_local_batch_files']}},
+    blocked = select_initial_proposal(current=recovered, mode='interactive', config={'agent':{'allowed_tools':['prepare_local_batch_files']}},
         context={'manager':manager}, decision_state={}, registry={'prepare_local_batch_files':{'handler':lambda **kw:None}},
-        agent_client=lambda payload:None, invocation_id='direct', propose=lambda *a, **k:direct_action,
+        agent_client=lambda payload:None, invocation_id='direct', propose=lambda *a, **k:pytest.fail("disabled legacy route must not ask for a new action"),
         revise=None, prepare_debug=None, is_verified_second=None, mc_block=None, model_failed=None,
         record_id_factory=lambda *a:'next')
-    assert planned['_proposal_selected'] and planned['current']['perturbation_recovery_batch']['status'] == 'results_received'
+    assert blocked["status"] == "not_configured" and not blocked["submitted"]
+    assert "new_recovery_requires_parent_first_perturbation" in blocked["reason"]
+    assert blocked["state"]["perturbation_recovery_batch"]["status"] == "results_received"
+    # Historical approval evidence is still readable. Exercise the original frozen
+    # action separately from new proposal generation, including its target checks.
     from phase_agent.tools.workflows.run_tool_step import _approval_graph_node
-    frame = {'current':planned['current'], 'proposal':planned['proposal'], 'mode':'interactive', 'human_feedback':None,
+    frame = {'current':recovered, 'proposal':{'raw_action': direct_action}, 'mode':'interactive', 'human_feedback':None,
              'replay_record':None, 'stored':None, 'record_id':'next', 'pending_key':'pending', 'invocation_id':'direct',
              'context':{}, 'config':{}}
     approved = _approval_graph_node(frame)
     assert approved['policy']['execute'] is True and approved['policy']['authorization_source'] == 'approved_extrapolation_recovery'
-    recorded_params = planned['current']['action_records'][0]['final_action']['parameters']
+    recorded_params = recovered['action_records'][0]['final_action']['parameters']
     recorded_params['direct_target'] = 100
     with pytest.raises(ValueError, match='direct_insufficient_verified_candidates_for_approved_target'):
         prepare_direct_sampling(action=direct_action,
-            context={'event_state':planned['current'],'effective_config':config,'manager':manager})
+            context={'event_state':recovered,'effective_config':config,'manager':manager})
     recorded_params.pop('direct_target')
     sampled = prepare_direct_sampling(action=direct_action,
-        context={'event_state':planned['current'],'effective_config':config,'manager':manager})
+        context={'event_state':recovered,'effective_config':config,'manager':manager})
     assert sampled['direct_sampling']['reference_count'] == 1
     fixed, _ = quarantine_refresh(sampled['state'], 'epoch_refresh')
     assert fixed['phase_diagrams']['mlip'] == old
@@ -598,6 +610,9 @@ def _prepare_synthetic_recovery_training(state, task_id, structure_path, tmp_pat
         historic['task_id'] = 'historic-' + str(index)
         historic['structure_id'] = 'history-' + str(index)
         historic['branch_id'] = 'history-branch-' + str(index)
+        variant = structure.copy()
+        variant.apply_strain(0.001 * (index + 1))
+        historic['outputs']['structure'] = variant.as_dict()
         state['tasks'].append({'task_id':historic['task_id'], 'stage':'dft_single_point',
                                'status':'completed', 'model_version':'m'})
         record_dft_products(state, historic)

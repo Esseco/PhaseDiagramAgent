@@ -26,6 +26,7 @@ def training_input_eligible(state, action, execution):
     if not handoffs or not all(
         handoff.get("folder")
         and handoff.get("import_directory")
+        and handoff.get("package_fingerprint")
         and any(
             job.get("directory") == handoff["import_directory"]
             and (job.get("handoff") or {}).get("folder") == handoff["folder"]

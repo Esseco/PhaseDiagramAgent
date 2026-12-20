@@ -7,45 +7,48 @@ from phase_agent.persistence.models.mark_model_dependent_results_stale import (
 )
 
 
-def activate_validated_model(
-    state: dict, new_model: dict, validation: dict, *, approval_reason=None, copy_state: bool = True
-) -> dict:
-    if validation.get("status") != "completed" or validation.get("passed") is not True:
-        return {
-            "status": "rejected",
-            "state": state,
-            "reason": "new_model_not_validated",
-        }
+def model_activation_error(state, new_model, validation):
+    """Use the same non-mutating checks before approval and at activation."""
     from phase_agent.policies.workflow_policy import active_tasks
 
+    if validation.get("status") != "completed" or validation.get("passed") is not True:
+        return "new_model_not_validated"
     if active_tasks(state):
-        return {
-            "status": "rejected",
-            "state": state,
-            "reason": "model_switch_waits_for_inflight_tasks",
-        }
+        return "model_switch_waits_for_inflight_tasks"
     evidence_status = validation.get("evidence_status")
     if (
         evidence_status == "independently_validated"
         and validation.get("independent_test_completed") is not True
     ):
-        return {"status": "rejected", "state": state, "reason": "independent_evidence_inconsistent"}
+        return "independent_evidence_inconsistent"
     if evidence_status == "research_candidate" and (
         validation.get("independent_test_completed") is not False
         or validation.get("evaluation_type")
-        not in {"grouped_cross_validation_review", "training_artifact_integrity"}
-    ):
-        return {"status": "rejected", "state": state, "reason": "research_evidence_inconsistent"}
-    if evidence_status not in {None, "research_candidate", "independently_validated"}:
-        return {"status": "rejected", "state": state, "reason": "candidate_evidence_not_eligible"}
-    old = state.get("active_model_version")
-    new = new_model.get("version")
-    if not new:
-        return {
-            "status": "rejected",
-            "state": state,
-            "reason": "new_model_version_missing",
+        not in {
+            "grouped_cross_validation_review",
+            "training_artifact_integrity",
+            "heldout_test_review",
         }
+        or (
+            validation.get("evaluation_type") == "heldout_test_review"
+            and validation.get("heldout_test_completed") is not True
+        )
+    ):
+        return "research_evidence_inconsistent"
+    if evidence_status not in {None, "research_candidate", "independently_validated"}:
+        return "candidate_evidence_not_eligible"
+    if not new_model.get("version"):
+        return "new_model_version_missing"
+    return None
+
+
+def activate_validated_model(
+    state: dict, new_model: dict, validation: dict, *, approval_reason=None, copy_state: bool = True
+) -> dict:
+    if error := model_activation_error(state, new_model, validation):
+        return {"status": "rejected", "state": state, "reason": error}
+    old = state.get("active_model_version")
+    new = new_model["version"]
     if not isinstance(approval_reason, str) or not approval_reason.strip():
         return {
             "status": "awaiting_user_approval",
@@ -56,6 +59,17 @@ def activate_validated_model(
         state, old_model_version=old, new_model_version=new, copy_state=copy_state
     )
     updated = refreshed["state"]
+    if not copy_state:
+        # Own just the branches written below. Task and structure history can be large.
+        for key in ("upload_layout", "extrapolation_recovery_cycle"):
+            if key in updated:
+                updated[key] = deepcopy(updated[key])
+        for key in ("model_registry", "candidate_models", "mlip_feedback_baselines"):
+            if key in updated:
+                updated[key] = dict(updated[key])
+        for key in ("model_activation_history", "model_update_epochs"):
+            if key in updated:
+                updated[key] = list(updated[key])
     from phase_agent.persistence.models.require_structure_refresh import (
         require_structure_refresh,
     )
@@ -74,10 +88,10 @@ def activate_validated_model(
         "approval_reason": approval_reason.strip(),
     }
     if old and old != new and old in registry:
-        registry[old]["status"] = "historical_active"
+        registry[old] = dict(registry[old], status="historical_active")
     candidate = (updated.get("candidate_models") or {}).get(new)
     if candidate is not None:
-        candidate["status"] = "activated"
+        updated["candidate_models"][new] = dict(candidate, status="activated")
     updated["active_model"] = deepcopy(new_model)
     updated.setdefault("model_activation_history", []).append(
         {

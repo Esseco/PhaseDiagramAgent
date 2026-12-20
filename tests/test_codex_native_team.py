@@ -1,5 +1,4 @@
 from copy import deepcopy
-from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
 
@@ -74,6 +73,24 @@ def test_team_requests_share_evidence_and_never_write_scientific_state(tmp_path)
         assert request["evidence_snapshot"]["snapshot_id"] == view["snapshot"]["snapshot_id"]
     assert control.state_path.read_bytes() == before
     assert team(control).read()["team_id"] == view["team_id"]
+
+
+def test_native_handoff_is_visible_before_draft_and_does_not_restart_the_first_role(tmp_path):
+    control, _ = make_control(tmp_path)
+    t = team(control)
+    view = t.start(question="review model risk", consult=["reliability"])
+    tid = view["team_id"]
+    first = {**advice(view, "reliability"), "options": [], "handoff_roles": ["exploration"]}
+    result = t.advise(tid, 1, first, compact=True)
+    assert result["remaining_roles"] == ["exploration"]
+    second = t.read(tid, request_role="exploration")["requests"]["exploration"]
+    assert second["evidence_snapshot"]["snapshot_id"] == first["snapshot_id"]
+    assert "expert_advice" not in second["evidence_snapshot"]["facts"]["decision_context"]
+    reply = {**advice(view), "options": [], "handoff_roles": ["reliability"]}
+    assert not t.advise(tid, 1, reply, compact=True)["remaining_roles"]
+    assert not t.advise(tid, 1, first, compact=True)["remaining_roles"]
+    assert not t.read(tid)["requests"]
+    assert control.state_path.read_text(encoding="utf-8") == "{}"
 
 
 def test_team_builds_context_once_per_locked_operation(tmp_path):
@@ -232,7 +249,9 @@ def test_bad_role_reference_tool_and_duplicate_are_rejected(tmp_path):
     with pytest.raises(ValueError, match="requested"):
         t.advise(view["team_id"], 1, advice(view, "reliability"))
     t.advise(view["team_id"], 1, advice(view))
-    assert t.advise(view["team_id"], 1, advice(view))["advice"] == [advice(view)]
+    assert t.advise(view["team_id"], 1, advice(view))["advice"] == [
+        {**advice(view), "query_requests": []}
+    ]
     changed = advice(view)
     changed["assessment"] = "different"
     with pytest.raises(ValueError, match="already"):
@@ -566,12 +585,15 @@ def test_concurrent_clients_cannot_create_two_active_discussions(tmp_path):
     assert sum("codex_team_active" in value for value in results) == 1
 
 
+@pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize(
     "invalid", [None, "reason", "version", "model", "job", "scope", "validation"]
 )
-def test_canonical_activation_receipt_settles_training_handoff(tmp_path, invalid):
+def test_canonical_activation_receipt_settles_training_handoff(tmp_path, invalid, indexed):
     import json
     from phase_agent.agents.simulation.agent import action_hash
+    from phase_agent.persistence.state.field_index import open_indexed_state
+    from phase_agent.tools.step_runner.file_protocol import write_json
 
     control, context = make_control(tmp_path)
     context["allowed_tools"] = ["update_mlip", "pause_search"]
@@ -640,7 +662,11 @@ def test_canonical_activation_receipt_settles_training_handoff(tmp_path, invalid
         state["remote_finetune_jobs"]["J"]["activated"] = False
     if invalid == "validation":
         state["model_activation_history"][0]["validation_data_version"] = "other"
-    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    if indexed:
+        write_json(control.state_path, state)
+    else:
+        control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    assert (open_indexed_state(control.state_path) is not None) == indexed
     if invalid is not None:
         assert t.read()["recorded_submission"] is None
         with pytest.raises(ValueError, match="codex_team_active"):
@@ -649,6 +675,8 @@ def test_canonical_activation_receipt_settles_training_handoff(tmp_path, invalid
         recorded = t.read()["recorded_submission"]
         assert recorded["status"] == "activated"
         assert recorded["record_id"] == "review:model_activation:J"
+        with pytest.raises(ValueError, match="interrupted_submission_has_records"):
+            t.feedback(view["team_id"], 1, "pause", "pause interrupted discussion")
         assert t.start(question="next decision", consult=[])["team_id"] != view["team_id"]
         assert t.read(view["team_id"])["status"] == "submitted"
 
@@ -901,3 +929,75 @@ def test_revision_uses_human_direction_and_requests_only_required_role(tmp_path)
     assert set(result["requests"]) == {"reliability"}
     assert "chosen the direction" in result["requests"]["reliability"]["instruction"]
     assert result["execution_approved"] is False
+
+
+def _activation_team(tmp_path, *, returned):
+    import json
+
+    control, context = make_control(tmp_path)
+    context["allowed_tools"] = ["update_mlip"]
+    control.chat_handler.workflow_kwargs = {"config_session": {
+        "status": "confirmed", "confirmed_snapshot": {"config_version": "c1", "config": {}},
+    }}
+    state = {
+        "active_model_version": "m1", "confirmed_config_version": "c1", "tasks": [],
+        "remote_finetune_jobs": {"J": {
+            "status": "results_received", "original_model_version": "m1",
+            "training_handoff": {
+                "candidate_model_version": "m2", "stage": "awaiting_activation_approval",
+                "direction_proposal": {"direction": "activate", "reason": "reviewed"},
+            },
+        }},
+        "candidate_models": {"m2": {
+            "old_model_version": "m1", "model": {"version": "m2"}, "status": "validated_candidate",
+            "validation": {"status": "completed", "passed": True},
+            "agent_review": {"choice": "activate", "reason": "reviewed"},
+        }},
+    }
+    if not returned:
+        del state["remote_finetune_jobs"]
+    control.state_path.write_text(json.dumps(state), encoding="utf-8")
+    before = control.state_path.read_bytes()
+    t = team(control)
+    view = t.start(question="Switch to m2", consult=["reliability"], human_directed=True)
+    register_opinions(t, view, ["reliability"])
+    action = {"tool": "update_mlip", "operation": "activate_mlip_candidate",
+              "parameters": {"action": "ACTIVATE_CANDIDATE_MODEL", "candidate_model_version": "m2"}}
+
+    return t, control, view, action, before
+
+
+def test_named_activation_reuses_the_training_review_without_new_approval(tmp_path, monkeypatch):
+    from phase_agent.tools.local import training_handoff
+
+    t, control, view, action, before = _activation_team(tmp_path, returned=True)
+
+    def draft():
+        return t.draft(view["team_id"], 1, action, rationale="same reviewed model", single_review=True)
+
+    with pytest.raises(ValueError, match="training_review_artifacts_changed"):
+        draft()
+    monkeypatch.setattr(training_handoff, "review_artifacts_match", lambda job: True)
+    expected = control.pending()["pending"][0]
+    result = draft()
+    assert result["status"] == "awaiting_approval" and not result["execution_approved"]
+    assert result["plan_id"] == expected["plan_id"] == "review:model_activation:J"
+    assert result["pending"]["pending"][0]["proposal_hash"] == expected["proposal_hash"]
+    assert control.state_path.read_bytes() == before
+    assert not any(row["kind"] == "human_accept" for row in t._load()["events"])
+
+
+def test_named_activation_without_a_pending_review_forwards_once_without_consent(tmp_path):
+    t, control, view, action, before = _activation_team(tmp_path, returned=False)
+    calls = []
+
+    def propose(action, **kwargs):
+        calls.append(action)
+        return {"reply": {"status": "awaiting_approval", "plan_id": "new-activation"}}
+
+    control.propose_codex = propose
+    result = t.draft(view["team_id"], 1, action, rationale="one candidate", single_review=True, compact=True)
+    assert result["status"] == "awaiting_approval" and result["plan_id"] == "new-activation"
+    assert len(calls) == 1 and calls[0]["parameters"] == action["parameters"]
+    assert not any(event["kind"] == "human_accept" for event in t._load()["events"])
+    assert control.state_path.read_bytes() == before

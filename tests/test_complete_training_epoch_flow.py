@@ -151,7 +151,7 @@ def test_training_return_through_refresh_approval_with_real_chat_and_runner(
             "command": [
                 "python",
                 "-m",
-                "phase_agent.tools.remote.run_slurm_array_task",
+                "phase_agent.tools.slurm.run_slurm_array_task",
                 "--executor",
                 "phase_agent.science.mlip.slurm_executor:execute_mlip_task",
             ]

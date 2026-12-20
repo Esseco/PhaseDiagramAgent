@@ -21,182 +21,24 @@ class TrainingState(TypedDict, total=False):
 def build_training_handoff_graph(checkpointer=None):
     from langgraph.graph import StateGraph, START, END
     from langgraph.types import interrupt
-    from phase_agent.tools.local.recover_remote_training import inspect_training_results
-    from phase_agent.tools.local.training_handoff import (
-        prepare_manifest_job,
-        validation_request,
-        prepare_validation_job,
-        recover_validation,
-        record_handoff,
-    )
+    from phase_agent.tools.local.training_handoff import prepare_training_handoff, record_handoff
 
     def traced(state, name, **updates):
         return {"node_trace": [*(state.get("node_trace") or [])[-63:], name], **updates}
 
     def collect(state):
-        current = deepcopy(state["business"])
-        job = current["remote_finetune_jobs"][state["job_key"]]
-        if job.get("activated"):
-            return traced(
-                state, "collect_training_results", business=current, inspection=None, route="done"
-            )
-        result = inspect_training_results(job)
-        if result is not None:
-            version = "remote-" + state["job_key"] + "-" + str(result.get("fingerprint", ""))[:12]
-            if current.get("active_model_version") == version:
-                job["activated"] = True
-                job["training_handoff"] = {
-                    "training_fingerprint": result.get("fingerprint"),
-                    "stage": "activated",
-                    "reason": "模型已激活，转入现有刷新与轮次收益评估流程。",
-                }
-                return traced(
-                    state,
-                    "collect_training_results",
-                    business=current,
-                    inspection=None,
-                    route="done",
-                )
-            job["returned_results"] = result
-            if result["status"] != "invalid_results":
-                job["status"] = "results_received"
+        current, handoff = prepare_training_handoff(
+            deepcopy(state["business"]), state["job_key"], state["config"]
+        )
         return traced(
             state,
             "collect_training_results",
             business=current,
-            inspection=result,
+            handoff=handoff or {},
+            inspection=None,
             request={},
-            handoff={},
-            route="inspect" if result else "done",
+            route="record" if handoff else "done",
         )
-
-    def check(state):
-        result = state["inspection"]
-        handoff = {"training_fingerprint": result.get("fingerprint"), "submitted": False}
-        status = result["status"]
-        if status == "invalid_results":
-            handoff.update(
-                stage="results_invalid", reason="训练回传待修正：" + "；".join(result["issues"])
-            )
-        return traced(
-            state,
-            "check_training_manifest",
-            handoff=handoff,
-            route={"metadata_required": "manifest", "validation_required": "prerequisites"}.get(
-                status, "record"
-            ),
-        )
-
-    def guarded(state, name, callback):
-        try:
-            return traced(state, name, **callback())
-        except (OSError, ValueError, TypeError, KeyError, StopIteration) as error:
-            return traced(
-                state,
-                name,
-                handoff={
-                    **state["handoff"],
-                    "stage": "handoff_error",
-                    "reason": "训练交接待修正：" + str(error),
-                },
-                route="record",
-            )
-
-    def metadata(state):
-        return guarded(
-            state,
-            "prepare_manifest_job",
-            lambda: {
-                "handoff": prepare_manifest_job(
-                    state["business"]["remote_finetune_jobs"][state["job_key"]],
-                    state["config"],
-                    deepcopy(state["handoff"]),
-                ),
-                "route": "record",
-            },
-        )
-
-    def prerequisites(state):
-        def run():
-            request = validation_request(
-                state["business"],
-                state["job_key"],
-                state["business"]["remote_finetune_jobs"][state["job_key"]],
-                state["config"],
-                state["inspection"],
-            )
-            handoff = deepcopy(state["handoff"])
-            if request.get("missing"):
-                from phase_agent.tools.local.training_cv_review import prepare_cv_review
-
-                review, message = prepare_cv_review(
-                    state["business"],
-                    state["business"]["remote_finetune_jobs"][state["job_key"]],
-                    state["inspection"],
-                )
-                handoff.update(
-                    stage="validation_prerequisites_required",
-                    missing=request["missing"],
-                    cv_review=review,
-                    reason=message,
-                )
-                current = deepcopy(state["business"])
-                settings = state["config"].get("remote_training_validation") or {}
-                if settings.get("review_mode", "grouped_cv") == "grouped_cv":
-                    from phase_agent.tools.local.training_cv_review import register_cv_candidate
-
-                    register_cv_candidate(
-                        current,
-                        state["job_key"],
-                        current["remote_finetune_jobs"][state["job_key"]],
-                        state["inspection"],
-                        review,
-                        handoff,
-                    )
-                return {
-                    "business": current,
-                    "handoff": handoff,
-                    "request": request,
-                    "route": "record",
-                }
-            handoff.update(
-                request_id=request["plan"]["request_id"],
-                candidate_model_version=request["new"]["version"],
-            )
-            return {
-                "handoff": handoff,
-                "request": request,
-                "route": "recover" if Path(request["returned"]).is_file() else "prepare",
-            }
-
-        return guarded(state, "check_validation_prerequisites", run)
-
-    def prepare(state):
-        return guarded(
-            state,
-            "prepare_validation_job",
-            lambda: {
-                "handoff": prepare_validation_job(
-                    state["business"]["remote_finetune_jobs"][state["job_key"]],
-                    state["config"],
-                    state["request"],
-                    deepcopy(state["handoff"]),
-                ),
-                "route": "record",
-            },
-        )
-
-    def validate(state):
-        def run():
-            current, handoff = recover_validation(
-                deepcopy(state["business"]),
-                state["request"],
-                deepcopy(state["handoff"]),
-                job=state["business"]["remote_finetune_jobs"][state["job_key"]],
-            )
-            return {"business": current, "handoff": handoff, "route": "record"}
-
-        return guarded(state, "validate_and_register_candidate", run)
 
     def record(state):
         current = record_handoff(deepcopy(state["business"]), state["job_key"], state["handoff"])
@@ -233,11 +75,6 @@ def build_training_handoff_graph(checkpointer=None):
     graph = StateGraph(TrainingState)
     nodes = {
         "collect_training_results": collect,
-        "check_training_manifest": check,
-        "prepare_manifest_job": metadata,
-        "check_validation_prerequisites": prerequisites,
-        "prepare_validation_job": prepare,
-        "validate_and_register_candidate": validate,
         "persist_training_transition": record,
         "wait_for_manifest_return": waiting("manifest_return"),
         "wait_for_validation_return": waiting("validation_return"),
@@ -250,32 +87,8 @@ def build_training_handoff_graph(checkpointer=None):
     graph.add_conditional_edges(
         "collect_training_results",
         lambda s: s["route"],
-        {"done": END, "inspect": "check_training_manifest"},
+        {"done": END, "record": "persist_training_transition"},
     )
-    graph.add_conditional_edges(
-        "check_training_manifest",
-        lambda s: s["route"],
-        {
-            "manifest": "prepare_manifest_job",
-            "prerequisites": "check_validation_prerequisites",
-            "record": "persist_training_transition",
-        },
-    )
-    graph.add_conditional_edges(
-        "check_validation_prerequisites",
-        lambda s: s["route"],
-        {
-            "record": "persist_training_transition",
-            "prepare": "prepare_validation_job",
-            "recover": "validate_and_register_candidate",
-        },
-    )
-    for name in (
-        "prepare_manifest_job",
-        "prepare_validation_job",
-        "validate_and_register_candidate",
-    ):
-        graph.add_edge(name, "persist_training_transition")
     graph.add_conditional_edges(
         "persist_training_transition",
         lambda s: s["route"],
@@ -310,8 +123,8 @@ def _run_job(graph, current, config, key, thread):
     ):
         return {"business": current, "inspection": None}
     fresh = {
-        "business": deepcopy(current),
-        "config": deepcopy(config),
+        "business": current,
+        "config": config,
         "job_key": key,
         "node_trace": [],
     }
@@ -352,9 +165,7 @@ _TRAINING_DETACHED_KEYS = frozenset(
 
 def run_training_handoffs(state, config, *, state_path=None, graph=None, _owned=False):
     from phase_agent.tools.local.recover_remote_training import INACTIVE
-    from filelock import FileLock
-    from phase_agent.persistence.compact_checkpoints import CompactSqliteSaver as SqliteSaver
-    from langgraph.checkpoint.memory import InMemorySaver
+    from phase_agent.tools.local.training_handoff import prepare_training_handoff, record_handoff
 
     current = state if _owned else deepcopy(state)
     waits = []
@@ -371,42 +182,50 @@ def run_training_handoffs(state, config, *, state_path=None, graph=None, _owned=
     slim_current = {
         key: value for key, value in current.items() if key not in _TRAINING_DETACHED_KEYS
     }
+    # Activation checks must still see in-flight work when large task histories are detached.
+    from phase_agent.policies.workflow_policy import active_tasks
 
-    def run(saver):
-        nonlocal slim_current
-        from copy import copy
+    if "tasks" in detached:
+        slim_current["tasks"] = active_tasks(current)
 
-        execution_graph = copy(graph) if graph is not None else build_training_handoff_graph(saver)
-        execution_graph.checkpointer = saver
+    def run(execution_graph=None):
+        business = slim_current
         for key in keys:
-            identity = json.dumps(
-                {
-                    "state_path": str(Path(state_path).resolve()) if state_path else "ephemeral",
-                    "job_key": key,
-                    "directory": slim_current["remote_finetune_jobs"][key]["directory"],
-                },
-                sort_keys=True,
-            )
-            saved = _run_job(
-                execution_graph,
-                slim_current,
-                config,
-                key,
-                hashlib.sha256(identity.encode()).hexdigest(),
-            )
-            slim_current = saved["business"]
-            if saved.get("inspection") is not None:
-                handoff = slim_current["remote_finetune_jobs"][key].get("training_handoff")
-                if handoff and handoff["stage"] not in {
-                    "candidate_rejected",
-                    "validation_rejected",
-                    "activated",
-                }:
-                    waits.append(handoff)
-        return {**detached, **slim_current}, waits
+            if execution_graph is None:
+                business, handoff = prepare_training_handoff(business, key, config)
+                if handoff:
+                    record_handoff(business, key, handoff)
+            else:
+                identity = json.dumps(
+                    {
+                        "state_path": str(Path(state_path).resolve()),
+                        "job_key": key,
+                        "directory": business["remote_finetune_jobs"][key]["directory"],
+                    },
+                    sort_keys=True,
+                )
+                saved = _run_job(
+                    execution_graph,
+                    business,
+                    config,
+                    key,
+                    hashlib.sha256(identity.encode()).hexdigest(),
+                )
+                business, handoff = saved["business"], saved.get("handoff")
+            if handoff and handoff["stage"] not in {
+                "candidate_rejected",
+                "validation_rejected",
+                "activated",
+            }:
+                waits.append(business["remote_finetune_jobs"][key]["training_handoff"])
+        return {**business, **detached}, waits
 
     if not state_path:
-        return run(InMemorySaver())
+        return run()
+    from copy import copy
+    from filelock import FileLock
+    from phase_agent.persistence.compact_checkpoints import CompactSqliteSaver as SqliteSaver
+
     path = Path(state_path).resolve().parent / "langgraph_training.sqlite"
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(path) + ".lock", timeout=10):
@@ -414,4 +233,8 @@ def run_training_handoffs(state, config, *, state_path=None, graph=None, _owned=
         # retaining the generic eight-entry window multiplied large business
         # frames across every historical training thread.
         with SqliteSaver.from_conn_string(str(path), history_keep=3, namespace_keep=4) as saver:
-            return run(saver)
+            execution_graph = (
+                copy(graph) if graph is not None else build_training_handoff_graph(saver)
+            )
+            execution_graph.checkpointer = saver
+            return run(execution_graph)

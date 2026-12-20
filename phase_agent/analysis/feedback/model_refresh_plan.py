@@ -12,10 +12,12 @@ def build_model_refresh_plan(candidates, *, old_version, new_version, seed=2026,
     if not old_version or not new_version or old_version == new_version:
         raise ValueError("refresh requires two distinct explicit model versions")
     unique = {}
+    history_aliases = {}
     for candidate in candidates:
         key = candidate.get("structure_sha256")
         if not key or not candidate.get("structure_id"):
             raise ValueError("refresh candidate requires structure ID and content hash")
+        history_aliases.setdefault(key, set()).update(candidate.get("history_replacement_ids") or [])
         row = dict(candidate)
         energy = row.get("ehull")
         if energy is not None:
@@ -50,6 +52,10 @@ def build_model_refresh_plan(candidates, *, old_version, new_version, seed=2026,
         ):
             unique[key] = row
     selected = list(unique.values())
+    for row in selected:
+        aliases = history_aliases.get(row["structure_sha256"])
+        if aliases:
+            row["history_replacement_ids"] = sorted(aliases)
     gaps = []
     selected.sort(key=lambda r: r["structure_sha256"])
     return {

@@ -10,7 +10,7 @@ from phase_agent.runtime.chat_review import review_pending
 from phase_agent.policies.file_approval import proposal_hash
 
 
-def test_review_releases_both_validation_snapshots_before_graph():
+def test_review_releases_validation_snapshot_before_graph():
     class State(dict):
         pass
 
@@ -24,7 +24,7 @@ def test_review_releases_both_validation_snapshots_before_graph():
 
     def invoke(*_args):
         gc.collect()
-        assert len(refs) == 2 and all(reference() is None for reference in refs)
+        assert len(refs) == 1 and all(reference() is None for reference in refs)
         return {"status": "completed"}
 
     handler = SimpleNamespace(
@@ -33,8 +33,8 @@ def test_review_releases_both_validation_snapshots_before_graph():
     with (
         patch("phase_agent.runtime.chat_review.read_json", side_effect=read),
         patch(
-            "phase_agent.runtime.chat_review.build_status_summary",
-            new=lambda *a, **k: {"summary_id": "v"},
+            "phase_agent.runtime.chat_review.approval_state_version",
+            new=lambda state: "v",
         ),
         patch(
             "phase_agent.evidence.project_authority.project_identity",

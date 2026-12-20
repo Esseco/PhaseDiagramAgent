@@ -18,6 +18,8 @@ from phase_agent.tools.relax_mc_batch.files import (
 from phase_agent.tools.relax_mc_batch.analysis import feedback, next_mc
 from phase_agent.tools.relax_mc_batch.run import (
     checkpoint,
+    check_submission_receipt,
+    submit_once,
     prepare_wave,
     publish,
     SchedulerQueryError,
@@ -46,18 +48,19 @@ def submit_phase(root, state, manager, manifest, io):
     batches = [b for b in state.get("slurm_batches", []) if not b.get("relax_mc_wave_done")]
     if not batches:
         raise RuntimeError("empty_GPU_phase; no dependent job submitted")
+    # Check the entire wave before dispatching even its first unsubmitted shard.
+    check_submission_receipt(control, "analysis")
+    check_submission_receipt(control.get("phase_groups") or {}, "phase_group")
+    for batch in batches:
+        check_submission_receipt(batch)
+    if control.get("batch_ids") and control["batch_ids"] != [b["batch_id"] for b in batches]:
+        raise RuntimeError("phase_batch_scope_changed")
+    if (control.get("job_id") or control.get("phase_groups")) and any(not b.get("job_id") for b in batches):
+        raise RuntimeError("submission_receipt_uncertain; phase dependencies already recorded")
     control["batch_ids"] = [b["batch_id"] for b in batches]
     checkpoint(root, state, manager)
     for batch in batches:
-        if batch.get("submission_state") == "submitting" and not batch.get("job_id"):
-            raise RuntimeError("submission_receipt_uncertain; inspect Slurm before retry")
-        if batch.get("job_id"):
-            continue
-        batch["submission_state"] = "submitting"
-        checkpoint(root, state, manager)
-        batch["job_id"] = io.submit(batch["script_path"])
-        batch["submission_state"] = "submitted"
-        checkpoint(root, state, manager)
+        submit_once(root, state, manager, io, batch, batch["script_path"])
     return submit_analysis(root, state, manager, manifest, io, batches)
 
 
@@ -65,8 +68,7 @@ def submit_analysis(root, state, manager, manifest, io, batches):
     """Use the original CPU phase controller after initial or approved retry jobs."""
     phase = state["relax_mc_remote"]["phase"]
     control = state["relax_mc_remote"]["phase_controllers"][str(phase)]
-    if control.get("submission_state") == "submitting" and not control.get("job_id"):
-        raise RuntimeError("analysis_receipt_uncertain; inspect Slurm before retry")
+    check_submission_receipt(control, "analysis")
     dependency_ids = [b["job_id"] for b in batches]
     if not control.get("job_id"):
         from phase_agent.tools.relax_mc_batch.phase_groups import prepare_groups
@@ -78,17 +80,9 @@ def submit_analysis(root, state, manager, manifest, io, batches):
                 control["phase_groups"] = grouped
                 checkpoint(root, state, manager)
         if grouped:
-            if grouped.get("submission_state") == "submitting" and not grouped.get("job_id"):
-                raise RuntimeError("phase_group_receipt_uncertain; inspect Slurm before retry")
-            if not grouped.get("job_id"):
-                grouped["submission_state"] = "submitting"
-                checkpoint(root, state, manager)
-                grouped["job_id"] = io.submit(
-                    grouped["script_path"], dependency="afterany:" + ":".join(dependency_ids)
-                )
-                grouped["submission_state"] = "submitted"
-                checkpoint(root, state, manager)
-            dependency_ids = [grouped["job_id"]]
+            check_submission_receipt(grouped, "phase_group")
+            dependency_ids = [submit_once(root, state, manager, io, grouped, grouped["script_path"],
+                                          dependency="afterany:" + ":".join(dependency_ids))]
         path = root / f"analyze_phase_{phase}.sh"
         command = (
             python_environment(root)
@@ -104,11 +98,7 @@ def submit_analysis(root, state, manager, manifest, io, batches):
             encoding="utf-8",
             newline="\n",
         )
-        control["submission_state"] = "submitting"
-        checkpoint(root, state, manager)
-        control["job_id"] = io.submit(path, dependency="afterany:" + ":".join(dependency_ids))
-        control["submission_state"] = "submitted"
-        checkpoint(root, state, manager)
+        submit_once(root, state, manager, io, control, path, dependency="afterany:" + ":".join(dependency_ids))
     return {
         "status": "queued",
         "phase": phase,

@@ -27,7 +27,9 @@ def candidate_extrapolation(candidate, state):
     for task in state.get("tasks") or []:
         if task.get("model_version") != model:
             continue
-        output = task.get("outputs") or {}
+        output = task.get("outputs")
+        if not isinstance(output, dict):
+            continue
         if output.get("structure_checksum") == digest:
             monitor = output.get("extrapolation_monitor") or {}
             review = task.get("extrapolation_review") or {}
@@ -39,6 +41,9 @@ def candidate_extrapolation(candidate, state):
                 flags.add("failed")
             score = monitor.get("final_feature_difference")
             threshold = monitor.get("feature_difference_threshold", 1.0)
+            parameters = task.get("parameters") or {}
+            is_refresh = bool(parameters.get("model_refresh_operation"))
+            frozen_threshold = parameters.get("feature_difference_threshold")
             if (
                 task.get("status") == "completed"
                 and monitor.get("extrapolation_failure") is False
@@ -46,10 +51,16 @@ def candidate_extrapolation(candidate, state):
                 and type(score) in (int, float)
                 and math.isfinite(score)
                 and type(threshold) in (int, float)
-                and threshold in (1.0, 3.0, 20.0, 50.0)
                 and (
-                    not (task.get("parameters") or {}).get("model_refresh_operation")
-                    or threshold in (1.0, 20.0)
+                    (not is_refresh and threshold in (1.0, 3.0, 20.0, 50.0))
+                    or (
+                        not is_refresh
+                        and threshold in (500.0, 1000.0)
+                        and frozen_threshold in (None, threshold)
+                        and output.get("mlip_name") == "MACE"
+                    )
+                    or (is_refresh and frozen_threshold not in (30.0, 500.0, 1000.0) and threshold in (1.0, 20.0))
+                    or (is_refresh and threshold == frozen_threshold and threshold in (30.0, 500.0, 1000.0))
                 )
                 and 0 <= score <= threshold
             ):
@@ -98,7 +109,9 @@ def known_failed_frames(state):
         model = task.get("model_version")
         if not model:
             continue
-        output = task.get("outputs") or {}
+        output = task.get("outputs")
+        if not isinstance(output, dict):
+            continue
         monitor = output.get("extrapolation_monitor") or {}
         if (
             monitor.get("extrapolation_failure") is True

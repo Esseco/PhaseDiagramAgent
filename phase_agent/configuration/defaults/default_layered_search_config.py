@@ -22,6 +22,13 @@ from phase_agent.configuration.defaults.default_supercomputer_config import (
 
 def default_layered_search_config(*, boundary=None, phase_references=None) -> dict:
     return {
+        "history_dft": {
+            "enabled": False, "startup_mode": "standard", "manifest": "", "system_id": "", "protocol_id": "",
+            "budget": 100, "seed": 2026, "initial_batch": "",
+            "limits": None,
+            "features": {"model_path": "", "family": "MACE-OMAT", "head": None,
+                         "elements": [], "num_layers": -1, "device": "cpu", "cache_dir": ""},
+        },
         "python_environments": {
             "local_python": "py1",
             "local_mlip": "py-mace",
@@ -82,8 +89,7 @@ def default_layered_search_config(*, boundary=None, phase_references=None) -> di
             "mc_parameters": {"save_relax_traj": False},
             "collapse_monitor": {
                 "backend": "mace_element_mean_l1_l2",
-                "initial_relax_threshold": 50.0,
-                "hull_refresh_threshold": 20.0,
+                "feature_difference_threshold": 1000.0,
             },
         },
         "mlip_finetune": default_mace_committee_config(),
@@ -171,6 +177,9 @@ def default_layered_search_config(*, boundary=None, phase_references=None) -> di
             "max_arity": 2,
             "e_above_hull_max": 0.0,
             "shared_repo_path": None,
+            "reference_manifest": None,
+            "protocol_id": None,
+            "dft_parameters": None,
         },
         "energy_conventions": {
             "oxygen_reference_unit": "eV/O2",

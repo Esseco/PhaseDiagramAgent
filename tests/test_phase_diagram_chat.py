@@ -145,16 +145,16 @@ def test_explicit_methods_plot_the_selected_saved_snapshot(tmp_path, method):
 
 
 def test_local_plotter_receives_phase_hulls_and_mev(tmp_path, monkeypatch):
-    import Process_Phasediagram
+    from mat_core.struct import phasediagram
     calls = []
-    original = Process_Phasediagram.plot_phase_diagram
+    original = phasediagram.plot_phase_diagram
 
     def record(x, energy, phases, stable, **kwargs):
         result = original(x, energy, phases, stable, **kwargs)
         calls.append((x, energy, phases, stable, kwargs, result))
         return result
 
-    monkeypatch.setattr(Process_Phasediagram, "plot_phase_diagram", record)
+    monkeypatch.setattr(phasediagram, "plot_phase_diagram", record)
     state = diagram()
     state["upload_layout"] = {"model_rounds": {"m1": 2}}
     before = deepcopy(state)

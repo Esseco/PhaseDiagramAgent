@@ -20,12 +20,12 @@ def test_size_and_mc_work_change_estimate():
         estimate_stage_cost("dft_single_point", atom_count=float("nan"))
 
 
-def test_confirmed_costs_propagate_and_running_relax_consumes_stage_capacity(tmp_path):
+def test_confirmed_costs_propagate_and_dft_relax_obeys_selection_limit(tmp_path):
     budgets = default_budget_rules()
     budgets["enforcement"] = "hard"
     budgets["stage_limits"]["dft_single_point"]["task_cost"] = 30
     config = default_dft_decision_config(budgets=budgets)
-    config["selection_policy"] = {"max_relax_fraction": 1.0}  # Isolate stage capacity, not selection policy.
+    config["selection_policy"] = {"max_relax_fraction": 1.0, "max_tasks_per_round": 2}
     assert config["action_costs"]["DFT_SINGLE_POINT"] == 30
     state = {"budget_reservations": {"running": {"status": "running", "stage": "dft_relax", "reserved_cost": 900}}}
     frame = tmp_path / "frame.vasp"
@@ -48,6 +48,28 @@ def test_confirmed_costs_propagate_and_running_relax_consumes_stage_capacity(tmp
                     "force_tolerance_ev_per_angstrom": 0.05,
                 }} for i in range(2)]
     result = validate_dft_agent_decisions(proposal, metrics, state, config=config, config_version="v", remaining_budget=3000)
-    assert len(result["accepted"]) == 1
-    assert result["reserved_cost"] == 900
-    assert "stage_task_limit" in result["rejected"][0]["details"]
+    # The DFT per-selection cap supersedes historical cumulative stage counts.
+    assert result["valid"] and len(result["accepted"]) == 2
+    assert result["reserved_cost"] == 1800
+    config["selection_policy"]["max_tasks_per_round"] = 1
+    blocked = validate_dft_agent_decisions(
+        proposal, metrics, state, config=config, config_version="v", remaining_budget=3000
+    )
+    assert not blocked["accepted"] and blocked["errors"] == ["dft_selection_task_limit"]
+    one = validate_dft_agent_decisions(
+        {"decisions": proposal["decisions"][:1]}, metrics, state,
+        config=config, config_version="v", remaining_budget=3000,
+    )
+    assert len(one["accepted"]) == 1 and one["reserved_cost"] == 900
+
+
+def test_running_reservation_still_consumes_non_dft_stage_capacity():
+    from phase_agent.tools.budget.check_budget import check_budget
+
+    limits = default_budget_rules()
+    limits["stage_limits"]["relax_and_feature"]["max_tasks"] = 2
+    state = {"budget_reservations": {"r": {"status": "running", "stage": "relax_and_feature"}}}
+    request = {"stage": "relax_and_feature", "tasks": 1, "relative_cost": 1}
+    assert check_budget(state, request, limits)["allowed"]
+    blocked = check_budget(state, {**request, "tasks": 2}, limits)
+    assert not blocked["allowed"] and "stage_task_limit" in blocked["reasons"]

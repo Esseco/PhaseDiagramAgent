@@ -25,7 +25,11 @@ def training_result_evidence(state):
             "status": "invalid_report",
         }
         try:
-            paths = [marker, directory / "kfold_metrics.csv", directory / "models.json"]
+            holdout = ((job.get("report") or {}).get("main_model") or {}).get(
+                "evaluation_type"
+            ) == "grouped_holdout"
+            metrics_file = "test_metrics.csv" if holdout else "kfold_metrics.csv"
+            paths = [marker, directory / metrics_file, directory / "models.json"]
             raw = []
             for path in paths:
                 if path.stat().st_size > 2_000_000:
@@ -38,13 +42,26 @@ def training_result_evidence(state):
                 raise ValueError("training completion not reported")
             if finished.get("original_model_version") != job.get("original_model_version"):
                 raise ValueError("source model version mismatch")
-            totals = [row for row in rows if row.get("fold") == "all_out_of_fold"]
+            totals = (
+                [row for row in rows if row.get("split") == "test"]
+                if holdout
+                else [row for row in rows if row.get("fold") == "all_out_of_fold"]
+            )
             if len(totals) != 1 or not isinstance(models, list):
-                raise ValueError("missing unique out-of-fold metrics or model manifest")
+                raise ValueError("missing unique evaluation metrics or model manifest")
             total = totals[0]
             count = int(total["structures"])
-            if count <= 0 or count != finished.get("out_of_fold_structures"):
-                raise ValueError("out-of-fold count mismatch")
+            if count <= 0 or count != finished.get(
+                "test_structures" if holdout else "out_of_fold_structures"
+            ):
+                raise ValueError("evaluation count mismatch")
+            if holdout and (
+                total.get("evaluation_type") != "grouped_holdout"
+                or total.get("model_id") != job["report"]["main_model"]["final_model"]
+                or finished.get("test_sha256")
+                != job["report"]["main_model"]["split_sha256"]["test"]
+            ):
+                raise ValueError("test set or main model mismatch")
             if len(models) != finished.get("committee_count"):
                 raise ValueError("committee manifest count mismatch")
             metrics = {
@@ -66,8 +83,15 @@ def training_result_evidence(state):
                 committee_count=len(models),
                 model_files_verified=False,
                 report_id="training-report:" + hashlib.sha256(b"".join(raw)).hexdigest()[:16],
-                limitation="Fold validation can select checkpoints; final full-data members and QBC need independent checks. No automatic activation.",
+                limitation=(
+                    "Only the main model was evaluated on the held-out test set. This does not certify QBC or authorize activation."
+                    if holdout
+                    else "Fold validation can select checkpoints; final full-data members and QBC need independent checks. No automatic activation."
+                ),
             )
+            if ((job.get("report") or {}).get("history_dft_scope") or {}).get("monitoring_only"):
+                report["evaluation_role"] = "historical_monitoring_only"
+                report["limitation"] = "Historical monitoring data are reused across rounds and are not independent convergence evidence or the reserved final test."
         except (OSError, ValueError, KeyError, TypeError) as error:
             report["error"] = str(error)
         reports.append(report)

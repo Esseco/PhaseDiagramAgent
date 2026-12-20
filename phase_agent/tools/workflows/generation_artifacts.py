@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+from phase_agent.configuration.session.resolve_workspace_paths import state_storage
 from phase_agent.tools.relax_mc_batch.files import write, read
 from phase_agent.tools.workflows.branch_review_view import readable_view, raw_record
 from phase_agent.policies.adaptive_branch_count import configured_selection_guards
@@ -10,10 +11,7 @@ from phase_agent.tools.workflows.compact_review import review_artifacts
 
 
 def artifact_path(state, task_key, params, directory=None):
-    config = state.get("confirmed_config") or {}
-    root = (state.get("workspace_layout") or {}).get("workspace_root") or (
-        config.get("storage") or (config.get("config") or {}).get("storage") or {}
-    ).get("workspace_root")
+    root = state_storage(state).get("workspace_root")
     if root:
         identity = (
             str(task_key or json.dumps(params, sort_keys=True))
@@ -151,7 +149,8 @@ def _relax_mc_scope_artifacts(state, action, params):
     if not generation_json.is_file():
         return {"scope_review_unavailable": True}
 
-    record = raw_record(read(generation_json))
+    if not isinstance(raw_record(read(generation_json)), dict):
+        return {"scope_review_unavailable": True}
     summary = generation.get("summary") or {}
     sampling = summary.get("sampling_report") or {}
     generated = {str(value) for value in generation.get("new_branch_ids") or []}

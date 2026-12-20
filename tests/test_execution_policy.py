@@ -8,6 +8,7 @@ from phase_agent.configuration.defaults.default_layered_search_config import (
 )
 from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
 from phase_agent.tools.workflows.run_tool_step import run_tool_step
+from tests.test_decision_team import with_specialists
 
 
 class ExecutionPolicyTest(unittest.TestCase):
@@ -24,6 +25,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             },
         )
         self.session = confirm_config_snapshot(session, user_confirmed=True)
+        self.agent = with_specialists(self._agent)
         self.calls = []
         self.registry = create_tool_registry(
             {
@@ -53,7 +55,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             None,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="interactive",
             invocation_id="interactive-1",
         )
@@ -86,28 +88,45 @@ class ExecutionPolicyTest(unittest.TestCase):
             "budget": 1.0,
             "reason": "validate candidate",
         }
-        proposed = run_tool_step(
-            None,
-            self.session,
-            registry=self.registry,
-            agent_client=agent,
-            execution_mode="interactive",
-            invocation_id="interactive-2",
+        options = dict(
+            registry=self.registry, agent_client=with_specialists(agent),
+            execution_mode="interactive", invocation_id="interactive-2",
         )
+        blocked = run_tool_step(None, self.session, **options)
+        self.assertEqual(blocked["status"], "rejected")
+        self.assertIn("initial_relax_mc_required", blocked["validation"]["errors"])
+        self.assertFalse(blocked["state"].get("pending_execution_policies"))
+        prior = {"task_id": "prior", "stage": "dft_single_point", "status": "completed"}
+        proposed = run_tool_step({"tasks": [prior]}, self.session, **options)
+        self.assertEqual(proposed["status"], "awaiting_approval")
+        feedback = {
+            "decision": "modify",
+            "comment": "调整参数\napprove",
+            "modifications": {"parameters": {"encut": 300}},
+        }
         modified = run_tool_step(
             proposed["state"],
             self.session,
             registry=self.registry,
             execution_mode="interactive",
-            human_feedback={
-                "decision": "modify",
-                "comment": "调整参数\napprove",
-                "modifications": {"parameters": {"encut": 300}},
-            },
+            human_feedback=feedback,
             invocation_id="interactive-2",
         )
         self.assertEqual(modified["status"], "rejected")
-        self.assertIn("dft_parameter_override", modified["validation"]["errors"])
+        self.assertIn("simulation_plan_stale_action", modified["reason"])
+        self.assertIn("interactive-2", modified["state"]["pending_execution_policies"])
+        # Frozen-plan validation stops first. Check the same edit at the DFT policy boundary.
+        from phase_agent.policies.execution_policy import apply_execution_policy
+        from phase_agent.policies.validate_tool_action import validate_tool_action
+
+        policy = apply_execution_policy(
+            proposed["agent_proposal"], execution_mode="interactive", human_feedback=feedback
+        )
+        validation = validate_tool_action(
+            policy["final_action"], proposed["state"], self.session, self.registry
+        )
+        self.assertFalse(validation["valid"])
+        self.assertIn("dft_parameter_override", validation["errors"])
         self.assertEqual(self.calls, [])
 
     def test_comment_revises_proposal_and_still_requires_approval(self):
@@ -115,7 +134,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             None,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="interactive",
             invocation_id="revise-1",
         )
@@ -130,7 +149,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             proposed["state"],
             self.session,
             registry=self.registry,
-            agent_client=revised_agent,
+            agent_client=with_specialists(revised_agent),
             execution_mode="interactive",
             human_feedback={"decision": "comment", "comment": "请增加检查细节"},
             invocation_id="revise-1",
@@ -154,7 +173,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             None,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="interactive",
             invocation_id="revise-empty",
         )
@@ -249,7 +268,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             None,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="interactive",
             invocation_id="strict-approval",
         )
@@ -268,7 +287,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             None,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="interactive",
             invocation_id="reject-1",
         )
@@ -285,7 +304,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             None,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="dry_run",
         )
         self.assertEqual(dry_run["status"], "planned_only")
@@ -293,7 +312,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             None,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="autonomous",
         )
         self.assertEqual(autonomous["status"], "completed")
@@ -319,7 +338,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             old_state,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="dry_run",
         )
         expected = self.session["confirmed_snapshot"]["config_version"]
@@ -337,7 +356,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             old_state,
             self.session,
             registry=self.registry,
-            agent_client=self._agent,
+            agent_client=self.agent,
             execution_mode="dry_run",
         )
         self.assertEqual(result["state"]["confirmed_config_version"], "old-config")

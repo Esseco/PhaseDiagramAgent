@@ -6,13 +6,14 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
 from phase_agent.tools.state.workflow_control import control_path, read_control
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
 
 
 def restore_relocation_metadata(state_path, *, backup_path, backup_sha256, expected_revision):
     state_path = Path(state_path).resolve()
-    root = state_path.parent.parent
+    root = workspace_root_from_state(state_path)
     backup = Path(backup_path).resolve()
     if not any(
         backup.is_relative_to(parent)

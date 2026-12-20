@@ -8,11 +8,8 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
 import time
 from urllib.request import Request, urlopen
-import webbrowser
 
 from phase_agent.runtime.local_service_tokens import local_service_tokens
 from phase_agent.runtime.project_registry import read_project_registry as read_project_registry
@@ -21,7 +18,7 @@ from phase_agent.runtime.project_registry import edit_project_registry
 
 from phase_agent.configuration.runtime.project_template import (
     CLEAN_PROJECT_SETTINGS,
-    DEFAULT_PROJECT_SETTINGS,
+    DEFAULT_PROJECT_SETTINGS as DEFAULT_PROJECT_SETTINGS,
     PROJECT_CONFIG_NAME,
 )
 
@@ -133,6 +130,12 @@ def validate_project_paths(path):
     session = _load_optional_json(
         _resolve(root, settings.get("config_session_path", "parameters/config_session.json"))
     )
+    if settings.get("source_runtime_config") and session.get("status") == "confirmed":
+        # The snapshot still names the original workspace. Check the live paths instead.
+        from phase_agent.runtime.isolated_run_paths import validate_run_paths
+
+        validate_run_paths(settings, root)
+        return
     for config in (
         session.get("config") or {},
         (session.get("confirmed_snapshot") or {}).get("config") or {},
@@ -171,6 +174,9 @@ def create_project(
     existing = [
         root / name
         for name in (
+            Path(CLEAN_PROJECT_SETTINGS["state_path"]).parent,
+            CLEAN_PROJECT_SETTINGS["new_runs_directory"],
+            CLEAN_PROJECT_SETTINGS["phase_diagram_directory"],
             "workflow_state",
             "agent_memory",
             "submissions",

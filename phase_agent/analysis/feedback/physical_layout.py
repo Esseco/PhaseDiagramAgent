@@ -39,7 +39,7 @@ def destination(root, source):
             return root / "history" / parts[0] / parts[1]
     if (
         len(parts) == 3
-        and parts[1] in {"phase_diagram", "dft_error"}
+        and parts[1] in {"phase_diagram", "dft_error", "thermodynamic_stability"}
         and parts[2] in {"versions", "_internal"}
     ):
         return root / "history" / Path(*parts)
@@ -55,6 +55,11 @@ def managed_alias(root, source):
     if not (source.is_junction() or source.is_symlink()):
         return False
     expected = destination(root, source)
+    if expected is None and source.is_relative_to(root):
+        parts = source.relative_to(root).parts
+        if (len(parts) == 3 and re.fullmatch(r"epoch[0-9]+", parts[0])
+                and parts[1] == "phase_diagram" and parts[2] != "latest"):
+            expected = Path(root) / "history" / Path(*parts)
     if expected is None or not expected.is_dir():
         return False
     if expected.is_junction() or expected.is_symlink():
@@ -101,7 +106,7 @@ def _alias(target, source):
         source.symlink_to(target, target_is_directory=True)
 
 
-def organize_physical_layout(root, *, dft_only=False):
+def organize_physical_layout(root, *, dft_only=False, review_sources=None):
     """Called under the existing Agent lock; no state/checkpoint rewrites or copies."""
     from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
 
@@ -109,6 +114,7 @@ def organize_physical_layout(root, *, dft_only=False):
     if root.is_symlink() or root.is_junction():
         raise ValueError("analysis_root_must_not_be_link")
     candidates = []
+    review_sources = set(review_sources or ())
     for child in sorted(root.iterdir()):
         if re.fullmatch(r"epoch\d+", child.name) and child.is_dir():
             if child.is_symlink() or child.is_junction():
@@ -120,6 +126,7 @@ def organize_physical_layout(root, *, dft_only=False):
             parents = [child / "dft" / "summary"]
             if not dft_only:
                 parents.append(child / "phase_diagram")
+                parents.append(child / "thermodynamic_stability")
             for parent in parents:
                 if parent.is_dir():
                     if parent.is_symlink() or parent.is_junction():
@@ -141,7 +148,14 @@ def organize_physical_layout(root, *, dft_only=False):
     )
     plans, aliases = [], []
     for source in candidates:
+        if review_sources and source not in review_sources:
+            continue
         target = destination(root, source)
+        parts = source.relative_to(root).parts if source.is_relative_to(root) else ()
+        if (source in review_sources and len(parts) == 3 and parts[1] == "phase_diagram"
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", parts[2])
+                and parts[2] not in {"latest", "versions"}):
+            target = root / "history" / Path(*parts)
         if target is None or (dft_only and not (source.exists() or source.is_symlink() or source.is_junction())):
             continue
         if source.is_symlink() or source.is_junction():
@@ -161,6 +175,10 @@ def organize_physical_layout(root, *, dft_only=False):
             raise FileExistsError("analysis_destination_conflict:" + str(target))
         layout = root if source.name == "dft_error" and source.parent.parent == root else None
         plans.append((source, target, _inventory(source, dft_layout_root=layout), layout))
+    if review_sources != set() and review_sources != (
+        {p[0] for p in plans} | {Path(a["source"]) for a in aliases}
+    ):
+        raise ValueError("unknown_review_sources")
     # Complete all preflight checks before the first rename.
     completed = []
     try:
@@ -181,6 +199,8 @@ def organize_physical_layout(root, *, dft_only=False):
             "compatibility_aliases": sorted(rows, key=lambda row: row["source"]),
         }
         report_name = "dft_layout.json" if dft_only else "physical_layout.json"
+        if review_sources:
+            report_name = "review_layout.json"
         report = analysis_metadata_directory(root) / report_name
         _publish_bytes(
             report, (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf8")

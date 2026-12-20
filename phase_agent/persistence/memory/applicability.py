@@ -21,6 +21,7 @@ def memory_scope(state):
         "project_id": state.get("project_id")
         or project.get("project_path")
         or project.get("project")
+        or (state.get("workspace_layout") or {}).get("workspace_root")
         or (config.get("storage") or {}).get("workspace_root"),
         "phase": state.get("decision_phase")
         or state.get("current_phase")

@@ -78,3 +78,41 @@ def test_runtime_inventory_resolves_dynamic_worker_and_rejects_missing(tmp_path)
     assert "phase_agent/unrelated.py" not in selected
     with pytest.raises(ValueError, match="required_runtime_module_missing"):
         runtime_python_inventory(sources, extra_roots=["phase_agent.missing"])
+
+
+def test_runtime_archive_uses_the_same_python_bytes_as_the_staged_files(tmp_path, monkeypatch):
+    import zipfile
+    from pathlib import Path
+
+    from phase_agent.tools.relax_mc_batch.runtime_inventory import ROOTS, copy_runtime
+    from phase_agent.tools.remote.transfer_bundle import create_bundle, input_files
+
+    source = tmp_path / "phase_agent"
+    root = tmp_path / "package"
+    expected = {}
+    for module in ROOTS:
+        name = module.replace(".", "/") + ".py"
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        expected["runtime/" + name] = f"# {module}\n".encode()
+        path.write_bytes(expected["runtime/" + name])
+    (source / "unused.py").write_bytes(b"# offline")
+    (source / "asset.json").write_bytes(b"{}")
+    payloads = copy_runtime(source, root / "runtime/phase_agent", {})
+    assert payloads == expected
+    assert all((root / name).read_bytes() == data for name, data in expected.items())
+
+    original = Path.open
+
+    def no_second_read(path, *args, **kwargs):
+        assert not (path.suffix == ".py" and path.is_relative_to(root))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_second_read)
+    archive = create_bundle(
+        root, input_files(root), root / "inputs.zip", kind="inputs", payloads=payloads
+    )
+    with zipfile.ZipFile(archive) as zipped:
+        assert zipped.read("runtime/phase_agent/asset.json") == b"{}"
+        assert "runtime/phase_agent/unused.py" not in zipped.namelist()
+        assert all(zipped.read(name) == data for name, data in expected.items())

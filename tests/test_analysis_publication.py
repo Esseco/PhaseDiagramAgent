@@ -44,12 +44,15 @@ def test_real_phase_pair_version_reuse_increment_and_failed_hd(tmp_path, monkeyp
     original = files(archive)
     from PIL import Image
 
-    for name in ("main.png", "hd_cross.png"):
+    for name in ("main.png", "hd_cross.png", "ehull.png"):
         with Image.open(archive / name) as image:
             assert image.format == "PNG" and min(image.size) > 500
     for name in ("voltage_curve.png", "voltage_curve.csv", "voltage_curve_status.json"):
         assert (archive / name).is_file()
         assert (tmp_path / "latest" / "phase_diagram" / name).is_file()
+    for folder in ("latest/phase_diagram", "epoch0/phase_diagram/0_update_phasediagram"):
+        assert (tmp_path / folder / "ehull.png").read_bytes() == original["ehull.png"]
+    assert "ehull.png" in load(archive / "manifest.json")["files"]
     first_time = (archive / "manifest.json").stat().st_mtime_ns
     publish_analysis_products(state, tmp_path)
     assert state["analysis_publications"]["phase_diagram"] == publication
@@ -231,6 +234,23 @@ def test_default_only_mlip_and_legacy_dft_is_explicit(tmp_path):
     assert Path(legacy["diagrams"]["dft"]["csv_path"]).is_file()
 
 
+def test_idle_turn_reuses_plots_and_restores_a_missing_latest_copy(tmp_path, monkeypatch):
+    from phase_agent.analysis.feedback import export_dft_products as products
+
+    state = phase_state()
+    products.ensure_output_catalog(state, tmp_path, changed=True)
+    latest = tmp_path / "latest" / "phase_diagram" / "main.png"
+    original = latest.read_bytes()
+    saved = state["analysis_publications"]["phase_diagram"]["version"]
+    with monkeypatch.context() as patch:
+        patch.setattr(products, "publish_output_catalog", lambda *_: pytest.fail("idle export"))
+        products.ensure_output_catalog(state, tmp_path)
+    latest.unlink()
+    products.ensure_output_catalog(state, tmp_path)
+    assert latest.read_bytes() == original
+    assert state["analysis_publications"]["phase_diagram"]["version"] == saved
+
+
 def test_existing_export_entry_updates_latest_and_catalog(tmp_path):
     from phase_agent.analysis.feedback.export_dft_products import export_dft_products
 
@@ -409,3 +429,30 @@ def test_failed_only_dataset_archives_old_latest_instead_of_showing_failed_frame
     assert len(archives) == 2
     assert all((path / "energy_parity.png").is_file() for path in archives)
     assert len(state["dft_dataset_records"]) == 1
+
+
+def test_ehull_points_keep_zero_and_use_mev_per_atom():
+    from phase_agent.analysis.phase.ehull_plot import plot_point
+
+    row = {"x_Na_per_O2": "0.5", "ehull_eV_per_atom": "0.025", "phase": "O3"}
+    assert plot_point(row) == (0.5, 25.0, "O3", False)
+    assert plot_point(dict(row, ehull_eV_per_atom="0", is_stable="True")) == (0.5, 0, "O3", True)
+    for value in ("", "nan", "inf", "-0.1"):
+        assert plot_point(dict(row, ehull_eV_per_atom=value)) is None
+
+
+def test_ehull_render_failure_does_not_block_phase_publication(tmp_path, monkeypatch):
+    from phase_agent.analysis.phase import ehull_plot
+
+    def fail(folder, *args):
+        (folder / "ehull.png").write_bytes(b"incomplete")
+        raise RuntimeError("injected failure")
+
+    monkeypatch.setattr(ehull_plot, "write_ehull_plot", fail)
+    state = phase_state()
+    publish_analysis_products(state, tmp_path)
+    publication = state["analysis_publications"]["phase_diagram"]
+    assert publication["status"] == "completed", publication
+    folder = Path(publication["directory"])
+    assert not (folder / "ehull.png").exists()
+    assert "Ehull unavailable" in (folder / "report.md").read_text("utf8")

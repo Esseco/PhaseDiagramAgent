@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import state_storage
+
 
 def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -31,7 +33,7 @@ def inspect_abandoned_perturbation(state, identity):
     params['confirmed'] = True
     key = hashlib.sha256(json.dumps({'approval': invocation, 'parameters': params},
                                    sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:20]
-    storage = (state.get('confirmed_config') or {}).get('storage') or {}
+    storage = state_storage(state)
     root = Path(storage.get('workspace_root') or '').resolve()
     upload = Path((storage.get('paths') or {}).get('upload_batches') or '')
     upload = (upload if upload.is_absolute() else root / upload).resolve()

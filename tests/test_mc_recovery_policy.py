@@ -4,7 +4,9 @@ from phase_agent.science.mlip.slurm_executor import create_mlip_task_preparer
 from phase_agent.tools.state.reconcile_task_results import mark_recovered_batches
 
 
-def test_main_mc_uses_relax_threshold_three(tmp_path, monkeypatch):
+def test_main_mc_uses_initial_relax_threshold_for_current_and_legacy_profiles(
+    tmp_path, monkeypatch
+):
     path = tmp_path / "full.vasp"
     path.write_text("test")
 
@@ -25,9 +27,24 @@ def test_main_mc_uses_relax_threshold_three(tmp_path, monkeypatch):
         "phase_agent.science.mc.project_occupation_history.history_seed",
         lambda *args, **kwargs: "seed",
     )
-    prep = create_mlip_task_preparer(Manager(), {}, {"mlip": {"model_path": "/m", "version": "v"}})
     task = {"stage": "deep_search", "structure_id": "s", "parameters": {}, "budget": 20}
-    assert prep(task)["worker_job"]["parameters"]["feature_difference_threshold"] == 3
+    for monitor, expected in (({}, 50.0), ({"initial_relax_threshold": 3.0}, 3.0)):
+        model = {"model_path": "/m", "version": "v", "collapse_monitor": monitor}
+        prep = create_mlip_task_preparer(Manager(), {}, {"mlip": model})
+        assert prep(task)["worker_job"]["parameters"]["feature_difference_threshold"] == expected
+
+    for path_name, monitor, expected in (
+        ("mace-mh-1.model", {}, 500.0),
+        ("mace-mh-1.model", {"feature_difference_threshold": 1000.0}, 1000.0),
+        ("mace-mh-1-ft.model", {"feature_difference_threshold": 1000.0}, 1000.0),
+        ("mace-mh-1.model", {"initial_relax_threshold": 50.0}, 50.0),
+        ("mace-mh-1-ft.model", {}, 50.0),
+    ):
+        model = {"model_path": "/models/" + path_name, "collapse_monitor": monitor}
+        prep = create_mlip_task_preparer(Manager(), {}, {"mlip": model})
+        for stage in ("deep_search", "relax_and_feature"):
+            job = prep(dict(task, stage=stage, relax_mc_bundle_id="b"))["worker_job"]
+            assert job["parameters"]["feature_difference_threshold"] == expected
 
 
 def state():

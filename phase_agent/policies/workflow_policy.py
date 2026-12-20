@@ -70,21 +70,14 @@ def normalize_workflow_state(state, *, _owned=False):
 
 
 def active_tasks(state):
-    from phase_agent.tools.state.task_waiting import awaiting_task_result
+    # Waiving a wait does not cancel a submitted calculation or authorize a model switch.
+    from phase_agent.tools.state.task_waiting import UNSETTLED_STATUSES
 
-    rows = {
-        row.get("task_id", str(index)): row
-        for index, row in enumerate(state.get("pending_tasks") or [])
-    }
-    rows.update(
-        {row.get("task_id", str(index)): row for index, row in enumerate(state.get("tasks") or [])}
-    )
-    return [
-        row
-        for row in rows.values()
-        if awaiting_task_result(row)
-        or row.get("status") in {"pending", "running", "submitted", "unknown", "submission_unknown"}
-    ]
+    rows = {}
+    for source in ("pending_tasks", "tasks"):
+        for index, row in enumerate(state.get(source) or []):
+            rows[row.get("task_id") or (source, index)] = row
+    return [row for row in rows.values() if row.get("status") in UNSETTLED_STATUSES]
 
 
 def new_dft_ids(state, config):
@@ -194,7 +187,8 @@ def action_errors(action, state, config):
                      or (tool == "prepare_local_batch_files" and params.get("mode") in {"dft_inputs", "relax_inputs", "mc_inputs", "relax_mc_inputs"})):
         errors.append("reliability_direct_sampling_required:" + required["scope_id"])
     if tool == "update_mlip" and params.get("action", "RETRAIN_MLIP") == "RETRAIN_MLIP":
-        if len(new_dft_ids(state, config)) < policy["finetune_min_new_dft"]:
+        if (len(new_dft_ids(state, config)) < policy["finetune_min_new_dft"]
+            and (config.get("history_dft") or {}).get("enabled") is not True):
             errors.append("finetune_min_new_dft_not_reached")
         from phase_agent.tools.state.prepared_unsubmitted import verified_ids
 
@@ -205,18 +199,19 @@ def action_errors(action, state, config):
             and action.get("_simulation_plan")
             else set()
         )
-        if any(row.get("task_id") not in verified_unsubmitted for row in active_tasks(state)):
+        if any(row.get("task_id") not in verified_unsubmitted and not row.get("mp_reference_id")
+               for row in active_tasks(state)):
             errors.append("fine_tune_waits_for_inflight_tasks")
     stage = action.get("stage") or params.get("stage")
     direct_dft = tool == "run_calculation_stage" and stage in {
         "dft_single_point",
         "dft_relax",
     }
-    from phase_agent.tools.budget.check_budget import budget_is_hard
+    from phase_agent.tools.budget.check_budget import budget_is_hard, history_only_dft
 
     if (
         budget_is_hard(config.get("budgets"))
-        and (tool == "select_dft_candidates" or direct_dft)
+        and (direct_dft or (tool == "select_dft_candidates" and not history_only_dft(config)))
         and policy["finetune_max_new_dft"] is not None
     ):
         if direct_dft:
@@ -232,12 +227,17 @@ def action_errors(action, state, config):
                 for row in decisions
                 if row.get("action") in {"DFT_SINGLE_POINT", "DFT_RELAX"}
             }
+            history = params.get("history_replacements")
+            if (config.get("history_dft") or {}).get("enabled") is True and isinstance(history, dict):
+                matches = history.get("matches") or []
+                if isinstance(matches, list) and all(isinstance(row, dict) for row in matches):
+                    selected -= {row.get("candidate_id") for row in matches}
         if not selected:
             return errors
         inflight = {
             row.get("structure_id") or row.get("object_id") or row.get("task_id")
             for row in active_tasks(state)
-            if row.get("stage") in {"dft_single_point", "dft_relax"}
+            if row.get("stage") in {"dft_single_point", "dft_relax"} and not row.get("mp_reference_id")
         }
         if (
             len(new_dft_ids(state, config)) + len(inflight | selected)
@@ -278,20 +278,3 @@ def needs_human(action, config):
     ):
         return True
     return tool == "update_mlip" and params.get("action") == "ACTIVATE_CANDIDATE_MODEL"
-
-
-def initial_direction_errors(action, state, assessment):
-    """Validate the confirmed cold-start route; never choose an action for the LLM."""
-    if not assessment or assessment.get("status") != "evaluated":
-        return []
-    if (
-        state.get("model_activation_history")
-        or state.get("last_trained_dataset_version")
-        or (state.get("active_model") or {}).get("dataset_version")
-    ):
-        return []
-    if assessment.get("eligible_structures", 0) < assessment.get("minimum_new_dft_records", 10):
-        return []
-    if (action.get("tool") or action.get("action_type")) != "update_mlip":
-        return ["first_round_requires_initial_finetune_proposal"]
-    return []

@@ -12,6 +12,10 @@ from phase_agent.tools.step_runner.file_protocol import write_json
 
 
 def prepare_local_batch_files(*, action, context):
+    if (action.get("parameters") or {}).get("mode") == "mp_competing_dft_inputs":
+        from phase_agent.tools.workflows.mp_competing_workflow import prepare
+
+        return prepare(action=action, context=context)
     if (action.get("parameters") or {}).get("mode") == "parent_first_recovery_inputs":
         from phase_agent.tools.local.prepare_parent_first_recovery import (
             prepare_parent_first_recovery,

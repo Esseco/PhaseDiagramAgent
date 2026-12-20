@@ -28,7 +28,11 @@ def identify_result_phase(
             load_result_structure,
         )
 
-        cached_file = _cached_file_identity(outputs, manager, phase_references)
+        if scope_cache is None:
+            scope_cache = {}
+        cached_file = _cached_file_identity(
+            outputs, manager, phase_references, scope_cache=scope_cache
+        )
         if cached_file is None:
             structure, digest = load_result_structure(outputs)
             configured_phase = _configured_phase(structure, manager)
@@ -43,18 +47,12 @@ def identify_result_phase(
         evidence = {"status": "unknown", "reason": f"{type(error).__name__}: {error}"}
     else:
         scope = _classification_scope(manager, phase_references, configured_phase=configured_phase)
-        if scope_cache is not None and configured_phase in scope_cache:
-            portable_scope = scope_cache[configured_phase]
-        else:
-            portable_scope = _portable_classification_scope(
-                manager, phase_references, configured_phase=configured_phase
-            )
-            if scope_cache is not None:
-                scope_cache[configured_phase] = portable_scope
+        portable_scope = _portable_scope(manager, phase_references, configured_phase, scope_cache)
         cache_key = f"{scope}:{digest}"
         prior = outputs.get("phase_identification") or {}
         if (
             prior.get("structure_sha256") == digest
+            and _matches_configured_phase(prior, configured_phase)
             and (
                 (
                     prior.get("portable_classification_scope")
@@ -86,6 +84,7 @@ def identify_result_phase(
             cache is not None
             and cache_key in cache
             and cache[cache_key].get("status") in {"identified", "outside_boundary"}
+            and _matches_configured_phase(cache[cache_key], configured_phase)
             and (
                 not cache[cache_key].get("portable_classification_scope")
                 or (
@@ -218,7 +217,30 @@ def identify_result_phase(
     return current
 
 
-def _cached_file_identity(outputs, manager, phase_references):
+def _matches_configured_phase(evidence, configured_phase):
+    return configured_phase is None or (
+        evidence.get("status") == "identified" and evidence.get("phase") == configured_phase
+    )
+
+
+def _portable_scope(manager, phase_references, configured_phase, scope_cache):
+    if configured_phase not in scope_cache:
+        scope_cache[configured_phase] = _portable_classification_scope(
+            manager, phase_references, configured_phase=configured_phase
+        )
+    return scope_cache[configured_phase]
+
+
+def _cached_rule_matches(prior, manager, phase_references, configured, scope_cache):
+    """An old geometry-only scope cannot prove which composition rule applied."""
+    portable = prior.get("portable_classification_scope")
+    if portable:
+        return portable == _portable_scope(manager, phase_references, configured, scope_cache)
+    phases = (getattr(manager, "boundary", None) or {}).get("P")
+    return configured is not None or not (isinstance(phases, dict) and "at_x" in phases)
+
+
+def _cached_file_identity(outputs, manager, phase_references, *, scope_cache=None):
     # Inline geometry has a canonical structural digest and retains its existing
     # parser. Invalid/mismatched final-frame metadata must still be rejected there.
     if outputs.get("structure") is not None or outputs.get("final_frame_valid") is False:
@@ -238,6 +260,10 @@ def _cached_file_identity(outputs, manager, phase_references):
     )
     scope = _classification_scope(manager, phase_references, configured_phase=configured)
     if prior.get("classification_scope") != scope:
+        return None
+    if not _cached_rule_matches(
+        prior, manager, phase_references, configured, scope_cache if scope_cache is not None else {}
+    ):
         return None
     value = outputs.get("structure_path") or outputs.get("final_structure_path")
     if not value or not Path(value).is_file():

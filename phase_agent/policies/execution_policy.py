@@ -26,6 +26,13 @@ def build_agent_proposal(
 
     if errors := new_operation_errors(action):
         raise ValueError("; ".join(errors))
+    actual_state = runtime_state or state
+    if ((actual_state.get("confirmed_config") or {}).get("history_dft") or {}).get("enabled") is True and (action.get("tool") or action.get("action_type")) == "update_mlip" and (
+        action.get("parameters") or {}
+    ).get("action", "RETRAIN_MLIP") == "RETRAIN_MLIP":
+        from phase_agent.science.history_dft.planning import freeze_training_action
+
+        action = freeze_training_action(action, actual_state, actual_state.get("confirmed_config") or {})
     analysis = action.get("analysis") or action.get("current_state_analysis")
     if analysis is None:
         analysis = {

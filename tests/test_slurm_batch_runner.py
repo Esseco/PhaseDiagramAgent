@@ -145,7 +145,8 @@ def test_dft_batch_uses_atomate_inputs_and_direct_vasp_slurm(tmp_path):
     script = (tmp_path / "atomate/slurm-000001/submit.sbatch").read_text()
     assert prepared["batch"]["backend"] == "atomate_vasp"
     assert "module load nvhpc-hpcx fftw/3.3.10-nvhpc" in script
-    assert "mpirun -np ${SLURM_NPROCS} vasp_std" in script
+    assert 'mpirun -np "${SLURM_NTASKS:?}" vasp_std' in script
+    assert script.index("source /etc/profile.d/modules.sh") < script.index("module load gcc")
     assert "phase_agent.science.dft.parse_vasp_result" in script
     assert "LaunchPad" not in script
 

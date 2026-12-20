@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import state_storage
 from phase_agent.tools.relax_mc_batch.files import read, write
 from phase_agent.policies.region_sampling import CONTROLS
 from phase_agent.tools.workflows.compact_review import review_artifacts
@@ -13,10 +14,7 @@ from phase_agent.tools.workflows.compact_review import review_artifacts
 def path_for(state, action):
     identity = str(action.get("task_key")) + ":" + str(state.get("active_model_version"))
     digest = hashlib.sha256(identity.encode()).hexdigest()[:16]
-    config = state.get("confirmed_config") or {}
-    root = (state.get("workspace_layout") or {}).get("workspace_root") or (
-        config.get("storage") or (config.get("config") or {}).get("storage") or {}
-    ).get("workspace_root")
+    root = state_storage(state).get("workspace_root")
     if not root:
         raise ValueError("region_review_requires_workspace_root")
     return Path(root) / "workflow_state/branch_plans" / f"branch_region_plan_{digest}.json"

@@ -37,7 +37,7 @@ def blocking_tasks(state, action):
     """Keep all live tasks blocking except evidence-bound input-only training."""
     from phase_agent.policies.workflow_policy import active_tasks
 
-    rows = active_tasks(state)
+    rows = [row for row in active_tasks(state) if not row.get("mp_reference_id")]
     if not isinstance(action, dict):
         return rows
     params = action.get("parameters") or {}

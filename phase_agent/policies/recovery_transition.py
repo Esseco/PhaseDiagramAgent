@@ -1,6 +1,9 @@
 """Keep the next proposal within the recovered stage's approval boundary."""
 
 
+RETURN_NOTICES = frozenset({"已回收", "回收完毕", "回收完成", "已回传", "结果已回传", "回传完成"})
+
+
 def _post_recovery_base_tools(state):
     if not (state.get("post_recovery_next_step_pending") or state.get("_recovery_just_approved")):
         return None
@@ -34,18 +37,13 @@ def _post_recovery_base_tools(state):
     ):
         # Current-model branch registration supersedes older recovery markers.
         return {"prepare_local_batch_files", "generate_branches", "select_dft_candidates"}
-    from phase_agent.evidence.task_failure_facts import task_failure_facts
+    from phase_agent.evidence.task_failure_facts import retryable_tasks
 
-    # A recovered run may have an empty/legacy acknowledgement scope even
-    # though the current state contains actionable failed scientific tasks.
-    # Keep the recovery route available in that case; otherwise the user can
-    # only select new candidates and cannot complete the failed batch.
-    if task_failure_facts(state).get("actionable_failures"):
+    # Legacy acknowledgements may lack stage names. Use the registered failures.
+    if retryable_tasks(state):
         from phase_agent.agents.common.post_dft_review import REVIEW_TOOLS
 
-        tools = set(REVIEW_TOOLS)
-        tools.add("restart_failed_task")
-        return tools
+        return set(REVIEW_TOOLS) | {"restart_failed_task"}
     stages = set((state.get("recovery_acknowledgement") or {}).get("source_stages") or [])
     dft_recovered = bool(stages & {"dft_single_point", "dft_relax"})
     if not stages:
@@ -56,15 +54,18 @@ def _post_recovery_base_tools(state):
     if dft_recovered:
         from phase_agent.agents.common.post_dft_review import REVIEW_TOOLS
 
-        tools = set(REVIEW_TOOLS) - {"restart_failed_task"}
-        if task_failure_facts(state).get("actionable_failures") or []:
-            # Failed scientific attempts are a separate, concrete recovery
-            # route.  It targets real task_ids and preserves the normal budget
-            # and approval gates; it must not be emulated by selecting the
-            # structure again as a new DFT candidate.
-            tools.add("restart_failed_task")
-        return tools
-    return {"select_dft_candidates", "generate_branches"}
+        return set(REVIEW_TOOLS) - {"restart_failed_task"}
+    tools = {"select_dft_candidates", "generate_branches"}
+    from phase_agent.policies.branch_conditions import first_mlip_search_completed
+
+    history = (state.get("confirmed_config") or {}).get("history_dft") or {}
+    if (
+        history.get("enabled") is True
+        and state.get("history_dft_replacements")
+        and first_mlip_search_completed(state)
+    ):
+        tools.add("update_mlip")
+    return tools
 
 
 def post_recovery_tools(state):
@@ -72,6 +73,9 @@ def post_recovery_tools(state):
     base = _post_recovery_base_tools(state)
     if base is None:
         return None
+    options = ((state.get("confirmed_config") or {}).get("mp_competing_phases") or {})
+    if "select_dft_candidates" in base and _mp_reference_available(options):
+        return base | {"prepare_local_batch_files"}
     from phase_agent.evidence.unknown_gs_dft import is_authorized_unknown_gs_tasks
 
     unknown = state.get("unknown_gs_dft_authorization") or {}
@@ -109,6 +113,14 @@ def exact_recovery_scope_errors(action, state):
     ):
         return []
     params = action.get("parameters") or {}
+    options = ((state.get("confirmed_config") or {}).get("mp_competing_phases") or {})
+    if (
+        "select_dft_candidates" in base
+        and action.get("operation") == "prepare_mp_competing_dft"
+        and params.get("mode") == "mp_competing_dft_inputs"
+        and _mp_reference_available(options)
+    ):
+        return []
     if (
         "select_dft_candidates" in base
         and action.get("operation") == "prepare_dft_inputs"
@@ -137,6 +149,10 @@ def exact_recovery_scope_errors(action, state):
     ):
         return []
     return ["post_recovery_only_exact_candidate_relax_allowed"]
+
+
+def _mp_reference_available(options):
+    return options.get("enabled") is True and options.get("shared_repo_path") and options.get("protocol_id")
 
 
 def legacy_post_recovery_plan_ids(state):

@@ -135,6 +135,9 @@ def test_model_context_only_offers_first_generation_or_pause(monkeypatch, histor
         raise RuntimeError("stop after observing allowed tools")
 
     state = switched()
+    config = _session()["confirmed_snapshot"]["config"]
+    # Exercise the model route explicitly. Direct generation has its own policy.
+    config.setdefault("workflow", {})["direct_generation_without_llm"] = False
     monkeypatch.setattr(
         "phase_agent.science.mc.second_round_state.second_round_completed", lambda *a: historical_mc
     )
@@ -142,7 +145,7 @@ def test_model_context_only_offers_first_generation_or_pause(monkeypatch, histor
         module.select_initial_proposal(
             current=state,
             mode="interactive",
-            config=_session()["confirmed_snapshot"]["config"],
+            config=config,
             context={"unified_dialogue": True},
             decision_state={},
             registry={

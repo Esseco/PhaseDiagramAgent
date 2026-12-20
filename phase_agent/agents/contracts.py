@@ -70,33 +70,6 @@ class ExpertAdvice(BaseModel):
     ] = Field(default_factory=list, max_length=2)
 
 
-class RebuttalResponse(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-    role: Role
-    snapshot_id: str = Field(min_length=1)
-    recommendation: Literal[
-        "explore", "deepen", "dft", "finetune", "validate", "defer", "insufficient_evidence"
-    ]
-    rebuttal: str = Field(min_length=1, max_length=400)
-    evidence_refs: list[str] = Field(default_factory=list, max_length=16)
-
-
-def validate_rebuttal(value, *, role, snapshot):
-    item = RebuttalResponse.model_validate(model_content(value))
-    if item.role != role or item.snapshot_id != snapshot["snapshot_id"]:
-        raise ValueError("Rebuttal role or evidence snapshot does not match this consultation")
-    unknown = set(item.evidence_refs) - set(snapshot["available_evidence_refs"])
-    if unknown:
-        raise ValueError(
-            "Expert cited unavailable evidence references: " + ", ".join(sorted(unknown))
-        )
-    from phase_agent.agents.permissions import RECOMMENDATIONS
-
-    if item.recommendation not in RECOMMENDATIONS[role]:
-        raise ValueError("recommendation is outside specialist role permission")
-    return item.model_dump()
-
-
 def model_content(value):
     if not isinstance(value, dict):
         raise ValueError("Role response must be a JSON object")
@@ -235,6 +208,11 @@ def advice_schema(role):
         "default": None,
     }
     return schema
+
+
+def include_handoffs(consult, opinion):
+    """Validated handoffs add a specialist at most once within the original snapshot."""
+    return list(dict.fromkeys([*consult, *opinion.get("handoff_roles", [])]))
 
 
 def specialist_task(plan, role):
