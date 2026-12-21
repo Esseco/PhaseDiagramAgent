@@ -27,6 +27,9 @@ def _runtime_source_checksums():
         for name in ("run.py", "dependencies.py", "analysis.py", "return_payload.py", "prepare.py")
     }
     checksums["hpc_policy.py"] = file_checksum(Path(__file__).parents[1] / "slurm/hpc_policy.py")
+    from phase_agent.science.structures.identify_layered_phase_fast import registry
+
+    checksums["stacking"] = file_checksum(Path(registry.__file__))
     return checksums
 
 
@@ -421,6 +424,9 @@ def prepare_batch(*, action, context):
     )
     from phase_agent.tools.remote.manual_upload_runner import _bundle_mc_backend
 
+    from phase_agent.tools.remote.prepare_phase_analysis import freeze_registry
+
+    freeze_registry(runtime)
     _bundle_mc_backend(runtime)
     history = config.get("history_dft") or {}
     joint = None

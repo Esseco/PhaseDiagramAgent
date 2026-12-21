@@ -806,6 +806,7 @@ _TOOLS = (
         "inputSchema": {
             "type": "object",
             "properties": {
+                "stacking_review": {"type": "string", "description": "Expected MLIP hull version. Reclassify an immutable snapshot into separate analysis products."},
                 "refresh_analysis": {"type": "boolean"},
                 "training_parity": {"type": "boolean"},
                 "round_dft_parity": {"type": "boolean"},
@@ -1635,6 +1636,12 @@ class CodexMcpServer:
         if name == "phase_report":
             return self.codex.control.codex_report(args["plan_id"])
         if name == "phase_plot":
+            if "stacking_review" in args:
+                if set(args) != {"stacking_review"} or not isinstance(args["stacking_review"], str):
+                    raise ValueError("stacking_review requires only the expected hull version")
+                from phase_agent.analysis.phase.stacking_review import publish
+
+                return publish(self.codex.control, args["stacking_review"])
             if "recovered_evidence" in args:
                 if (set(args) != {"organize_analysis", "recovered_evidence"}
                         or args["organize_analysis"] is not True

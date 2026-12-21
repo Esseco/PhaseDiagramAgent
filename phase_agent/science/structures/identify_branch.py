@@ -8,13 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from pymatgen.analysis.chemenv.coordination_environments.chemenv_strategies import (
-    SimplestChemenvStrategy,
-)
-from pymatgen.analysis.chemenv.coordination_environments.coordination_geometry_finder import (
-    LocalGeometryFinder,
-)
-from pymatgen.analysis.chemenv.utils.defs_utils import AdditionalConditions
 from pymatgen.core import Element, Structure
 
 from phase_agent.science.structures.boundary_utils import (
@@ -188,72 +181,9 @@ def extract_T(
 def identify_phase(
     structure: Structure, *, layer_tolerance: float = 0.08, cation: str = "Na"
 ) -> dict[str, Any]:
-    indices = [
-        index
-        for index, site in enumerate(structure)
-        if site.is_ordered and site.specie.symbol == cation
-    ]
-    if not indices:
-        raise ValueError(f"结构中没有 {cation}，需用母结构识别相")
-    strategy = SimplestChemenvStrategy(
-        additional_condition=AdditionalConditions.ONLY_ELEMENT_TO_OXYGEN_BONDS,
-        continuous_symmetry_measure_cutoff=20,
-    )
-    environments = LocalGeometryFinder().compute_coordination_environments(
-        structure,
-        indices=indices,
-        only_cations=False,
-        strategy=strategy,
-        valences="undefined",
-    )
-    labels = _cluster_layers([float(structure[i].frac_coords[2]) for i in indices], layer_tolerance)
-    site_types = {}
-    for index in indices:
-        environment = (
-            environments.get(index, []) if isinstance(environments, dict) else environments[index]
-        )
-        symbol = environment[0].get("ce_symbol") if environment else None
-        site_types[index] = {"O:6": "O", "T:6": "P"}.get(symbol, "X")
-    layers = []
-    for label in range(max(labels) + 1):
-        values = [
-            site_types[index]
-            for index, current in zip(indices, labels, strict=True)
-            if current == label and site_types[index] != "X"
-        ]
-        layers.append(Counter(values).most_common(1)[0][0] if values else "X")
-    types = set(layers)
-    phase = (
-        f"O{len(layers)}"
-        if types == {"O"}
-        else f"P{len(layers)}"
-        if types == {"P"}
-        else f"OP{len(layers)}"
-        if types == {"O", "P"}
-        else "X"
-    )
-    return {
-        "phase": phase,
-        "method": "Na_coordination_layers",
-        "cation_layer_types": layers,
-    }
+    from phase_agent.science.structures.identify_layered_phase_fast import identify_layered_phase_fast
 
-
-def _cluster_layers(values: list[float], tolerance: float) -> list[int]:
-    wrapped = np.mod(np.asarray(values), 1)
-    order = np.argsort(wrapped)
-    sorted_values = wrapped[order]
-    gaps = np.diff(np.r_[sorted_values, sorted_values[0] + 1])
-    start = (int(np.argmax(gaps)) + 1) % len(values)
-    rotated_order = np.r_[order[start:], order[:start]]
-    rotated = np.r_[sorted_values[start:], sorted_values[:start] + 1]
-    labels = np.empty(len(values), dtype=int)
-    label, previous = 0, rotated[0]
-    for position, value in zip(rotated_order, rotated, strict=True):
-        if value - previous > tolerance:
-            label += 1
-        labels[position], previous = label, value
-    return labels.tolist()
+    return identify_layered_phase_fast(structure, cation=cation, layer_tolerance=layer_tolerance)
 
 
 def _clean_number(value: float) -> int | float:
