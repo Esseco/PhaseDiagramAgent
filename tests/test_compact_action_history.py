@@ -54,3 +54,14 @@ def test_legacy_generated_task_compacts_only_redundant_project_snapshot():
     assert state["tasks"][1] == {k: v for k, v in audit.items() if k != "state"}
     assert "state" not in state["pending_tasks"][0] and state["processed_task_ids"] == ["webui:task"]
     assert "state" in audit
+
+
+def test_activation_state_removed_before_copy():
+    class NoCopy(dict):
+        def __deepcopy__(self, memo):
+            raise AssertionError("copied entire project")
+
+    activation = {"state": NoCopy(tasks=[]), "status": "activated", "marked": ["hull"]}
+    result = compact_action_history({"execution": {"result": {"activation": activation}}})
+    assert result["execution"]["result"]["activation"] == {"status": "activated", "marked": ["hull"]}
+    assert "state" in activation

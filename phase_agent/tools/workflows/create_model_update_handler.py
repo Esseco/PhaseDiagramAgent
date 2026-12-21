@@ -126,7 +126,7 @@ def create_model_update_handler(
             )
             return {
                 "status": activation["status"],
-                "activation": activation,
+                "activation": {k: v for k, v in activation.items() if k != "state"},
                 "state": activation["state"],
                 "validation": stored["validation"],
             }
@@ -280,7 +280,7 @@ def create_model_update_handler(
             current["candidate_models"][candidate_model["version"]],
             approval_reason=trigger.get("user_approval_reason"),
         )
-        result["activation"] = activation
+        result["activation"] = {k: v for k, v in activation.items() if k != "state"}
         if activation.get("status") != "activated":
             result["status"] = "activation_rejected"
             return result
