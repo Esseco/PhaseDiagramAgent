@@ -11,6 +11,7 @@ from phase_agent.analysis.phase.phase_boundary import outside_phase_boundary, ph
 from phase_agent.analysis.phase.update_phase_diagram import _build_snapshot
 from phase_agent.evidence.model_epoch import model_epoch
 from phase_agent.science.structures.identify_layered_phase_fast import (
+    STACKING_REGISTRY_SHA256,
     STACKING_VERSION,
     identify_layered_phase_fast,
 )
@@ -126,8 +127,17 @@ def _render(folder, state, old, records, title):
     )
 
 
+def _write_assignments(folder, audit):
+    with (folder / "assignments.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(audit[0]))
+        writer.writeheader()
+        writer.writerows(audit)
+
+
 def publish(control, expected):
     import numpy as np
+    from phase_agent.analysis.phase.phase_boundary import assert_snapshot_boundary
+    from phase_agent.evidence.model_diagram_scope import active_model_diagram
     from phase_agent.persistence.state.field_index import open_indexed_state
     from phase_agent.runtime.phase_diagram_chat import _current_snapshot
 
@@ -146,12 +156,17 @@ def publish(control, expected):
             "analysis_output_directory",
         )
     }
-    state["relax_mc_batches"] = index.get("relax_mc_batches", {})
+    for name in ("relax_mc_batches", "phase_diagrams_by_model", "model_refresh"):
+        state[name] = index.get(name, {})
     snapshot = _current_snapshot(state, "mlip")
     model = state["active_model_version"]
     epoch = model_epoch(state, model)
-    if not epoch or expected != snapshot["version"] or snapshot["status"] != "completed":
+    if not epoch or expected != snapshot.get("version") or snapshot.get("status") != "completed":
         raise ValueError("Review requires the expected complete model hull")
+    active = active_model_diagram(state, fallback=snapshot)
+    if active.get("status") != "completed" or not active.get("entries"):
+        raise ValueError("Review requires a complete current-model hull")
+    assert_snapshot_boundary(state, active)
     rule = phase_boundary_rule(state)
     if not rule:
         rule = state["confirmed_config"]["system"]["boundary"]["P"]
@@ -159,11 +174,12 @@ def publish(control, expected):
     target = root / f"stacking_{snapshot['version']}_{STACKING_VERSION}"
     if target.exists():
         raise FileExistsError(target)
-    kept, audit, times = reclassify(snapshot, rule)
-    current = [r for r in kept if r["source_version"] == model]
+    kept, audit, times = reclassify(active, rule)
     result = dict(
         parent=expected,
+        active_parent=active["version"],
         rule=STACKING_VERSION,
+        stacking_registry_sha256=STACKING_REGISTRY_SHA256,
         model=model,
         submitted=False,
         total=len(audit),
@@ -175,15 +191,14 @@ def publish(control, expected):
     with TemporaryDirectory(dir=root) as tmp:
         folder = Path(tmp) / "review"
         folder.mkdir()
-        with (folder / "assignments.csv").open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(audit[0]))
-            writer.writeheader()
-            writer.writerows(audit)
-        result["active"] = _render(folder, state, snapshot, current, "current MLIP")
-        if len(current) != len(kept):
+        _write_assignments(folder, audit)
+        result["active"] = _render(folder, state, active, kept, "current MLIP")
+        if active is not snapshot:
+            mixed, mixed_audit, _ = reclassify(snapshot, rule)
             result["combined"] = _render(
-                folder / "mixed", state, snapshot, kept, "mixed MLIP models"
+                folder / "mixed", state, snapshot, mixed, "latest MLIP models"
             )
+            _write_assignments(folder / "mixed", mixed_audit)
         write_json(folder / "summary.json", result)
         index.verify(strong=True)
         folder.rename(target)

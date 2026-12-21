@@ -8,7 +8,11 @@ from copy import deepcopy
 from pathlib import Path
 
 
-from phase_agent.science.structures.identify_layered_phase_fast import STACKING_VERSION
+from phase_agent.science.structures.identify_layered_phase_fast import (
+    STACKING_REGISTRY_SHA256,
+    STACKING_VERSION,
+    identify_layered_phase_fast,
+)
 
 STAGES = {"relax_and_feature", "deep_search", "dft_single_point", "dft_relax"}
 
@@ -118,10 +122,8 @@ def identify_result_phase(
                 )[0]
                 # A composition rule is an eligibility filter, not a measurement.
                 if configured_phase:
-                    from phase_agent.science.structures.identify_layered_phase_fast import registry
-
-                    report = registry.classify_layered_phase(structure, mobile_ion=mobile)
-                    phase, method = report["phase_with_layers"], report["method"]
+                    report = identify_layered_phase_fast(structure, cation=mobile)
+                    phase, method = report["phase"], report["method"]
                     # Preserve the single-phase fallback even for inconclusive slab geometry.
                     if report["reason"] == "invalid_slab":
                         phase, method = configured_phase, "unique_configured_phase"
@@ -271,6 +273,7 @@ def _classification_scope(manager, phase_references, *, configured_phase=None):
             described[name] = str(value)
     payload = {
         "stacking": STACKING_VERSION,
+        "stacking_registry_sha256": STACKING_REGISTRY_SHA256,
         "boundary": getattr(manager, "boundary", None),
         "mobile": (
             ((manager.data.get("system_config") or {}).get("species") or {}).get("mobile") or ["Na"]
@@ -311,6 +314,7 @@ def _portable_classification_scope(manager, phase_references, *, configured_phas
         payload = {
             "schema": "phase-rules-v2",
             "stacking": STACKING_VERSION,
+            "stacking_registry_sha256": STACKING_REGISTRY_SHA256,
             "rules": rules,
             "boundary": getattr(manager, "boundary", None),
             "mobile": ((manager.data.get("system_config") or {}).get("species") or {}).get("mobile")
