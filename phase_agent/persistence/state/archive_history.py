@@ -135,6 +135,42 @@ def _partition_records(
     return archived, kept
 
 
+def _require_settled_lifecycle(database):
+    """An unfinished request still relies on the exact pre-compaction state."""
+    if not database.exists():
+        return
+    from contextlib import closing
+    import sqlite3
+    from threading import RLock
+
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    from phase_agent.persistence.checkpoint_blobs import CheckpointBlobSerde
+    from phase_agent.persistence.compact_checkpoints import CompressedSerde
+    from phase_agent.persistence.sqlite_paths import readonly_uri
+
+    with closing(sqlite3.connect(readonly_uri(database), uri=True)) as conn:
+        codec = CheckpointBlobSerde(CompressedSerde(JsonPlusSerializer()), conn, RLock())
+        # Check every thread, including an orphan left before route activation.
+        roots = conn.execute("""
+            SELECT c.type, c.checkpoint FROM checkpoints c
+            JOIN (SELECT thread_id, max(checkpoint_id) AS latest FROM checkpoints
+                  WHERE checkpoint_ns='' GROUP BY thread_id) heads
+            ON c.thread_id=heads.thread_id AND c.checkpoint_id=heads.latest
+            WHERE c.checkpoint_ns=''
+        """)
+        with codec.routing_only():
+            for row in roots:
+                values = codec.loads_typed(row).get("channel_values") or {}
+                response = values.get("completed_response") or values.get("response")
+                if (
+                    not response
+                    or values.get("node_status") != "completed"
+                    or any(key.startswith("branch:to:") for key in values)
+                ):
+                    raise ValueError("activation_compaction_pending_checkpoint")
+
+
 def _compact_activations(source, state, identity, destination, dry_run):
     """Offline repair of legacy activation receipts, independent of retention limits."""
     def strip(row):
@@ -156,6 +192,15 @@ def _compact_activations(source, state, identity, destination, dry_run):
     if not count or dry_run:
         return dict(report, status="dry_run" if count else "noop")
 
+    from filelock import FileLock
+
+    database = source.resolve().parent / "langgraph_lifecycle.sqlite"
+    with FileLock(str(database) + ".lock", timeout=10):
+        _require_settled_lifecycle(database)
+        return _save_activations(source, state, identity, destination, report)
+
+
+def _save_activations(source, state, identity, destination, report):
     folder = Path(destination) if destination else source.parent / "history"
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -312,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-costs", type=int, default=200)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--activations-only", action="store_true",
-                        help="Keep every record and remove only embedded activation snapshots")
+                        help="Offline only, after lifecycle requests settle. Remove embedded activation snapshots")
     args = parser.parse_args(argv)
     result = archive_state_history(
         args.state,

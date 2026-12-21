@@ -148,3 +148,58 @@ def test_activation_only_preserves_non_snapshot_fields(tmp_path):
     before = path.read_bytes()
     assert archive_state_history(path, activations_only=True)["status"] == "noop"
     assert path.read_bytes() == before and not (tmp_path / "history").exists()
+
+
+def test_activation_compaction_checks_each_latest_root_before_backup(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    import pytest
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    path = tmp_path / "state.json"
+    state = {"tasks": [], "active_model_version": "v1"}
+    write_json(path, {"action_records": [{"activation": {"state": state}}]})
+    original = path.read_bytes()
+    with closing(sqlite3.connect(tmp_path / "langgraph_lifecycle.sqlite")) as conn:
+        conn.execute("CREATE TABLE checkpoints (thread_id, checkpoint_ns, checkpoint_id, type, checkpoint)")
+
+        def save(thread, seq, phase):
+            values = {"phase": phase, "node_status": "completed",
+                      "response": {"ok": True} if phase == "finalized" else None}
+            kind, blob = JsonPlusSerializer().dumps_typed({"channel_values": values})
+            conn.execute("INSERT INTO checkpoints VALUES (?, '', ?, ?, ?)", (thread, seq, kind, blob))
+            conn.commit()
+
+        save("pending", 1, "initialized")
+        save("finished", 2, "finalized")
+        assert archive_state_history(path, activations_only=True, dry_run=True)["snapshots"] == 1
+        with pytest.raises(ValueError, match="activation_compaction_pending_checkpoint"):
+            archive_state_history(path, activations_only=True)
+        assert path.read_bytes() == original and not (tmp_path / "history").exists()
+        save("pending", 3, "finalized")
+        assert archive_state_history(path, activations_only=True)["status"] == "compacted"
+
+
+def test_activation_compaction_blocks_finalized_native_wait_until_resumed(tmp_path):
+    import pytest
+    from phase_agent.graphs.project.runner import run_search_workflow_graph
+
+    path = tmp_path / "state.json"
+    state = {"tasks": [], "active_model_version": "v1"}
+    write_json(path, {"action_records": [{"activation": {"state": state}}]})
+    stages = dict(
+        checkpoint_path=tmp_path / "langgraph_lifecycle.sqlite",
+        project_thread="project",
+        initialize=lambda: {"_workflow_prepared": True, "snapshot": {"config_version": "v1"},
+                            "loaded_state": state},
+        collect=lambda frame: frame, analyze=lambda frame: frame, wait=lambda frame: frame,
+        assess=lambda frame: frame, act=lambda frame, **kw: frame,
+        finalize=lambda frame: {"status": "awaiting_approval"},
+    )
+    assert run_search_workflow_graph(invocation_id="first", **stages)["status"] == "awaiting_approval"
+    with pytest.raises(ValueError, match="activation_compaction_pending_checkpoint"):
+        archive_state_history(path, activations_only=True)
+    stages["finalize"] = lambda frame: {"status": "done"}
+    assert run_search_workflow_graph(invocation_id="second", **stages)["status"] == "done"
+    assert archive_state_history(path, activations_only=True)["status"] == "compacted"
