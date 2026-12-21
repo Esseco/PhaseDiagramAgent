@@ -5,7 +5,10 @@ from copy import deepcopy
 from phase_agent.science.dft.spin_acceptance import spin_standard_passed
 
 
-def reserved_holdouts(state):
+HOLDOUT_GEOMETRY_VERSION = 2
+
+
+def reserved_holdouts(state, *, allow_legacy=False):
     """Keep explicit independent tests and external validation/test frames out of FT and PT."""
     ids, geometries = set(), set()
     for job in (state.get("remote_finetune_jobs") or {}).values():
@@ -16,6 +19,8 @@ def reserved_holdouts(state):
         geometries.update(holdout.get("geometry_ids") or [])
     for batch in (state.get("relax_mc_batches") or {}).values():
         receipt = (batch.get("external_execution") or {}).get("training_import") or {}
+        if receipt and receipt.get("holdout_geometry_version") != HOLDOUT_GEOMETRY_VERSION and not allow_legacy:
+            raise ValueError("External FT holdouts require revalidation of the original archive")
         geometries.update(receipt.get("holdout_geometry_ids") or [])
     return ids, geometries
 
@@ -24,6 +29,8 @@ def reserved_record(record, holdouts):
     """A later calculation can relabel the same held-out geometry under a new ID."""
     ids, geometries = holdouts
     if record.get("data_id") in ids:
+        return True
+    if geometries.intersection(record.get("external_ft_geometry_ids") or []):
         return True
     if not geometries or record.get("structure") is None:
         return False
