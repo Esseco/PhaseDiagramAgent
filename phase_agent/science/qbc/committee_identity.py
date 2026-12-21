@@ -4,7 +4,7 @@ import math
 import re
 
 
-def committee_identity(version, model_paths, evidence, *, verify_files=False):
+def committee_identity(version, model_paths, evidence, *, verify_files=False, mace_head=None):
     """Use the recorded hashes for the exact model paths, independent of member order."""
     if not isinstance(version, str) or not version or not isinstance(model_paths, (list, tuple)):
         return None
@@ -26,7 +26,28 @@ def committee_identity(version, model_paths, evidence, *, verify_files=False):
 
         if any(file_checksum(path) != digest for path, digest in zip(model_paths, hashes)):
             return None
-    return {"model_version": version, "member_sha256": sorted(hashes)}
+    return {"model_version": version, "member_sha256": sorted(hashes),
+            **({"mace_head": mace_head} if mace_head else {})}
+
+
+def configured_committee(version, model):
+    """Reproduce the effective MC head, including worker defaults for MH-1."""
+    from phase_agent.science.mlip.slurm_executor import _resolve_mace_head
+
+    paths = model.get("model_paths")
+    if not paths:
+        return None
+    head = (model.get("mc_parameters") or {}).get("mace_head", _resolve_mace_head(model))
+    if not head:
+        head = _resolve_mace_head({"version": version, "model_path": [model.get("model_path"), paths]})
+    return committee_identity(version, paths, model.get("members"), mace_head=head)
+
+
+def require_calibration(policy, identity):
+    """A version label alone does not identify the calibrated weights and head."""
+    if (not identity or policy.get("model_version") != identity["model_version"]
+            or policy.get("force_qbc_committee") != identity):
+        raise ValueError("Adaptive FT requires calibration for this exact committee and MACE head")
 
 
 def stamp_force_qbc(row, identity):

@@ -79,7 +79,7 @@ from mlip_kit.layered_mc import LayeredOxide_MCOrderingClass
 from mlip_kit.layered_mc.occupation_history import encode_snapshot, decode_snapshot
 ```
 
-自适应 FT 只接受能核对模型版本和各成员权重摘要的轨迹帧。旧帧只有力分歧标量时，需要用已核实的委员会重新获得逐帧证据。旧远端 DFT 批次若缺少上传包摘要，需重新同步并按批确认。远端核验使用登录节点的 Python 3，在调用提交包装脚本之前检查文件内容。
+自适应 FT 的 `direct.adaptive_ft.force_qbc_committee` 必须来自校准时的委员会记录，包含 `model_version`、排序后的 `member_sha256` 列表和实际指定的 `mace_head`（未指定时省略）。运行时核对校准、冻结批次和逐帧证据。旧配置仅有版本标签时需补回校准证据，不可直接用当前模型替旧阈值背书。旧帧只有力分歧标量时，需要用已核实的委员会重新获得逐帧证据。旧远端 DFT 批次若缺少上传包摘要，需重新同步并按批确认。远端核验使用登录节点的 Python 3，在调用提交包装脚本之前检查文件内容。
 
 ## 配置与日常对话
 

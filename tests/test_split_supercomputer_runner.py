@@ -117,8 +117,16 @@ def test_dft_confirmation_is_per_batch_and_invalidated_on_change(tmp_path):
             return {"status": "submitted", "job_id": str(len(self.calls))}
 
     path = tmp_path / "jobs.json"
-    jobs = [{"batch_id": str(i), "backend": "atomate_vasp", "script_path": str(i),
-             "status": "prepared"} for i in range(2)]
+    jobs = []
+    for i in range(2):
+        root = tmp_path / str(i)
+        (root / "task").mkdir(parents=True)
+        (root / "submit.sbatch").write_text("script")
+        (root / "manifest.json").write_text("[]")
+        (root / "task/POSCAR").write_text("original")
+        jobs.append({"batch_id": str(i), "backend": "atomate_vasp",
+                     "script_path": str(root / "submit.sbatch"),
+                     "manifest_path": str(root / "manifest.json"), "status": "prepared"})
     write_json(path, {"slurm_batches": jobs})
     scheduler = Scheduler()
 
@@ -131,9 +139,12 @@ def test_dft_confirmation_is_per_batch_and_invalidated_on_change(tmp_path):
     write_json(path, pending["state"])
     updated = send(pending["confirmation_code"])
     assert not scheduler.calls
-    next_batch = send(updated["confirmation_code"])
+    (tmp_path / "0/task/POSCAR").write_text("changed")
+    refreshed = send(updated["confirmation_code"])
+    assert not scheduler.calls and refreshed["confirmation_code"] != updated["confirmation_code"]
+    next_batch = send(refreshed["confirmation_code"])
     assert len(scheduler.calls) == 1 and next_batch["batch_id"] == "1"
-    assert send(updated["confirmation_code"])["status"] == "dft_confirmation_required"
+    assert send(refreshed["confirmation_code"])["status"] == "dft_confirmation_required"
     assert len(scheduler.calls) == 1
     assert send(next_batch["confirmation_code"])["status"] == "submitted"
     assert len(scheduler.calls) == 2

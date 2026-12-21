@@ -237,6 +237,12 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
         "mlip": {"model_paths": ["a", "b"], "members": members},
     }
     committee = {"model_version": "mace-test", "member_sha256": ["a" * 64, "b" * 64]}
+    with pytest.raises(ValueError, match="exact committee"):
+        run_remote_dft_sampling(root, state, {**manifest, "config": config}, target=6)
+    calibrated["force_qbc_committee"] = {**committee, "member_sha256": ["a" * 64, "c" * 64]}
+    with pytest.raises(ValueError, match="exact committee"):
+        run_remote_dft_sampling(root, state, {**manifest, "config": config}, target=6)
+    calibrated["force_qbc_committee"] = committee
     with pytest.raises(ValueError, match="no frames with QBC"):
         run_remote_dft_sampling(root, state, {**manifest, "config": config}, target=6)
     from phase_agent.science.qbc.committee_identity import stamp_force_qbc
@@ -252,6 +258,27 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
     with gzip.open(pool_dir / "step_0_traj.json.gz", "wt", encoding="utf-8") as stream:
         json.dump(mc_traj, stream)
     features.clear()
+    from phase_agent.analysis.feedback.qbc_calibration import paired_errors
+
+    regular = run_remote_dft_sampling(
+        root, state, {**manifest, "config": {"mlip": config["mlip"]}},
+        target=6, seed=7, feature_extractor=fake_extractor,
+    )
+    verified = [r for r in regular["selected"] if r["force_qbc_members"] == 2]
+    assert verified and all(r["force_qbc_committee"] == committee for r in verified)
+    candidate = dict(verified[0], model_version="mace-test")
+    task = dict(task_id="dft", stage="dft_single_point", model_version="mace-test",
+                input_structure_sha256=candidate["structure_sha256"])
+    forces = [dict(task_id="dft", comparison_status="completed", model_version="mace-test",
+                   force_abs_error_eV_per_A=0.01)]
+    assert paired_errors({"tasks": [task], "qbc_candidates": [candidate]}, "mace-test", forces)
+    features.clear()
+    with pytest.raises(ValueError, match="exact committee"):
+        run_remote_dft_sampling(
+            root, state, {**manifest, "config": {
+                **config, "mlip": {**config["mlip"], "mace_head": "other"},
+            }}, target=6,
+        )
     adaptive = run_remote_dft_sampling(
         root, state, {**manifest, "config": config}, target=6, seed=7,
         feature_extractor=fake_extractor,
@@ -263,6 +290,7 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
     for altered in (
         {},
         {**committee, "model_version": "old"},
+        {**committee, "mace_head": "different"},
         {**committee, "member_sha256": ["a" * 64, "c" * 64]},
     ):
         mutated = {**adaptive, "selected": [

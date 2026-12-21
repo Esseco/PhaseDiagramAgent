@@ -252,21 +252,20 @@ def prepare_batch(*, action, context):
     from phase_agent.graphs.cancellation import check_cancelled
 
     check_cancelled()
-    from phase_agent.science.qbc.committee_identity import committee_identity
+    from phase_agent.science.qbc.committee_identity import configured_committee, require_calibration
     from phase_agent.science.qbc.remote_dft_sampling import TRAJECTORY_SAMPLING_POLICY
 
     adaptive = (
         (config.get("direct") or {}).get("adaptive_ft")
         if plan["dft_sampling_policy"] == TRAJECTORY_SAMPLING_POLICY else None
     )
-    committee = None
+    references = plan["model_references"]
+    committee = configured_committee(
+        plan["model_version"],
+        {**config["mlip"], **references, "members": references["model_file_evidence"]},
+    )
     if adaptive is not None:
-        model = plan["model_references"]
-        committee = committee_identity(
-            plan["model_version"], model["model_paths"], model["model_file_evidence"],
-        )
-        if committee is None or adaptive.get("model_version") != plan["model_version"]:
-            raise ValueError("Adaptive FT requires calibration and model hashes for this committee")
+        require_calibration(adaptive, committee)
     preparation_progress("effects_started", {"directory": str(root)})
     root.mkdir(parents=True)
     mapping = _copy_frozen_inputs(plan["inputs"], root)

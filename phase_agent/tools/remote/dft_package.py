@@ -6,7 +6,7 @@ import shlex
 from phase_agent.tools.remote.transfer_bundle import input_files
 
 
-def tree_digest(root, files=None):
+def tree_digest(root, files=None, *, require_snapshot=True):
     # Keep this function self-contained. The login node runs it before loading
     # any code from the uploaded batch, with only the Python standard library.
     import hashlib
@@ -32,8 +32,11 @@ def tree_digest(root, files=None):
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 content.update(chunk)
         rows.append((relative.as_posix(), content.hexdigest()))
-    if not {"batch.snapshot.json", "manifest.json", "submit.sbatch"} <= {name for name, _ in rows}:
-        raise ValueError("DFT package is missing its snapshot, manifest, or submit script")
+    required = {"manifest.json", "submit.sbatch"}
+    if require_snapshot:
+        required.add("batch.snapshot.json")
+    if not required <= {name for name, _ in rows}:
+        raise ValueError("DFT package is missing required input files")
     return hashlib.sha256(json.dumps(sorted(rows)).encode("ascii")).hexdigest()
 
 

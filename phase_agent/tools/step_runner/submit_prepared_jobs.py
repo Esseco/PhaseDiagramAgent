@@ -1,6 +1,10 @@
 """Submit prepared jobs once from a network-capable login node."""
 
 from copy import deepcopy
+from pathlib import Path
+
+from phase_agent.evidence.dft_round_status import is_dft_batch
+from phase_agent.tools.remote.dft_package import tree_digest
 
 from phase_agent.tools.step_runner.check_node_role import check_node_role
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
@@ -17,8 +21,6 @@ def dft_submission_check(state, batch, confirmation, *, package_digest=None):
     import hashlib
     import json
     import secrets
-    from pathlib import Path
-    from phase_agent.evidence.dft_round_status import is_dft_batch
 
     ids = set(batch.get("task_ids") or [])
     members = dft_batch_members(state, batch)
@@ -70,7 +72,21 @@ def submit_prepared_jobs(state_path, *, scheduler, node_role=None, limit=None, c
             continue
         if limit is not None and len(submitted) >= int(limit):
             break
-        check = dft_submission_check(state, batch, confirm_dft)
+        package_digest = None
+        if is_dft_batch(batch, dft_batch_members(state, batch)):
+            # SlurmBatchRunner writes a dedicated directory without a transfer snapshot.
+            script = Path(batch.get("script_path") or "")
+            try:
+                manifest = Path(batch.get("manifest_path") or "")
+                if script.name != "submit.sbatch" or manifest != script.with_name("manifest.json"):
+                    raise ValueError("Unexpected prepared batch layout")
+                package_digest = tree_digest(script.parent, require_snapshot=False)
+            except (OSError, ValueError):
+                batch.pop("dft_confirmation", None)
+                write_json(state_path, state)
+                return {"status": "dft_package_verification_required", "batch_id": batch["batch_id"],
+                        "state": state, "submitted": submitted}
+        check = dft_submission_check(state, batch, confirm_dft, package_digest=package_digest)
         if check:
             write_json(state_path, state)
             return {**check, "state": state, "submitted": submitted}

@@ -84,6 +84,7 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
         paths = [tmp_path / f"model_{i}" for i in range(4)]
         for i, path in enumerate(paths):
             path.write_text(str(i), encoding="utf8")
+        job["parameters"]["mace_head"] = "test_head"
         job["model_paths"] = list(map(str, paths))
         job["model_file_evidence"] = [
             {"model_path": str(path), "sha256": file_checksum(path)} for path in paths
@@ -108,6 +109,7 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
             if case == "four":
                 assert frame["force_qbc_committee"] == {
                     "model_version": "m",
+                    "mace_head": "test_head",
                     "member_sha256": sorted(row["sha256"] for row in job["model_file_evidence"]),
                 }
             else:

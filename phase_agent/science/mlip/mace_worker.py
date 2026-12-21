@@ -600,7 +600,8 @@ def run_mace_worker(job: dict) -> dict:
     from phase_agent.science.qbc.committee_identity import committee_identity, stamp_force_qbc
 
     committee = committee_identity(
-        job.get("model_version"), model_paths, job.get("model_file_evidence"), verify_files=True,
+        job.get("model_version"), model_paths, job.get("model_file_evidence"),
+        verify_files=True, mace_head=mace_head,
     )
     if committee is not None:
         class CommitteeTrajectoryRunner(runner_type):
