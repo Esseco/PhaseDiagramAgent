@@ -20,7 +20,7 @@ def test_monitor_increase_preserves_jumps():
         reassess_monitor_events(monitor, 50, 40)
 
 
-@pytest.mark.parametrize("test_cell", [6, 7, 8], ids=["train-overlap", "valid-overlap", "disjoint"])
+@pytest.mark.parametrize("test_cell", [6, 7, 8, 9, 10], ids=["train-overlap", "valid-overlap", "disjoint", "changed-poscar", "low-mn"])
 def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, monkeypatch, test_cell):
     from ase import Atoms
     from ase.io import write
@@ -39,10 +39,10 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
         key = f"sample-{i}"
         roles[key] = role
         cell = test_cell if role == "ft_test" else 6 + i
-        atoms = Atoms("NaO", positions=[[0, 0, 0], [1, 1, 1]], cell=[cell] * 3, pbc=True)
+        atoms = Atoms("NaMnO", positions=[[0, 0, 0], [1, 1, 1], [2, 2, 2]], cell=[cell] * 3, pbc=True)
         atoms.info.update(candidate_id=key, REF_energy=-8.0)
-        atoms.arrays["REF_forces"] = np.zeros((2, 3))
-        labels[key] = dict(electronic_converged=True, moments=[0, 0], energy=-8.0,
+        atoms.arrays["REF_forces"] = np.zeros((3, 3))
+        labels[key] = dict(electronic_converged=True, moments=[0, 3.5, 0], energy=-8.0,
                            forces=atoms.arrays["REF_forces"].tolist(),
                            poscar=str(Poscar(AseAtomsAdaptor.get_structure(atoms))))
         file = training / f"{role}.xyz"
@@ -51,7 +51,13 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
     (training / "roles.json").write_text(json.dumps(roles))
     (training / "ready.json").write_text(json.dumps(ready))
     manifest = tmp_path / "dft/manifest.csv"
-    manifest.write_text("candidate_id\n" + "\n".join(roles))
+    manifest.write_text("candidate_id,phase,POSCAR\n" + "\n".join(
+        f"{key},O3,{ex.digest(labels[key]['poscar'].encode())}" for key in roles
+    ))
+    if test_cell == 10:
+        labels["sample-0"]["moments"][1] = 0.0
+    if test_cell == 9:
+        labels["sample-0"]["poscar"] = labels["sample-1"]["poscar"]
     checked = tmp_path / "dft_checks.json"
     checked.write_text(json.dumps(labels))
     archive, checks = tmp_path / "archive.zip", tmp_path / "checks.zip"
@@ -73,6 +79,18 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
     args = SimpleNamespace(state_path=path), "b", archive, checks, ex.checksum(archive), ex.checksum(checks)
     original = path.read_bytes()
     assert ex.review(*args, accept_external=True) == receipt
+    if test_cell == 9:
+        with pytest.raises(ValueError, match="poscar_binding"):
+            ex.review(*args, inherit_ft_train=True, accept_external=True)
+        assert path.read_bytes() == original
+        return
+    if test_cell == 10:
+        manager = SimpleNamespace(data={"system_config": {"is_layered_oxide": False}})
+        args[0].chat_handler = SimpleNamespace(workflow_kwargs={"manager": manager})
+        with pytest.raises(ValueError, match="ft_unaccepted_label"):
+            ex.review(*args, inherit_ft_train=True, accept_external=True)
+        assert path.read_bytes() == original
+        return
     if test_cell != 8:
         with ZipFile(archive) as z, ZipFile(checks) as c, pytest.raises(ValueError, match="ft_holdout_overlap"):
             ex.heldout(z, c, batches, "foundation")
@@ -80,6 +98,7 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
             ex.review(*args, inherit_ft_train=True, accept_external=True)
         assert path.read_bytes() == original
         return
+    assert ex.review(*args, inherit_ft_train=True)["preview_only"]
     system = {"is_layered_oxide": False, "dft_magnetic_abs_ranges": {"Na": [1, 2]}}
     manager = SimpleNamespace(data={"system_config": system})
     args[0].chat_handler = SimpleNamespace(workflow_kwargs={"manager": manager})

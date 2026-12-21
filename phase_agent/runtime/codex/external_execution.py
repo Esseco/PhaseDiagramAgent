@@ -103,12 +103,22 @@ def _verified_ft(z, checks, batches, manager, *, inherit=False):
     manifest = table(z, "dft/manifest.csv")
     require(len(labels) == len(manifest) == batches[2]["count"]
             and set(labels) == {m["candidate_id"] for m in manifest}, "label_scope")
+    by_id = {m["candidate_id"]: m for m in manifest}
     accepted = {}
     for key, row in labels.items():
         require(row["electronic_converged"] is True, "electronic")
         s = Poscar.from_str(row["poscar"]).structure
         out = dict(structure=s.as_dict(), magnetic_moments=dict(
             moments=row["moments"], elements=[site.specie.symbol for site in s]))
+        # Single points preserve the input geometry. A hash-bound layered source
+        # can require the moment gate, never waive it or assign a final phase.
+        from phase_agent.science.dft.layered_spin_scope import LAYERED_PHASES
+
+        source = by_id[key]
+        if source.get("POSCAR"):
+            require(digest(row["poscar"].encode()) == source["POSCAR"], "poscar_binding")
+            if source.get("phase") in LAYERED_PHASES:
+                out["verified_layered_single_point"] = True
         spin = apply_dft_spin_standard(dict(stage="dft_single_point", status="completed",
                                            outputs=out, checks_passed=True), manager)
         if spin["checks_passed"]:
