@@ -68,6 +68,7 @@ def test_approved_activation_avoids_recursive_copy_of_task_history():
         config={},
     )
     assert result["status"] == "activated"
+    assert "state" not in result["activation"]
     assert result["state"]["tasks"] is tasks
     assert result["state"]["active_model_version"] == "new"
     assert state["candidate_models"]["new"]["status"] == "validated_candidate"

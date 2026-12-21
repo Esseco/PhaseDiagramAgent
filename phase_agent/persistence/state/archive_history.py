@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 from datetime import datetime, timezone
+import gzip
 import hashlib
+import shutil
 import json
 from pathlib import Path
 from typing import Any
@@ -133,6 +135,41 @@ def _partition_records(
     return archived, kept
 
 
+def _compact_activations(source, state, identity, destination, dry_run):
+    """Offline repair of legacy activation receipts, independent of retention limits."""
+    def strip(row):
+        if not isinstance(row, dict):
+            return 0
+        activation = row.get("activation")
+        snapshot = activation.get("state") if isinstance(activation, dict) else None
+        count = 0
+        if isinstance(snapshot, dict) and "active_model_version" in snapshot and "tasks" in snapshot:
+            del activation["state"]
+            count = 1
+        return count + sum(strip(row.get(k)) for k in ("result", "execution", "execution_result"))
+
+    count = 0
+    for key in ("action_records", "event_history", "decisions", "invocations"):
+        rows = state.get(key) or []
+        count += sum(strip(row) for row in (rows.values() if isinstance(rows, dict) else rows))
+    report = dict(state_path=str(source), bytes_before=source.stat().st_size, snapshots=count)
+    if not count or dry_run:
+        return dict(report, status="dry_run" if count else "noop")
+
+    folder = Path(destination) if destination else source.parent / "history"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = folder / f"before_activation_compaction_{stamp}.json.gz"
+    with source.open("rb") as src, gzip.open(backup, "xb", compresslevel=1) as stream:
+        shutil.copyfileobj(src, stream, 1024 * 1024)
+    with gzip.open(backup, "rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != identity[2][0]:
+            raise ValueError("activation_backup_verification_failed")
+    write_json_if_version(source, state, identity)
+    return dict(report, status="compacted", backup_path=str(backup),
+                bytes_after=source.stat().st_size)
+
+
 def archive_state_history(
     state_path: str | Path,
     *,
@@ -143,6 +180,7 @@ def archive_state_history(
     keep_recent_costs: int = 200,
     destination_dir: str | Path | None = None,
     dry_run: bool = False,
+    activations_only: bool = False,
 ) -> dict[str, Any]:
     """Archive settled historical lists from state.json with SHA256 verification."""
     limits = {
@@ -165,6 +203,9 @@ def archive_state_history(
     state = read_json(source)
     if not isinstance(state, dict):
         raise ValueError("invalid_state_payload")
+
+    if activations_only:
+        return _compact_activations(source, state, identity, destination_dir, dry_run)
 
     protected_ids = _collect_protected_ids(state)
     archived_records: dict[str, list[Any]] = {}
@@ -270,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-actions", type=int, default=200)
     parser.add_argument("--keep-costs", type=int, default=200)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--activations-only", action="store_true",
+                        help="Keep every record and remove only embedded activation snapshots")
     args = parser.parse_args(argv)
     result = archive_state_history(
         args.state,
@@ -280,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         keep_recent_costs=args.keep_costs,
         destination_dir=args.destination,
         dry_run=args.dry_run,
+        activations_only=args.activations_only,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

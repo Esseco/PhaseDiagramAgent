@@ -49,6 +49,11 @@ def _audit_without_state(record, *, owned):
     act = current.get("action")
     if isinstance(act, dict):
         current["action"] = _compact_action(act, owned=owned)
+    # Legacy model switches returned the run state twice, including inside
+    # the activation receipt. Drop that copy before deepcopy, not afterwards.
+    activation = current.get("activation")
+    if isinstance(activation, dict) and isinstance(activation.get("state"), dict):
+        current["activation"] = {k: v for k, v in activation.items() if k != "state"}
     for key in ("result", "execution", "execution_result"):
         if isinstance(current.get(key), dict):
             current[key] = _audit_without_state(current[key], owned=owned)

@@ -116,3 +116,35 @@ def test_archive_state_history_cli(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "dry_run"
     assert out["archived_counts"]["event_history"] == 7
+
+
+def test_activation_only_is_reversible_idempotent_and_preserves_all_records(tmp_path):
+    import gzip
+
+    path = tmp_path / "state.json"
+    state = _sample_state()
+    snapshot = {"tasks": ["big"] * 500, "active_model_version": "v1"}
+    receipt = {"result": {"activation": {"state": snapshot, "status": "activated"}}}
+    row = {"execution": receipt, "execution_result": receipt, "record_id": "abc"}
+    state.update(decisions=[row], invocations={"abc": row}, event_history=[row],
+                 action_records=[{"execution": receipt}], _history_compaction_version=3)
+    write_json(path, state)
+    original = path.read_bytes()
+    assert archive_state_history(path, activations_only=True, dry_run=True)["snapshots"] == 7
+    assert path.read_bytes() == original and not (tmp_path / "history").exists()
+    result = archive_state_history(path, activations_only=True)
+    assert result["snapshots"] == 7 and result["bytes_after"] < result["bytes_before"]
+    with gzip.open(result["backup_path"]) as stream:
+        assert stream.read() == original
+    del receipt["result"]["activation"]["state"]
+    assert read_json(path) == state
+    assert archive_state_history(path, activations_only=True)["status"] == "noop"
+
+
+def test_activation_only_preserves_non_snapshot_fields(tmp_path):
+    path = tmp_path / "state.json"
+    state = {"action_records": [{"activation": {"state": {"status": "pending"}}}]}
+    write_json(path, state)
+    before = path.read_bytes()
+    assert archive_state_history(path, activations_only=True)["status"] == "noop"
+    assert path.read_bytes() == before and not (tmp_path / "history").exists()
