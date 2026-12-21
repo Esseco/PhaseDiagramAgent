@@ -290,8 +290,12 @@ def _inherit_ft_train(path, state, state_hash, batches, prior, archive, checks, 
         if not legacy:
             return result
 
+    # A later budget or generation edit can advance the config version. Only
+    # revalidate previously bound rows across that change, with the current
+    # manager and both the exact old evidence and current checks above.
+    same_config = batch["config_version"] == state["confirmed_config_version"]
     require(not state.get("pending_execution_policies") and not state.get("pending_tasks")
-            and batch["config_version"] == state["confirmed_config_version"], "training_scope")
+            and (same_config or (legacy and manager is not None)), "training_scope")
     require((legacy or not existing)
             and not any(row.get("data_id") in selected for row in state.get("new_dft_records", [])),
             "training_id_conflict")

@@ -110,6 +110,7 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
         assert rows[0]["spin_state_check"]["status"] == "not_applicable"
         assert not spin_standard_passed(rows[0])
         state = json.loads(original)
+        state["confirmed_config_version"] = "later-budget"
         state["dft_training_records"] = rows
         state["relax_mc_batches"]["b"]["external_execution"]["training_import"] = legacy
         path.write_text(json.dumps(state))
@@ -123,6 +124,10 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
             return
         preview = ex.review(*args, inherit_ft_train=True)
         assert preview["preview_only"] and preview["holdout_geometry_version"] == 2
+        path.write_text(json.dumps(dict(state, pending_tasks=[{"task_id": "pending"}])))
+        with pytest.raises(ValueError, match="training_scope"):
+            ex.review(*args, inherit_ft_train=True, accept_external=True)
+        path.write_bytes(before)
         assert set(preview["holdout_geometry_ids"]) > set(held)
         assert path.read_bytes() == before
         state["dft_training_records"][0]["energy"] += 1
@@ -160,6 +165,10 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
         ex.review(*args, inherit_ft_train=True, accept_external=True)
     assert path.read_bytes() == original
     system["dft_magnetic_abs_ranges"]["Na"] = [0, 0.1]
+    path.write_text(json.dumps(dict(json.loads(original), confirmed_config_version="other")))
+    with pytest.raises(ValueError, match="training_scope"):
+        ex.review(*args, inherit_ft_train=True, accept_external=True)
+    path.write_bytes(original)
     preview = ex.review(*args, inherit_ft_train=True)
     assert preview["preview_only"] and len(preview["data_ids"]) == 1
     assert len(preview["holdout_geometry_ids"]) == (3 if test_cell == 11 else 2)
