@@ -8,6 +8,13 @@ from copy import deepcopy
 from pathlib import Path
 
 
+from phase_agent.science.structures.identify_layered_phase_fast import (
+    STACKING_ADAPTER_SHA256,
+    STACKING_REGISTRY_SHA256,
+    STACKING_VERSION,
+    identify_layered_phase_fast,
+)
+
 STAGES = {"relax_and_feature", "deep_search", "dft_single_point", "dft_relax"}
 
 
@@ -104,11 +111,6 @@ def identify_result_phase(
                         raise ValueError("final_structure_changed_during_classification")
                 from phase_agent.science.structures.identify_branch import (
                     calculate_x,
-                    identify_phase,
-                    identify_supercell,
-                )
-                from phase_agent.science.structures.identify_layered_phase_fast import (
-                    identify_layered_phase_fast,
                 )
                 from phase_agent.science.structures.boundary_utils import (
                     allowed_phases,
@@ -119,42 +121,24 @@ def identify_result_phase(
                     ((manager.data.get("system_config") or {}).get("species") or {}).get("mobile")
                     or ["Na"]
                 )[0]
+                # A composition rule is an eligibility filter, not a measurement.
                 if configured_phase:
-                    phase, method = configured_phase, "unique_configured_phase"
-                    if phase == "O1" and _legacy_na0_default_enabled(manager):
-                        method = "Na_free_O1_default"
-                elif any(site.is_ordered and site.specie.symbol == mobile for site in structure):
-                    detected = identify_layered_phase_fast(structure, cation=mobile)
-                    if detected.get("phase") == "X":
-                        detected = identify_phase(structure, cation=mobile)
-                    phase, method = detected.get("phase"), detected.get("method")
+                    report = identify_layered_phase_fast(structure, cation=mobile)
+                    phase, method = report["phase"], report["method"]
+                    # Preserve the single-phase fallback even for inconclusive slab geometry.
+                    if report["reason"] == "invalid_slab":
+                        phase, method = configured_phase, "unique_configured_phase"
+                        if phase == "O1" and _legacy_na0_default_enabled(manager):
+                            method = "Na_free_O1_default"
+                    elif phase == "X":
+                        raise ValueError("stacking:" + report["reason"])
                 else:
-                    boundary = manager.boundary
-                    allowed = allowed_phases_at_x(boundary["P"], calculate_x(structure))
-                    references = phase_references or (
-                        (manager.data.get("system_config") or {}).get("phase_references") or {}
-                    )
-                    if not references:
-                        raise ValueError("phase_references_required_for_empty_mobile_sites")
-                    boundary = manager.boundary
-                    allowed = allowed_phases_at_x(boundary["P"], calculate_x(structure))
-                    from phase_agent.science.structures.boundary_utils import (
-                        load_structure,
-                    )
+                    from phase_agent.science.structures.identify_branch import identify_phase
 
-                    loaded = {name: load_structure(value) for name, value in references.items()}
-                    hint = next(iter(allowed)) if len(allowed) == 1 else None
-                    phase, _, _ = identify_supercell(
-                        structure,
-                        loaded,
-                        boundary,
-                        phase_hint=hint,
-                        tolerance=0.25,
-                        ambiguity_tolerance=1e-6,
-                    )
-                    if phase not in allowed:
-                        raise ValueError("identified_phase_outside_composition_boundary")
-                    method = "reference_supercell"
+                    detected = identify_phase(structure, cation=mobile)
+                    if detected.get("phase") == "X" and detected.get("reason"):
+                        raise ValueError("stacking:" + detected["reason"])
+                    phase, method = detected.get("phase"), detected.get("method")
                 boundary = getattr(manager, "boundary", None)
                 if not phase or phase == "X":
                     raise ValueError(f"unrecognized_phase:{phase}")
@@ -289,6 +273,9 @@ def _classification_scope(manager, phase_references, *, configured_phase=None):
         else:
             described[name] = str(value)
     payload = {
+        "stacking": STACKING_VERSION,
+        "stacking_registry_sha256": STACKING_REGISTRY_SHA256,
+        "stacking_adapter_sha256": STACKING_ADAPTER_SHA256,
         "boundary": getattr(manager, "boundary", None),
         "mobile": (
             ((manager.data.get("system_config") or {}).get("species") or {}).get("mobile") or ["Na"]
@@ -327,7 +314,9 @@ def _portable_classification_scope(manager, phase_references, *, configured_phas
         rules = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
         rules["identify_result_phase.py"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         payload = {
-            "schema": "phase-rules-v1",
+            "schema": "phase-rules-v2",
+            "stacking": STACKING_VERSION,
+            "stacking_registry_sha256": STACKING_REGISTRY_SHA256,
             "rules": rules,
             "boundary": getattr(manager, "boundary", None),
             "mobile": ((manager.data.get("system_config") or {}).get("species") or {}).get("mobile")

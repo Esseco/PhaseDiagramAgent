@@ -7,9 +7,18 @@ import shutil
 import shlex
 
 
+def freeze_registry(runtime):
+    from phase_agent.science.structures.identify_layered_phase_fast import registry
+
+    target = Path(runtime) / "phase_agent/science/structures/_frozen_registry.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(registry.__file__, target)
+
+
 def copy_phase_runtime(runtime):
     """Copy the minimal, independently importable phase runtime."""
     runtime = Path(runtime)
+    freeze_registry(runtime)
     source = Path(__file__).resolve().parents[2]
     files = (
         "__init__.py",
