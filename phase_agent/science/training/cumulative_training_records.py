@@ -67,6 +67,12 @@ def sampling_references(state):
     held = reserved_holdouts(state)
     seen = set()
     for row in [*(state.get("dft_dataset_records") or []), *cumulative_training_records(state)]:
+        # Dataset mirrors bypass cumulative_training_records. Apply the same
+        # external-label gate before accepting either source as an FPS center.
+        if row.get("dft_data_role") == "external_ft_train" and (
+            row.get("external_ft_spin_version") != 1 or not spin_standard_passed(row)
+        ):
+            continue
         if not (
             row.get("status") == "completed"
             and row.get("checks_passed") is True

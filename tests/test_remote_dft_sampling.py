@@ -76,10 +76,16 @@ def test_later_model_and_inherited_training():
     state.pop("upload_layout")
     rec = dict(status="completed", checks_passed=True, converged=True, training_ready=True,
                structure=AseAtomsAdaptor.get_structure(_make_atoms(1)).as_dict(),
-               dft_data_role="external_ft_train", source_sha256="verified")
+               dft_data_role="external_ft_train", source_sha256="verified", external_ft_spin_version=1,
+               spin_state_check={"applies": False, "status": "not_applicable"})
     state["dft_training_records"] = [rec, rec, dict(rec, checks_passed=False)]
     assert not first_mlip_search_pending(state)
     assert len(list(sampling_references(state))) == 1
+    legacy = dict(rec, final_frame_valid=True)
+    del legacy["external_ft_spin_version"]
+    failed = dict(rec, spin_state_check={"applies": True, "status": "failed"})
+    for source in ("dft_dataset_records", "dft_training_records"):
+        assert not list(sampling_references({source: [legacy, failed]}))
 
 
 @pytest.mark.parametrize("exported", [True, False])
@@ -217,6 +223,18 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
     }}}
     with pytest.raises(ValueError, match="holdout_overlap"):
         verify_remote_dft_sampling(root, held_state, snapshot=None)
+
+    # A validated extxyz row and its POSCAR can straddle a rounding boundary.
+    other = read(root / result["selected"][-1]["structure_path"], format="vasp")
+    frac = other.get_scaled_positions()
+    frac[0, 0] += 6e-8
+    other.set_scaled_positions(frac)
+    alias = split_geometry_id(other)
+    assert alias != held
+    receipt = {"holdout_geometry_version": 2, "holdout_geometry_ids": [alias, held]}
+    prior = {"external_execution": {"training_import": receipt}}
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        verify_remote_dft_sampling(root, {**state, "relax_mc_batches": {"prior": prior}}, snapshot=None)
     assert result["gs_count"] == 1
     assert result["kmeans_count"] == 4
     assert result["sampling_method"] == "weighted_kmeans_pp_fps"
