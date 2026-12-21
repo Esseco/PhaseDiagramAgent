@@ -158,3 +158,17 @@ def test_explicit_dft_marker_and_changed_parameters_require_new_confirmation():
     code = dft_submission_check(state, batch, None)["confirmation_code"]
     state["tasks"][0]["parameters"]["ENCUT"] = 600
     assert dft_submission_check(state, batch, code)["confirmation_code"] != code
+
+
+def test_submission_packages_import_in_either_order():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    for first, second in (("step_runner", "remote"), ("remote", "step_runner")):
+        subprocess.run(
+            [sys.executable, "-B", "-c",
+             f"from phase_agent.tools import {first}, {second}; "
+             "assert callable(step_runner.submit_prepared_jobs) and callable(remote.submit_remote)"],
+            cwd=Path(__file__).resolve().parents[1], check=True,
+        )

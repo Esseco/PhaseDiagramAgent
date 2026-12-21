@@ -4,8 +4,6 @@ from copy import deepcopy
 from pathlib import Path
 
 from phase_agent.evidence.dft_round_status import is_dft_batch
-from phase_agent.tools.remote.dft_package import tree_digest
-
 from phase_agent.tools.step_runner.check_node_role import check_node_role
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
 
@@ -74,6 +72,9 @@ def submit_prepared_jobs(state_path, *, scheduler, node_role=None, limit=None, c
             break
         package_digest = None
         if is_dft_batch(batch, dft_batch_members(state, batch)):
+            # The remote package imports this runner via its public API.
+            from phase_agent.tools.remote.dft_package import tree_digest
+
             # SlurmBatchRunner writes a dedicated directory without a transfer snapshot.
             script = Path(batch.get("script_path") or "")
             try:
