@@ -7,7 +7,7 @@ from phase_agent.runtime.conversation_context import conversation_context
 def test_semantic_question_returns_short_answer_without_execution(tmp_path):
     from tests.test_unified_react_dialogue import make_handler
     from phase_agent.tools.step_runner.file_protocol import read_json
-    client = Mock(return_value={"kind": "answer", "answer": "K折用于评估泛化误差。"})
+    client = Mock(spec=[], return_value={"kind": "answer", "answer": "K折用于评估泛化误差。"})
     handler = make_handler(tmp_path, client)
     reply = handler([{"role": "user", "content": "这个K折究竟是干嘛的？"}])
     assert "K折用于" in reply

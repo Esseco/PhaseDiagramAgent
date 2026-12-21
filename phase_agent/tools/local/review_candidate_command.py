@@ -1,9 +1,8 @@
 """Explicit candidate review commands; generic continue/approve never activates."""
 
 import re
-from pathlib import Path
-from phase_agent.tools.local.training_handoff import digest_file
-from phase_agent.tools.local.recover_remote_training import inspect_training_results
+from phase_agent.tools.local.training_handoff import review_artifacts_match
+from phase_agent.tools.state.training_pending_validation import candidate_jobs, candidate_review_error
 from phase_agent.tools.workflows.create_model_update_handler import create_model_update_handler
 
 
@@ -48,6 +47,7 @@ def review_candidate_command(message, state, *, state_path=None):
     candidate = (state.get("candidate_models") or {}).get(version)
     if not candidate:
         return {"state": state, "reason": "候选版本不存在；未激活。"}
+    jobs = candidate_jobs(state, version)
     if command == "激活候选":
         if candidate.get("status") == "user_rejected":
             return {"state": state, "reason": "该候选已被拒绝；需重新审阅，未激活。"}
@@ -55,51 +55,10 @@ def review_candidate_command(message, state, *, state_path=None):
             return {"state": state, "reason": "该候选已经激活；未重复执行。"}
         if state.get("active_model_version") != candidate.get("old_model_version"):
             return {"state": state, "reason": "当前旧模型版本已改变，需重新验证；未激活。"}
-        jobs = [
-            job
-            for job in (state.get("remote_finetune_jobs") or {}).values()
-            if (job.get("training_handoff") or {}).get("candidate_model_version") == version
-        ]
         if len(jobs) != 1:
             return {"state": state, "reason": "候选训练来源不唯一；未激活。"}
-        job = jobs[0]
-        handoff = job["training_handoff"]
-        result = inspect_training_results(job)
-        cv = handoff.get("evidence_type") == "grouped_cross_validation_review"
-        artifact = (
-            Path(job["directory"])
-            / "results"
-            / ("cv_baseline_review.json" if cv else "validation-" + handoff["request_id"] + ".json")
-        )
-        expected_digest = handoff.get("review_sha256") if cv else handoff.get("validation_sha256")
-        if (
-            not result
-            or result.get("fingerprint") != handoff.get("training_fingerprint")
-            or not artifact.is_file()
-            or digest_file(artifact) != expected_digest
-        ):
+        if state_path and not review_artifacts_match(jobs[0]):
             return {"state": state, "reason": "训练或验证回传已改变；请先继续重新回收，未激活。"}
-    if state_path:
-        jobs = [
-            job
-            for job in state.get("remote_finetune_jobs", {}).values()
-            if (job.get("training_handoff") or {}).get("candidate_model_version") == version
-        ]
-        proposal = (
-            (jobs[0].get("training_handoff") or {}).get("direction_proposal")
-            if len(jobs) == 1
-            else None
-        )
-        if not proposal:
-            return {"state": state, "reason": "请先继续，让Agent生成持久化方向方案；未执行。"}
-        from phase_agent.graphs.direction_review_graph import direction_checkpoint
-
-        checkpoint = direction_checkpoint(
-            state_path, proposal, "approve" if command == "激活候选" else "reject"
-        )
-        expected = "approved" if command == "激活候选" else "rejected"
-        if checkpoint.get("status") != expected:
-            return {"state": state, "reason": "方向审批尚未完成；未执行。"}
     trigger = {
         "action": "ACTIVATE_CANDIDATE_MODEL" if command == "激活候选" else "REJECT_CANDIDATE_MODEL",
         "candidate_model_version": version,
@@ -107,15 +66,30 @@ def review_candidate_command(message, state, *, state_path=None):
         if command == "激活候选"
         else "user_rejection_reason": reason.strip(),
     }
+    if error := candidate_review_error(state, trigger):
+        return {"state": state, "reason": f"候选不符合本次审阅条件（{error}）；未执行。"}
+    if state_path:
+        proposal = (
+            (jobs[0].get("training_handoff") or {}).get("direction_proposal")
+            if len(jobs) == 1
+            else None
+        )
+        if not proposal:
+            return {"state": state, "reason": "请先继续，让Agent生成持久化方向方案；未执行。"}
+        from phase_agent.graphs.recovery.direction_review_graph import direction_checkpoint
+
+        checkpoint = direction_checkpoint(
+            state_path, proposal, "approve" if command == "激活候选" else "reject"
+        )
+        expected = "approved" if command == "激活候选" else "rejected"
+        if checkpoint.get("status") != expected:
+            return {"state": state, "reason": "方向审批尚未完成；未执行。"}
     result = create_model_update_handler()(trigger=trigger, state=state, manager=None, config={})
+    if result.get("reason") == "training_review_artifacts_changed":
+        return {"state": state, "reason": "训练或验证回传已改变；请先继续重新回收，未激活。"}
     updated = result["state"]
-    if result["status"] == "activated":
-        for job in updated.get("remote_finetune_jobs", {}).values():
-            if (job.get("training_handoff") or {}).get("candidate_model_version") == version:
-                job["activated"] = True
-                job["training_handoff"]["stage"] = "activated"
     return {
         "state": updated,
         "reason": f"候选 {version}：{result['status']}。"
-        + ("下一步说“继续”，审阅新模型结构刷新方案。" if result["status"] == "activated" else ""),
+        + ("模型已切换，下一步审阅生成刷新文件方案。" if result["status"] == "activated" else ""),
     }

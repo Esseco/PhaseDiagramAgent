@@ -13,10 +13,34 @@ TERMINAL_STATUSES = {"completed", "failed", "timeout", "cancelled"}
 ACTIVE_STATUSES = {"pending", "running"}
 
 
+def task_positions_by_id(tasks):
+    """Preserve the first match used by historical ledgers with duplicate IDs."""
+    positions = {}
+    for index, row in enumerate(tasks):
+        identifier = row.get("task_id")
+        if isinstance(identifier, str):
+            positions.setdefault(identifier, index)
+    return positions
+
+
+def merge_task_result(prior, result):
+    """The registered plan stays authoritative when a worker echoes its task."""
+    merged = {**prior, **result}
+    if "planned_relative_cost" in prior:
+        merged["planned_relative_cost"] = prior["planned_relative_cost"]
+    return merged
+
+
 def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned=False) -> dict:
     current = state if _owned and state is not None else deepcopy(state or {})
-    tasks = current.setdefault("tasks", deepcopy(current.get("pending_tasks") or []))
+    if "tasks" not in current:
+        current["tasks"] = deepcopy(current.get("pending_tasks") or [])
+    tasks = current["tasks"]
     processed = current.setdefault("processed_task_ids", [])
+    positions = task_positions_by_id(tasks) if recovered_results else {}
+    processed_ids = (
+        {tid for tid in processed if isinstance(tid, str)} if recovered_results else set()
+    )
     reconciled = []
     from phase_agent.persistence.ledger.result_validation import (
         validate_scientific_result,
@@ -25,8 +49,11 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
     )
 
     for index, incoming in enumerate(recovered_results or []):
+        task_id = incoming.get("task_id") if isinstance(incoming, dict) else None
+        existing_index = positions.get(task_id) if isinstance(task_id, str) else None
+        prior = tasks[existing_index] if existing_index is not None else {}
         try:
-            validate_scientific_result(incoming)
+            validate_scientific_result(incoming, bound_task=prior)
         except InvalidScientificResult as error:
             task_id = (
                 incoming.get("task_id")
@@ -51,12 +78,7 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
                 }
             )
             continue
-        existing_index = next(
-            (index for index, item in enumerate(tasks) if item.get("task_id") == task_id),
-            None,
-        )
         try:
-            prior = tasks[existing_index] if existing_index is not None else {}
             validate_result_binding(result, prior)
         except InvalidScientificResult as error:
             current.setdefault("result_validation_errors", {})[task_id] = {
@@ -69,8 +91,7 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
             }
             reconciled.append({"status": "rejected", "task_id": task_id, "reason": error.code})
             continue
-        current.setdefault("result_validation_errors", {}).pop(task_id, None)
-        if existing_index is not None and tasks[existing_index].get("recovery_cancelled") is True:
+        if prior.get("recovery_cancelled") is True:
             reconciled.append(
                 {
                     "status": "rejected",
@@ -81,7 +102,13 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
                 }
             )
             continue
-        if task_id in processed and status in TERMINAL_STATUSES:
+        if status in ACTIVE_STATUSES and (
+            task_id in processed_ids or prior.get("status") in TERMINAL_STATUSES
+        ):
+            reconciled.append({"status": "already_processed", "task_id": task_id})
+            continue
+        current.setdefault("result_validation_errors", {}).pop(task_id, None)
+        if task_id in processed_ids:
             if existing_index is not None:
                 from phase_agent.tools.state.dft_result_refresh import (
                     validated_magnetic_refresh,
@@ -104,16 +131,16 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
             reconciled.append({"status": "already_processed", "task_id": task_id})
             continue
         if existing_index is None:
+            existing_index = positions[task_id] = len(tasks)
             tasks.append(result)
         else:
-            prior = tasks[existing_index]
             if status == "completed" and prior.get("stage") == "deep_search":
                 initial = prior.get("input_energy_per_atom")
                 final = (result.get("outputs") or {}).get("energy_per_atom")
                 if isinstance(initial, (int, float)) and isinstance(final, (int, float)):
                     result["energy_improvement"] = float(initial) - float(final)
                     result["energy_improvement_unit"] = "eV/atom"
-            tasks[existing_index] = {**tasks[existing_index], **result}
+            tasks[existing_index] = merge_task_result(prior, result)
         effective = current.setdefault("effective_decisions", {}).setdefault(task_key, {})
         effective["status"] = status
         if status in TERMINAL_STATUSES:
@@ -141,31 +168,13 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
                         max(0.0, float(result["actual_mc_steps"]) / float(requested)),
                     )
                     estimate_basis = "estimated_from_actual_steps_not_measured_cost"
-                    result["actual_cost"] = None
-                    result["estimated_cost"] = estimated_cost
-                    result["estimated_cost_basis"] = estimate_basis
-                    matched = next((row for row in tasks if row.get("task_id") == task_id), None)
-                    if matched is not None:
-                        matched.update(
-                            {
-                                "actual_cost": None,
-                                "estimated_cost": estimated_cost,
-                                "estimated_cost_basis": estimate_basis,
-                                "actual_gpu_core_hours": gpu["actual_gpu_core_hours"],
-                                "gpu_cost_source": gpu["source"],
-                            }
-                        )
-            matched = next((row for row in tasks if row.get("task_id") == task_id), None)
-            if matched is not None:
-                matched.update(
-                    {
-                        "actual_cost": reported_cost,
-                        "estimated_cost": estimated_cost,
-                        "estimated_cost_basis": estimate_basis,
-                        "actual_gpu_core_hours": gpu["actual_gpu_core_hours"],
-                        "gpu_cost_source": gpu["source"],
-                    }
-                )
+            tasks[existing_index].update(
+                actual_cost=reported_cost,
+                estimated_cost=estimated_cost,
+                estimated_cost_basis=estimate_basis,
+                actual_gpu_core_hours=gpu["actual_gpu_core_hours"],
+                gpu_cost_source=gpu["source"],
+            )
             settlement = settle_budget(
                 current,
                 task_key=task_key,
@@ -181,8 +190,8 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
             current = settlement["state"]
             tasks = current.setdefault("tasks", tasks)
             processed = current.setdefault("processed_task_ids", processed)
-            if task_id not in processed:
-                processed.append(task_id)
+            processed_ids.add(task_id)
+            processed.append(task_id)
             effective = current.setdefault("effective_decisions", {}).setdefault(task_key, {})
             effective.update({"status": status, "result_recorded": True})
             settled_record = current.setdefault("budget_reservations", {}).get(task_key) or {}
@@ -212,8 +221,71 @@ def reconcile_task_results(state: dict | None, recovered_results=None, *, _owned
                 reservation["status"] = "submitted" if status == "pending" else "running"
             reconciled.append({"status": status, "task_id": task_id, "task_key": task_key})
     current["pending_tasks"] = active_pending_tasks(tasks)
+    mark_recovered_batches(current)
     if current.get("tiered_mc_state"):
         from phase_agent.science.mc.second_round_state import reconciled_mc_state
 
         current["tiered_mc_state"] = reconciled_mc_state(current)
     return {"state": current, "reconciled": reconciled}
+
+
+def reconcile_verified_batch(state, results, *, external_ids=(), _owned=False):
+    """Settle verified terminal receipts, including failures. Scientific feedback is separate."""
+    external = set(external_ids)
+    ids = {row["task_id"] for row in results}
+    keys = {row["task_key"] for row in results}
+    if not results or len(ids) != len(results) or len(keys) != len(results) or not external <= ids:
+        raise ValueError("batch_identity_mismatch")
+    registered = state.get("tasks") or state.get("pending_tasks") or []
+    existing = {row.get("task_id") for row in registered}
+    external_keys = {row["task_key"] for row in results if row["task_id"] in external}
+    if (
+        external & existing
+        or not (ids - external) <= existing
+        or any(row.get("task_key") in external_keys for row in registered)
+    ):
+        raise ValueError("batch_task_origin_mismatch")
+    reservations = state.get("budget_reservations") or {}
+    if (
+        external_keys.intersection(reservations)
+        or not (keys - external_keys) <= reservations.keys()
+    ):
+        raise ValueError("batch_reservation_mismatch")
+
+    replay = reconcile_task_results(state, results, _owned=_owned)
+    for task, row in zip(results, replay["reconciled"], strict=True):
+        expected = "unknown_reservation" if task["task_id"] in external else "settled"
+        if row["status"] != expected:
+            raise ValueError(f"batch_reconciliation_failed:{row}")
+    current = replay["state"]
+    if external:
+        for task in current["tasks"]:
+            if task["task_id"] in external:
+                task["budget_accounting_status"] = "external_no_project_reservation"
+    return current
+
+
+def mark_recovered_batches(state):
+    """Close only batches whose own task results were all verified and reconciled."""
+    processed = set(state.get("processed_task_ids") or [])
+    by_id = {}
+    for task in state.get("tasks") or []:
+        by_id.setdefault(task.get("task_id"), []).append(task)
+    changed = 0
+    for batch in state.get("slurm_batches") or []:
+        if batch.get("status") not in {"prepared", "synced", "submitted", "running", "completed"}:
+            continue
+        ids = batch.get("task_ids") or []
+        if not ids or len(ids) != len(set(ids)) or not set(ids) <= processed:
+            continue
+        if not all(
+            len(by_id.get(task_id, [])) == 1
+            and by_id[task_id][0].get("batch_id") == batch.get("batch_id")
+            and by_id[task_id][0].get("status") in {"completed", "failed"}
+            and not by_id[task_id][0].get("recovery_cancelled")
+            for task_id in ids
+        ):
+            continue
+        batch["status"] = "results_synced"
+        changed += 1
+    return changed

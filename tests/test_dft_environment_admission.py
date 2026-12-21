@@ -1,6 +1,7 @@
 """Operational environments stay explicit and are checked before effects or reranking."""
 
 from copy import deepcopy
+import hashlib
 import json
 from unittest.mock import Mock
 
@@ -144,10 +145,28 @@ def test_direct_dft_preparation_leaves_no_directory_or_state_changes(tmp_path, m
 
     reuse = Mock(side_effect=AssertionError("no result ledger work before environment admission"))
     monkeypatch.setattr("phase_agent.persistence.shared_dft.reusable_results", reuse)
+    structure = tmp_path / "POSCAR"
+    structure.write_text("Fe\n1\n3 0 0\n0 3 0\n0 0 3\nFe\n1\nDirect\n0 0 0\n", encoding="utf-8")
+    digest = hashlib.sha256(structure.read_bytes()).hexdigest()
     state = {
         "tasks": [
-            {"task_id": "d1", "task_key": "k", "stage": "dft_single_point", "status": "pending"}
-        ]
+            {
+                "task_id": "d1",
+                "task_key": "k",
+                "stage": "dft_single_point",
+                "status": "pending",
+                "structure_path": str(structure),
+                "input_structure_sha256": digest,
+                "model_version": "m1",
+            }
+        ],
+        "remote_dft_sampling": {
+            "batch": {
+                "status": "accepted",
+                "model_version": "m1",
+                "selected": [{"structure_sha256": digest}],
+            }
+        },
     }
     before = deepcopy(state)
     root = tmp_path / "uploads"

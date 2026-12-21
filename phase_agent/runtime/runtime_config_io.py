@@ -1,7 +1,7 @@
 """Runtime configuration reading, reference resolution and restart inspection."""
 
 from copy import deepcopy
-from phase_agent.module_references import import_saved_module
+from phase_agent.compatibility.module_references import import_saved_module
 import json
 from pathlib import Path
 
@@ -43,9 +43,41 @@ def runtime_base_directory(config_file, settings):
     return base
 
 
+def runtime_phase_references(settings, config, base, reference_file):
+    """Isolated runs share the original runtime's inputs, never its output directories."""
+    source = settings.get("source_runtime_config")
+    if source:
+        base = runtime_base_directory(_resolve_path(source, base), settings)
+    if reference_file and reference_file.is_file():
+        references = _load_json_object(reference_file, "相图参考")
+    else:
+        system = config.get("system") or {}
+        if system.get("phase_reference_directory"):
+            from phase_agent.configuration.session.resolve_phase_reference_directory import (
+                resolve_phase_reference_directory,
+            )
+
+            resolved = resolve_phase_reference_directory({"system": system}, base_directory=base)
+            system = resolved["system"]
+        references = system.get("phase_references") or {}
+    if not isinstance(references, dict):
+        raise ValueError("相图参考必须是映射")
+    return {
+        key: str(_resolve_path(value, base)) if isinstance(value, str) and value else value
+        for key, value in references.items()
+    }
+
+
 def _load_json_object(path, label):
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if Path(path).name == "state.json":
+            from phase_agent.tools.step_runner.file_protocol import read_json
+
+            if not Path(path).is_file():
+                raise FileNotFoundError(path)
+            value = read_json(path)
+        else:
+            value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except FileNotFoundError as error:
         raise ValueError(f"{label}不存在：{path}") from error
     except json.JSONDecodeError as error:

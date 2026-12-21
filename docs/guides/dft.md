@@ -14,7 +14,7 @@
 ## Manual DFT preparation
 
 Approved pending DFT tasks use prepare_local_batch_files mode dft_inputs. The
-interface reuses Process_Vasp.generation.generate_atomate_input from Py-Code on
+interface reuses mat_core.vasp.inputs.generation.generate_atomate_input from Joey on
 the local Python path. dft_relax uses RelaxMaker; dft_single_point uses one StaticMaker
 directly, without preceding relaxation. Static overrides enforce NSW=0, IBRION=-1.
 
@@ -22,8 +22,12 @@ Parameters are stage-keyed incar_settings and kpoints_settings; relax/static key
 are allowed. GGA=None is forced in both input-set overrides (omit GGA tag).
 All project-generated INCAR files use ALGO=Normal. This layered-oxide project
 also enforces AMIX=0.2, BMIX=0.0001, AMIX_MAG=0.8, BMIX_MAG=0.0001 in both
-Py-Code relax input-set overrides and legacy atomate materialized inputs.
+mat-core relax input-set overrides and legacy atomate materialized inputs.
 The chosen candidate structure_path takes precedence over ledger source_path.
+
+Post-MC sampling first checks for eligible [historical DFT results](history-dft.md).
+Fresh active-learning tasks default to the pymatgen MP reciprocal densities
+and electronic convergence tolerance, with explicit project overrides respected.
 
 Upload the complete DFT allocation folder. Submit each task's GPU.sh once. The
 remote Python environment must provide atomate2, jobflow, pymatgen, VASP command
@@ -92,9 +96,7 @@ Agent先进行回收校验与相图更新、原轮模型同帧比较，并保存
 
 ## 四路决策的执行边界
 
-主模型设置更新：正式主模型复用com_1（main_model_index=0），与committee共用一个训练任务；不生成main_final。默认4正式成员+5折共9个训练任务；results/models.json标注is_main_model和is_committee_member，不重复导出。已有10任务目录不会自动改写。
-
-训练设置更新：用户指定所有训练使用patience=20，保留配置值，不再覆盖为max_num_epochs+1；committee/最终模型的同数据validation仅作训练监视，早停不构成独立泛化评估。原先禁用早停的说明不再适用。
+默认四个委员会成员共享相同的分组训练集和验证集，随机种子各不相同。`main_model_index=0` 预先指定 `com_1` 为主模型。验证集用于早停，默认 `patience=20`，测试集只供最终主模型评估。训练前已冻结的旧任务保持原方案。
 
 LLM基于结果与记忆比较微调、补DFT、新branch、收敛/停止；代码不替代科学判断。
 生成策略必须使用现有五种注册名称和正JSON整数配额，校验反馈定位到具体项。
@@ -106,20 +108,17 @@ adjust_strategy可请求配置修订：request_configuration_revision=true、pat
 审批后在state.requested_config_revision保存草稿，确认配置仍不改变；配置对话中确认patch后，
 再批准迁移。仅申请过且明确批准的false→true微调启用变更可迁移，不放宽科学配置迁移规则。
 
-默认微调执行复用prepare_mace_finetune：只生成远端输入、分组train/valid/test数据、run_training.sh以及复用现有MLIP GPU模板的GPU.sh。Agent返回上传目录与提交说明；不提供硬编码真实数据的一次性生成入口。未登记的既有目录不可直接覆盖。
-沿用已配置committee；未配置时默认4成员。正式committee全部合格数据参与训练，不做可能遗漏结构的bootstrap抽样，成员保留不同seed和配置。主模型默认5折，按branch/framework/structure来源分组，同来源不跨折泄漏。目录main_cv_1等保存各折输入，main_final全部合格数据参与训练。最终模型和committee的valid_file同train_file仅满足MACE训练监视要求，不是独立验证；patience大于固定训练epoch上限，泛化评估只使用K折留出数据。
+`prepare_mace_finetune` 生成训练输入。新项目默认多头，FT 使用本项目 DFT，PT 由原始 MACE 标注。采样按首轮 DIRECT、后续 KMeans++ FPS 执行。每轮 PT 排除所有 FT 几何。按本轮 FT 训练帧数计算，少于 100 帧配 5 倍 PT，100 至 199 帧配 2 倍，200 帧起等量。详见[训练、验证与恢复](training.md#doc-unified_training_evaluation)。
 
 旧配置缺少remote_mlip时，训练入口只复用实际远端GPU模板唯一明确的conda activate环境（现有mace），记录remote_environment.source；绝不从本机模型环境推断。明确remote_mlip配置优先，不修改确认配置。
 
-run_training.sh训练后自动运行便携collect_training_results.py。results/kfold_metrics.csv包含各折与合并留出样本能量/atom和逐分量力MAE/RMSE；energy_comparison.csv和force_comparison.csv保存eV单位逐点对比，力每原子3行。最终主模型与committee复制到results/models，models.json记录相对路径；training.finished.json只在完整评估和导出后写入。下载完整results即可取得模型和误差。缺失或歧义模型不伪造结果；本地模型回收/激活接口仍需独立审批。
-用户自行将完整目录上传，在目录内sbatch GPU.sh一次；复用现有集群资源模板，不提交作业、不本机训练。
-路径使用相对数据路径及已确认远端原模型/环境。模型回传后仍需独立验证适配器和单独激活审批。
+默认多头微调包包含一次共享 PT 准备、四个单 GPU 成员训练和一次测试汇总。Slurm 作业用 `afterany` 串联阶段，各成员检查已完成的 PT 回执。成员失败或缺失时收集脚本报告失败清单。按批准范围上传配对的 `*_input` 文件夹并执行一次 `sbatch submit_all.sh`，完成后回传 `*_output` 文件夹。`test_metrics.csv` 记录主模型能量与力误差，`energy_comparison.csv` 和 `force_comparison.csv` 保存逐点对比。模型保留在超算，`models.json` 记录成员身份、绝对路径和 SHA256。候选模型沿用原验收与审批策略。
 已有mlip_trainer/model_update_handler适配器继续沿用训练→验证→候选→审批链。
 没有远端模型回收/独立验证适配器时，不声称已完成训练或自动切换模型；这属于明确执行条件。
 
 补DFT只有成功产生新任务才消费来源DFT轮次，参数失败不消费；新结果进入其自己的轮次分析。
 
-[phase_agent/analysis/state/post_dft_assessment.py](../../phase_agent/analysis/state/post_dft_assessment.py)。
+[phase_agent/evidence/post_dft_assessment.py](../../phase_agent/evidence/post_dft_assessment.py)。
 
 <a id="doc-rebuild_inputs"></a>
 
@@ -176,3 +175,14 @@ python -m phase_agent.tools.remote.predict_dft_final_frame \
 
 验证：`tests/test_post_dft_assessment.py` 覆盖轮次/模型隔离、部分回收关闭、缺失误差、重试缓存、训练门禁、正式 LLM 阶段路由。完整回归不包含暂不启用的 BOHB 集成测试。
 
+
+
+## 失败 DFT 的补算审阅
+
+用户提出补算时，先读取失败任务和已有回执。Codex 可在维护视图（`--tool-view all`）中调用 `phase_dft_recalculation_review`，传入明确的 `target_ids`，将返回的 `diagnosis_request` 交给原生 Simulation。普通 Agent 在形成方案前调用 Simulation 诊断；不能把无客户端或诊断缺失当作已分析。达到原批次失败率门槛时仍须通过既有失败分析登记。
+
+用户决定是否继续。需要补算时，以 `restart_failed_task` 提出一个具体方案，`parameters.repair_profile` 为 `dft_recalculation`，逐项列出 `strategies`，每项可用 `original`、`mixing_parameters`、`vasp_symmetry_single_gpu`、`nelm_200` 或 `nelm_200_slow_mixing`。原生团队将审阅返回的 `failure_evidence_digest` 和真实 Simulation `diagnosis` 一并放入参数。模型不能自动选择改动参数并跳过用户审阅。方案须覆盖原任务成本估算，实际成本可能因修复参数变化而不同。
+
+普通 Agent 先检查任务范围、版本、策略和预算，再请求 Simulation 诊断。用户已指定任务和策略、诊断与证据摘要核验通过且没有未决风险时，原生团队直接沿用诊断。新策略选择和未决外推风险仍须 Reliability 评估。跨阶段取舍或预算复核需要两位科学专家参与。
+
+本次审批只登记失败任务的有界重试和预算预留。生成输入须按已登记重试任务走原准备入口与独立审批；上传、提交仍按原权限执行。原任务、成功结果、历史审批及回执保留。任务状态、失败证据、原模型或配置、已有重试变化时应重新审阅；未知费用或版本、原任务版本与当前模型或配置不一致、目标不是已结束失败 DFT、预算不足时阻断。已有后续重试的原任务不能再次登记补算；先检查后续重试，若其失败则以该次失败任务重新审阅。

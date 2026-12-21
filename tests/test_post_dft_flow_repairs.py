@@ -87,7 +87,7 @@ def test_default_training_prepares_portable_inputs_not_local_training(tmp_path):
 
     state = {}
     for i in range(10):
-        add_result(state, task_id=f"T{i}")
+        add_result(state, task_id=f"T{i}", cell=5 + i / 50)
     settings = default_mace_committee_config()
     settings["enabled"] = True
     settings["labels"]["include_stress"] = False
@@ -108,26 +108,25 @@ def test_default_training_prepares_portable_inputs_not_local_training(tmp_path):
     assert params["foundation_model"] == "/remote/models/m1.model"
     assert not Path(params["valid_file"]).is_absolute()
     assert "minimum_new_dft_records" not in params
-    assert "-n mace" in (directory / "run_training.sh").read_text()
+    assert "conda activate mace" in (directory / "GPU.sh").read_text()
+    assert "run_training_task.py" in (directory / "run_training.sh").read_text()
     main = job["report"]["main_model"]
-    assert main["folds"] == 5
-    seen = []
-    for fold in main["fold_jobs"]:
-        assert not set(fold["train_groups"]) & set(fold["valid_groups"])
-        seen.extend(fold["valid_groups"])
-    assert len(seen) == len(set(seen)) == main["groups"]
+    assert main["evaluation_type"] == "grouped_holdout" and "fold_jobs" not in main
+    groups = job["report"]["split_groups"]
+    assert [len(groups[k]) for k in ("train", "valid", "test")] == [8, 1, 1]
+    assert len(set().union(*groups.values())) == 10
     assert not (directory / "main_final").exists()
     assert main["final_model"] == "com_1"
     final = params
-    assert final["train_file"] == final["valid_file"] == "../_shared_data/train.xyz"
+    assert final["train_file"] == "../_shared_data/train.xyz"
+    assert final["valid_file"] == "../_shared_data/valid.xyz"
     assert final["valid_fraction"] == 0.0
     assert final["patience"] == 20
     assert final["foundation_head"] == "omat_pbe"
     assert final["lr"] == settings["committee"][0]["lr"]
-    assert params["E0s"] == "estimated"
-    assert params["amsgrad"] is True
-    assert params["scaling"] == "rms_forces_scaling"
-    assert final["E0s"] == "estimated"
+    assert final["E0s"] == "foundation"
+    assert final["multiheads_finetuning"] is True
+    assert final["pt_train_file"] == "../_shared_data/pt_replay.extxyz"
     assert final["amsgrad"] is True
     assert final["scaling"] == "rms_forces_scaling"
     gpu = (directory / "GPU.sh").read_text()
@@ -142,9 +141,9 @@ def test_default_training_prepares_portable_inputs_not_local_training(tmp_path):
     )
     assert blocked["status"] == "not_configured"
     assert "未覆盖" in blocked["reason"]
-    assert params["train_file"] == params["valid_file"] == "../_shared_data/train.xyz"
+    assert params["train_file"] != params["valid_file"] and "test_file" not in params
     assert params["patience"] == 20
-    assert "collect_training_results.py" in (directory / "run_training.sh").read_text()
+    assert "collect_training_results.py" in (directory / "collect_results.sh").read_text()
 
 
 def test_legacy_training_environment_uses_remote_template_not_local():
@@ -168,7 +167,7 @@ def test_input_only_update_bypasses_enablement_not_training_safety(monkeypatch):
     action = {"tool": "update_mlip", "parameters": {"prepare_inputs_only": True}}
     monkeypatch.setattr(
         "phase_agent.tools.workflows.prepare_remote_finetune.prepare_remote_finetune",
-        lambda state, config: {"status": "awaiting_remote_training", "state": state},
+        lambda state, config, **kwargs: {"status": "awaiting_remote_training", "state": state},
     )
 
     def forbidden(**kwargs):

@@ -13,9 +13,7 @@ from ase.io import write
 from pymatgen.io.ase import AseAtomsAdaptor
 
 
-def prepare_mace_finetune(records: list[dict], output_directory, *, config: dict) -> dict:
-    output = Path(output_directory)
-    output.mkdir(parents=True, exist_ok=True)
+def accepted_rows(records, config):
     labels = config.get("labels", {})
     accepted, rejected = [], []
     for record in records:
@@ -28,7 +26,18 @@ def prepare_mace_finetune(records: list[dict], output_directory, *, config: dict
                     "reason": f"{type(error).__name__}: {error}",
                 }
             )
-    splits = _group_split(accepted, config.get("split", {}), int(config.get("seed", 2026)))
+    return accepted, rejected
+
+
+def prepare_mace_finetune(records, output_directory, *, config, partition=None):
+    output = Path(output_directory)
+    output.mkdir(parents=True, exist_ok=True)
+    labels = config.get("labels", {})
+    if partition is None:
+        accepted, rejected = accepted_rows(records, config)
+        splits = _group_split(accepted, config.get("split", {}), int(config.get("seed", 2026)))
+    else:
+        splits, rejected = partition
     shared = output / "_shared_data"
     shared.mkdir(exist_ok=True)
     for name, rows in splits.items():
@@ -74,7 +83,7 @@ def prepare_mace_finetune(records: list[dict], output_directory, *, config: dict
         )
     report = {
         "status": "prepared",
-        "accepted": len(accepted),
+        "accepted": sum(map(len, splits.values())),
         "rejected": rejected,
         "split_counts": {key: len(value) for key, value in splits.items()},
         "split_groups": {key: sorted({row[0] for row in value}) for key, value in splits.items()},
@@ -95,6 +104,16 @@ def _group_key(record, config):
     return f"structure_id:{identifier}"
 
 
+def structure_atoms(structure):
+    if isinstance(structure, dict):
+        from pymatgen.core import Structure
+
+        structure = Structure.from_dict(structure)
+    return (
+        structure.copy() if isinstance(structure, Atoms) else AseAtomsAdaptor.get_atoms(structure)
+    )
+
+
 def _to_atoms(record, labels):
     from phase_agent.science.dft.spin_acceptance import spin_standard_passed
 
@@ -109,13 +128,7 @@ def _to_atoms(record, labels):
     structure = record.get("structure")
     if record.get("training_ready") is False:
         raise ValueError(record.get("training_error") or "DFT training labels unavailable")
-    if isinstance(structure, dict):
-        from pymatgen.core import Structure
-
-        structure = Structure.from_dict(structure)
-    atoms = (
-        structure.copy() if isinstance(structure, Atoms) else AseAtomsAdaptor.get_atoms(structure)
-    )
+    atoms = structure_atoms(structure)
     energy, forces = record.get("energy"), np.asarray(record.get("forces"), dtype=float)
     if (
         energy is None

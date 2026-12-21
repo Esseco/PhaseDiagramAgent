@@ -18,10 +18,10 @@ from phase_agent.tools.remote.transfer_bundle import import_bundle
 from phase_agent.tools.remote.batch_runner import RemoteBatchRunner
 from phase_agent.tools.state.reconcile_task_results import reconcile_task_results
 from phase_agent.analysis.feedback.dft_result_products import record_dft_products
-from phase_agent.analysis.state.post_dft_assessment import post_dft_assessment
+from phase_agent.evidence.post_dft_assessment import post_dft_assessment
 from phase_agent.tools.workflows.create_dft_comparison_evaluator import create_dft_comparison_evaluator
 from phase_agent.tools.workflows.create_workflow_handlers import _update_mlip
-from Process_Vasp.workflows import atomate_runner
+from mat_core.vasp.workflows import atomate_runner
 
 @pytest.fixture
 def tmp_path(tmp_path_factory):
@@ -41,7 +41,7 @@ def test_actual_selection_reassessment_pair_import_and_training_inputs(tmp_path,
     input_folder=Path(derived['folder'])
     assert {p.name for p in input_folder.iterdir()}=={'inputs.zip','submit_all.sh','recover_results.py'}
     script=(input_folder/'submit_all.sh').read_text()
-    assert 'source /data/app/anaconda3/2024.10-1/bin/activate' in script
+    assert 'source /data/app/anaconda3/2024.10-1/etc/profile.d/conda.sh' in script
     assert 'conda activate mace' in script and 'python3 recover_results.py' in script
     source=tmp_path/'hpc'/Path(original['folder']).name
     source.mkdir(parents=True)

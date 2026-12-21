@@ -18,6 +18,7 @@ from phase_agent.configuration.session.apply_config_revision import apply_config
 from phase_agent.configuration.session.confirm_config_snapshot import confirm_config_snapshot
 from phase_agent.configuration.session.save_config_session import save_config_session
 from phase_agent.persistence.ledger.phase_data_manager import PhaseDataManager
+from tests.test_decision_team import with_specialists
 
 
 def forbidden(*args, **kwargs):
@@ -33,7 +34,7 @@ def test_unconfirmed_project_cannot_start_science(tmp_path):
     result = run_workflow(
         None,
         {},
-        {"state_path": str(config_path.parent / "workflow_state/state.json")},
+        {"state_path": str(config_path.parent / settings["state_path"])},
         session,
         agent_client=forbidden,
         handlers={"generate_branches": forbidden},
@@ -45,7 +46,8 @@ def test_unconfirmed_project_cannot_start_science(tmp_path):
 def test_empty_project_reaches_first_saved_approval_without_old_round_evidence(tmp_path):
     config_path = create_project(tmp_path / "new", registry=tmp_path / "registry.json")
     root = config_path.parent
-    ref = root / "structures/reference_structures/O3.vasp"
+    settings = json.loads(config_path.read_text(encoding="utf-8"))
+    ref = root / "inputs/references/O3.vasp"
     write(
         ref,
         Atoms(
@@ -80,7 +82,7 @@ def test_empty_project_reaches_first_saved_approval_without_old_round_evidence(t
     )
     session = confirm_config_snapshot(draft, user_confirmed=True)
     assert session["status"] == "confirmed"
-    save_config_session(session, root / "parameters/config_session.json")
+    save_config_session(session, root / settings["config_session_path"])
     manager = PhaseDataManager(boundary)
     assert not manager.data["branches"] and not manager.data["structures"]
     model_calls = []
@@ -101,11 +103,12 @@ def test_empty_project_reaches_first_saved_approval_without_old_round_evidence(t
                     {
                         "region_id": "cold-r1",
                         "priority": 1,
+                        "sample_count": 1,
                         "strategy": "coverage",
                         "phase": "O3",
                         "min_det_H": 1,
                         "max_det_H": 1,
-                        "na_min": 0.5,
+                        "na_min": 0.0,
                         "na_max": 1.0,
                         "reason": "No energy evidence exists yet",
                         "evidence_refs": [],
@@ -128,18 +131,18 @@ def test_empty_project_reaches_first_saved_approval_without_old_round_evidence(t
             },
         }
 
-    state_path = root / "workflow_state/state.json"
+    state_path = root / settings["state_path"]
     options = dict(
         manager=manager,
         phase_references={"O3": str(ref)},
         run_config={"state_path": str(state_path)},
         config_session=session,
         handlers={"generate_branches": forbidden},
-        agent_client=model,
+        agent_client=with_specialists(model),
         execution_mode="interactive",
         invocation_id="cold-first",
         state_path=state_path,
-        approval_directory=root / "workflow_state/approvals",
+        approval_directory=root / settings["approval_directory"],
         dispatcher=SimpleNamespace(dispatch=forbidden),
         scientific_decision_policy={"schema_version": 1},
     )

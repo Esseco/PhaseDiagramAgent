@@ -3,7 +3,7 @@
 from hashlib import sha256
 from pathlib import Path
 
-from Process_AL_MC.structure_check import (
+from mat_core.struct.analysis.framework_check import (
     RULE,
     LayeredFrameworkReference,
     periodic_framework,

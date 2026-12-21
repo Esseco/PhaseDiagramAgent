@@ -193,6 +193,68 @@ def test_outer_script_is_slurm_job(tmp_path):
     text = Path(handoff["submit_script"]).read_text()
     assert handoff["command"] == "sbatch submit_all.sh"
     assert "#SBATCH --job-name=phase-dispatch" in text
+    assert "#SBATCH --time=02:00:00" in text
     assert "SLURM_SUBMIT_DIR" in text
     assert "python3 dispatch_tasks.py" in text
     assert "PHASE_SUBMIT_PY" not in text
+
+
+def test_dft_package_requires_explicit_matching_confirmation(tmp_path, monkeypatch):
+    from phase_agent.tools.remote.submission_dispatcher import _dispatch_package
+
+    _, state = setup_round(tmp_path)
+    state["tasks"][0]["stage"] = "dft_single_point"
+    ensure_waiting_handoffs(state)
+    handoff = state["slurm_batches"][0]["handoff"]
+    assert handoff["requires_dft_confirmation"]
+    folder = Path(handoff["folder"])
+    monkeypatch.setattr(shutil, "which", lambda cmd: None)
+    with Path(handoff["upload_archive"]).open("rb") as stream:
+        for arg in (None, "confirm-dft-old"):
+            stream.seek(0)
+            with pytest.raises(RuntimeError, match="DFT confirmation required"):
+                _dispatch_package(folder, stream, arg)
+        stream.seek(0)
+        with pytest.raises(RuntimeError, match="sbatch unavailable"):
+            _dispatch_package(folder, stream, handoff["command"].split()[-1])
+    assert not (folder / ".submitted_jobs.json").exists()
+
+
+def test_legacy_dft_handoff_suppresses_resubmission_instructions(tmp_path):
+    from phase_agent.runtime.waiting_files_presentation import _ordinary_waiting_file_lines
+
+    _, state = setup_round(tmp_path)
+    ensure_waiting_handoffs(state)
+    state["tasks"][0]["stage"] = "dft_relax"
+    reply = " ".join(_ordinary_waiting_file_lines(state))
+    assert "旧 DFT 包" in reply and "sbatch" not in reply
+    assert state["slurm_batches"][0]["handoff"]["return_directory"] in reply
+
+
+def test_dft_preview_does_not_suggest_an_unconfirmed_command(tmp_path):
+    from phase_agent.runtime.handoff_presentation import planned_handoff_lines
+
+    lines = planned_handoff_lines({"recommended_action": "select_dft_candidates"}, {}, None,
+                                  config={"upload_batches_directory": str(tmp_path)})
+    assert "逐批确认" in " ".join(lines)
+    assert "sbatch" not in " ".join(lines)
+
+
+def test_legacy_dft_package_does_not_hide_independent_jobs(tmp_path):
+    from phase_agent.runtime.waiting_files_presentation import _ordinary_waiting_file_lines
+
+    _, old = setup_round(tmp_path / "old")
+    _, current = setup_round(tmp_path / "current")
+    for task, batch in zip(current["tasks"], current["slurm_batches"]):
+        task["task_id"] += "-current"
+        batch["task_ids"] = [task["task_id"]]
+        batch["batch_id"] += "-current"
+    ensure_waiting_handoffs(old)
+    ensure_waiting_handoffs(current)
+    old["tasks"][0]["stage"] = "dft_single_point"
+    reply = " ".join(_ordinary_waiting_file_lines({
+        k: old[k] + current[k] for k in ("tasks", "slurm_batches")
+    }))
+    assert "旧 DFT 包" in reply
+    assert current["slurm_batches"][0]["handoff"]["folder"] in reply
+    assert "sbatch submit_all.sh" in reply

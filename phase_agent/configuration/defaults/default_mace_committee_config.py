@@ -1,41 +1,15 @@
-"""Default four-member MACE committee copied from the reviewed 1.py settings."""
-
-from copy import deepcopy
-
+"""Four independent seeds with the same NaCoO2 multihead objective."""
 
 _MEMBERS = [
     {
-        "loss": "huber",
-        "energy_weight": 10,
-        "forces_weight": 10,
-        "stress_weight": 1,
-        "lr": 1.0e-3,
-        "seed": 2026,
-    },
-    {
-        "loss": "stress",
-        "energy_weight": 1,
-        "forces_weight": 10,
-        "stress_weight": 1,
-        "lr": 7.5e-4,
-        "seed": 2027,
-    },
-    {
         "loss": "universal",
         "energy_weight": 10,
-        "forces_weight": 3,
+        "forces_weight": 10,
         "stress_weight": 1,
-        "lr": 5.0e-4,
-        "seed": 2028,
-    },
-    {
-        "loss": "l1l2energyforces",
-        "energy_weight": 5,
-        "forces_weight": 5,
-        "stress_weight": 0,
-        "lr": 1.25e-3,
-        "seed": 2029,
-    },
+        "lr": 1e-4,
+        "seed": seed,
+    }
+    for seed in range(2026, 2030)
 ]
 
 
@@ -45,7 +19,6 @@ def default_mace_committee_config(*, foundation_model=None) -> dict:
         "enabled": False,
         "output_directory": "outputs/mace_committee",
         "seed": 2026,
-        "cross_validation": {"folds": 5},
         "group_keys": ["branch_id", "framework_id"],
         "split": {"train": 0.8, "valid": 0.1, "test": 0.1},
         "labels": {
@@ -59,26 +32,33 @@ def default_mace_committee_config(*, foundation_model=None) -> dict:
         "training": {
             "foundation_model": foundation_model,
             "minimum_new_dft_records": 10,
-            "multiheads_finetuning": False,
-            "E0s": "estimated",
+            "multiheads_finetuning": True,
+            "E0s": "foundation",
             "weight_decay": 0.0,
             "ema": True,
-            "ema_decay": 0.999,
+            "ema_decay": 0.99999,
             "amsgrad": True,
             "scaling": "rms_forces_scaling",
             "clip_grad": 1.0,
             "batch_size": 4,
+            # Test_Error is generated once from the main model's held-out predictions.
+            "plot": False,
             "max_num_epochs": 200,
             "patience": 20,
-            "default_dtype": "float64",
+            "default_dtype": "float32",
             "device": "cuda",
         },
-        "committee": [
-            {**deepcopy(member), "bootstrap_seed": member["seed"]} for member in _MEMBERS
-        ],
+        "replay": {"ft_weight": 1.0, "pt_weight": 0.2, "seed": 20261202},
+        "committee": [dict(member) for member in _MEMBERS],
         "main_model_index": 0,
         "qbc_member_count": 4,
-        "activation": {"requires_separate_approval": True, "pause_on_refresh_anomaly": True},
+        "activation": {
+            "requires_separate_approval": True,
+            "pause_on_refresh_anomaly": True,
+            # Legacy-safe default.  A reviewed training action may explicitly
+            # opt into automatic activation followed by a separate refresh gate.
+            "post_training_transition": "manual_activation",
+        },
         "validation": {
             "max_energy_mae": None,
             "max_force_rmse": None,

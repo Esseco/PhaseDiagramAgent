@@ -1,10 +1,11 @@
 from copy import deepcopy
-from phase_agent.analysis.state.decision_feedback import decision_summary, recent_decision_feedback
-from phase_agent.analysis.state.build_decision_context import build_decision_context
-from phase_agent.decisions.agent.action_contracts import action_contract_errors
+from phase_agent.evidence.decision_feedback import decision_summary, recent_decision_feedback
+from phase_agent.evidence.build_decision_context import build_decision_context
+from phase_agent.agents.common.action_contracts import action_contract_errors
 from phase_agent.tools.workflows.run_tool_step import run_tool_step
 from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
 from tests import test_execution_policy as policy_tests
+from tests.test_decision_team import with_specialists
 
 
 def model_action(tool='check_convergence', **extra):
@@ -48,7 +49,7 @@ def test_llm_interactive_uses_model_even_for_continue_and_reuses_approval():
         tools.append(kwargs['action'])
         return {'converged':False}
     registry=create_tool_registry({'check_convergence':handler})
-    proposed=run_tool_step(None,case.session,registry=registry,agent_client=model,context={'user_message':'继续'},execution_mode='interactive',invocation_id='online-1')
+    proposed=run_tool_step(None,case.session,registry=registry,agent_client=with_specialists(model),context={'user_message':'继续'},execution_mode='interactive',invocation_id='online-1')
     assert proposed['status']=='awaiting_approval'
     assert proposed['agent_proposal']['decision_owner']=='llm'
     assert proposed['agent_proposal']['decision_summary']['observation']=='No new results yet'
@@ -71,7 +72,7 @@ def test_same_user_message_with_changed_feedback_reaches_model_and_changes_propo
     registry=create_tool_registry({'check_convergence':lambda **kwargs:{}, 'pause_search':lambda **kwargs:{}})
     old=model_action();summary=decision_summary(old,{})
     states=[{}, {'action_records':[{'record_id':'old','status':'failed','agent_proposal':{'raw_action':old,'decision_summary':summary}}]}]
-    results=[run_tool_step(state,case.session,registry=registry,agent_client=model,context={'user_message':'继续'},execution_mode='interactive',invocation_id=f'new-{i}') for i,state in enumerate(states)]
+    results=[run_tool_step(state,case.session,registry=registry,agent_client=with_specialists(model),context={'user_message':'继续'},execution_mode='interactive',invocation_id=f'new-{i}') for i,state in enumerate(states)]
     assert [r['agent_proposal']['recommended_action'] for r in results]==['check_convergence','pause_search']
     assert seen[0]==[] and seen[1][0]['outcome']['action_status']=='failed'
     assert all(r['status']=='awaiting_approval' and r.get('execution') is None for r in results)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
 
-from phase_agent.science.mlip.mace_worker import run_mace_worker
+from phase_agent.science.mlip.mace_worker import initial_feature_threshold, run_mace_worker
 
 
 def remote_model_references(model):
@@ -42,7 +42,9 @@ def remote_model_references(model):
                 for m in members
                 if str(m.get("remote_model_path") or m.get("model_path") or "") == name
             ),
-            model if name == main else {},
+            model
+            if name == main or (len(selected) == 1 and name == model.get("model_path"))
+            else {},
         )
         evidence.append(
             {"model_path": name, "sha256": row.get("sha256"), "size_bytes": row.get("size_bytes")}
@@ -108,6 +110,19 @@ def create_mlip_task_preparer(manager, phase_references, config):
             base_parameters["max_duplicate_trials"] = (config.get("mc_policy") or {}).get(
                 "max_duplicate_trials", 100
             )
+        monitor = model.get("collapse_monitor") or {}
+        params = current.get("parameters") or {}
+        threshold = monitor.get("feature_difference_threshold")
+        if params.get("refresh_feature_mode") == "record_only":
+            threshold = None
+        elif params.get("model_refresh_operation"):
+            threshold = monitor.get("hull_refresh_threshold", threshold if threshold is not None else 20.0)
+        elif current.get("relax_mc_bundle_id") or current["stage"] == "deep_search":
+            threshold = monitor.get("initial_relax_threshold", threshold)
+            if threshold is None:
+                threshold = initial_feature_threshold(
+                    model_path, model_paths, model.get("version"), base_parameters["mace_head"]
+                )
         current.update(
             {
                 "structure_id": structure_id,
@@ -128,6 +143,11 @@ def create_mlip_task_preparer(manager, phase_references, config):
                     "model_file_evidence": model_evidence,
                     "model_storage": "remote",
                     "model_version": model.get("version") or model.get("name"),
+                    **(
+                        {"input_structure_sha256": current.get("input_structure_sha256")}
+                        if (current.get("parameters") or {}).get("energy_basis_repair")
+                        else {}
+                    ),
                     "output_directory": current.get("calculation_directory"),
                     "parameters": {
                         **base_parameters,
@@ -141,7 +161,13 @@ def create_mlip_task_preparer(manager, phase_references, config):
                             if current["stage"] == "deep_search"
                             else {}
                         ),
-                        **deepcopy(current.get("parameters") or {}),
+                        **(
+                            {"mace_default_dtype": model["mace_default_dtype"]}
+                            if model.get("mace_default_dtype")
+                            else {}
+                        ),
+                        **({"feature_difference_threshold": threshold} if threshold is not None else {}),
+                        **deepcopy(params),
                     },
                     "segment_budget": int(segment_budget) if segment_budget is not None else None,
                     **(
@@ -223,8 +249,28 @@ def execute_mlip_task(task):
         ]
     elif not Path(job["model_path"]).is_absolute():
         job["model_path"] = str(root / job["model_path"])
+    expected_model_sha = task.get("model_sha256")
+    if expected_model_sha:
+        import hashlib
+        import re
+
+        if (
+            not isinstance(expected_model_sha, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_model_sha)
+            or job.get("model_paths")
+            or not job.get("model_path")
+        ):
+            raise ValueError("mlip_model_sha256_binding_invalid")
+        digest = hashlib.sha256()
+        with Path(job["model_path"]).open("rb") as model_file:
+            for chunk in iter(lambda: model_file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected_model_sha:
+            raise ValueError("mlip_model_sha256_mismatch")
     result = run_mace_worker(job)
     outputs = deepcopy(result)
+    if expected_model_sha:
+        outputs["verified_model_sha256"] = expected_model_sha
     outputs.setdefault("mlip_name", "MACE")
     outputs.setdefault("mlip_version", job.get("model_version"))
     response = {
@@ -260,6 +306,10 @@ def execute_mlip_task(task):
         reject_relaxation,
     )
 
+    if job["operation"] == "relax" and task.get("initial_feature_warning") is True:
+        from phase_agent.science.mlip.initial_feature_warning import initial_relax_view
+
+        response = initial_relax_view(task, response)
     reason = relaxation_failure({**task, **response}, require_optimizer=job["operation"] == "relax")
     if reason:
         reject_relaxation(response, reason)

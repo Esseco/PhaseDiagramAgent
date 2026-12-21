@@ -7,17 +7,17 @@ from phase_agent.interface_compatibility import call_with_optimizations
 from copy import deepcopy
 from typing import Any
 
-from phase_agent.decisions.agent.propose_tool_action import (
+from phase_agent.agents.strategic.propose_tool_action import (
     _apply_generation_defaults,
     propose_agent_tool_action,
 )
-from phase_agent.decisions.agent.revise_tool_proposal import revise_tool_proposal
+from phase_agent.agents.strategic.revise_tool_proposal import revise_tool_proposal
 from phase_agent.persistence.memory.decision_memory import (
     update_long_term_advice,
     update_long_term_memory,
 )
 from phase_agent.tools.dispatch.execute_tool_action import execute_tool_action
-from phase_agent.tools.policy.execution_policy import apply_execution_policy, build_agent_proposal
+from phase_agent.policies.execution_policy import apply_execution_policy, build_agent_proposal
 from phase_agent.tools.budget.reserve_action_budget import reserve_action_budget
 from phase_agent.tools.budget.record_budget_usage import record_budget_usage
 from phase_agent.tools.workflows.tool_outcomes import (
@@ -28,7 +28,7 @@ from phase_agent.tools.workflows.tool_outcomes import (
     _apply_execution_result,
     resumable_approval_wait,
 )
-from phase_agent.tools.policy.validate_tool_action import validate_tool_action
+from phase_agent.policies.validate_tool_action import validate_tool_action
 from phase_agent.tools.state.state_manager import agent_state_summary, update_state_snapshot
 from phase_agent.tools.workflows.compact_action_history import compact_action_history
 
@@ -100,9 +100,11 @@ def tool_step_stages(
         ),
         refresh=_refresh_graph_gate,
         prepare=_prepare_tool_proposal,
+        simulation_plan=_simulation_plan_node,
         approve=_approval_graph_node,
         validate=_validation_graph_node,
         dispatch=_dispatch_graph_node,
+        simulation_check=_simulation_check_node,
         finish=_finish_graph_node,
     )
 
@@ -143,7 +145,20 @@ def _initialize_tool_step(
     )
     current.setdefault("action_records", [])
     current.setdefault("pending_execution_policies", {})
-    cached = current.get("invocations", {}).get(invocation_id)
+    invocations = current.get("invocations")
+    if isinstance(invocations, dict):
+        cached = invocations.get(invocation_id)
+    elif isinstance(invocations, list):
+        cached = next(
+            (
+                row
+                for row in invocations
+                if isinstance(row, dict) and row.get("invocation_id") == invocation_id
+            ),
+            None,
+        )
+    else:
+        cached = None
     waiting = (
         cached is not None
         and invocation_id in current["pending_execution_policies"]
@@ -153,6 +168,43 @@ def _initialize_tool_step(
         )
     )
     if cached is not None and not waiting:
+        pending = current["pending_execution_policies"].get(invocation_id) or {}
+        proposed = pending.get("agent_proposal")
+        completed = cached.get("agent_proposal")
+        conflicting = bool(proposed) and (
+            (
+                completed is not None
+                and compact_action_history({"agent_proposal": proposed})
+                != compact_action_history({"agent_proposal": completed})
+            )
+            or (completed is None and int(pending.get("revision", 0)) > 0)
+        )
+        if conflicting and cached.get("status") in {
+            "completed",
+            "failed",
+            "rejected",
+            "rejected_by_user",
+            "not_configured",
+            "paused",
+            "cancelled",
+            "budget_exhausted",
+        }:
+            rejecting = (
+                isinstance(human_feedback, dict) and human_feedback.get("decision") == "reject"
+            )
+            if rejecting:
+                current["pending_execution_policies"].pop(invocation_id, None)
+            return {
+                "status": "rejected_by_user" if rejecting else "proposal_context_changed",
+                "state": current,
+                "submitted": False,
+                "idempotent_replay": False,
+                "reason": (
+                    "已取消尚未执行的新版冲突方案，旧动作回执保留。下一步：重新提出使用新编号的具体方案，再审批。"
+                    if rejecting
+                    else "此编号已有已处理回执，不能当作新版方案执行或重放旧动作。下一步：拒绝该冲突方案后，重新提出使用新编号的方案；未执行。"
+                ),
+            }
         return {
             **deepcopy(current["invocations"][invocation_id]),
             "state": current,
@@ -218,28 +270,17 @@ def _initialize_tool_step(
 
 
 def _refresh_graph_gate(frame):
-    current = frame["current"]
-    mode = frame["mode"]
-    config = frame["config"]
-    explicit_mode = frame["explicit_mode"]
-    session = frame["session"]
-    registry = frame["registry"]
-    agent_client = frame["agent_client"]
-    context = frame["context"]
-    execute = frame["execute"]
-    invocation_id = frame["invocation_id"]
-    human_feedback = frame["human_feedback"]
-    replay_record = frame["replay_record"]
     from phase_agent.tools.workflows.model_refresh_gate import run_model_refresh_gate
 
+    direct_scope = getattr(frame["agent_client"], "_explicit_direct_scope", None)
     refresh_result = run_model_refresh_gate(
-        current,
-        session,
-        registry=registry,
-        context=context or {},
-        human_feedback=human_feedback,
-        mode=mode,
-        pending_key=invocation_id or "__single_interactive_action__",
+        frame["current"],
+        frame["session"],
+        registry=frame["registry"],
+        context={**(frame["context"] or {}), "explicit_direct_scope": direct_scope},
+        human_feedback=frame["human_feedback"],
+        mode=frame["mode"],
+        pending_key=frame["invocation_id"] or "__single_interactive_action__",
     )
     if refresh_result is not None:
         return refresh_result
@@ -247,15 +288,15 @@ def _refresh_graph_gate(frame):
 
 
 def _prepare_tool_proposal(frame):
+    if (frame.get("context") or {}).get("unified_dialogue"):
+        from phase_agent.tools.workflows.react_proposal import prepare_react_proposal
+
+        return prepare_react_proposal(frame)
     from phase_agent.tools.workflows.mc_coverage_choice import resolve
 
     resolved = resolve(frame)
     if resolved is not None:
         return resolved
-    if (frame.get("context") or {}).get("unified_dialogue"):
-        from phase_agent.tools.workflows.react_proposal import prepare_react_proposal
-
-        return prepare_react_proposal(frame)
     current = frame["current"]
     mode = frame["mode"]
     config = frame["config"]
@@ -268,12 +309,12 @@ def _prepare_tool_proposal(frame):
     invocation_id = frame["invocation_id"]
     human_feedback = frame["human_feedback"]
     replay_record = frame["replay_record"]
-    decision_state = agent_state_summary(current)
+    decision_state = agent_state_summary(current, manager=(context or {}).get("manager"))
     decision_state["user_message"] = str((context or {}).get("user_message") or "")
 
     pending_key = invocation_id or "__single_interactive_action__"
     stored = current["pending_execution_policies"].get(pending_key)
-    from phase_agent.analysis.state.project_authority import project_identity
+    from phase_agent.evidence.project_authority import project_identity
 
     if (
         (stored or {}).get("project_identity")
@@ -305,25 +346,21 @@ def _prepare_tool_proposal(frame):
         current["pending_execution_policies"].pop(pending_key, None)
         stored = None
         human_feedback = None
-    from phase_agent.tools.state.training_pending_validation import training_pending_validation
+    from phase_agent.tools.state.training_pending_validation import model_update_error
 
-    if (
-        stored
-        and training_pending_validation(current)
-        and (previous.get("tool") or previous.get("action_type")) == "update_mlip"
-    ):
+    if stored and not rejecting and (error := model_update_error(previous, current)):
         current.setdefault("superseded_training_proposals", []).append(
             {
                 "record_id": pending_key,
                 "record": deepcopy(stored),
-                "reason": "Training already recovered; duplicate proposal blocked.",
+                "reason": error,
             }
         )
         current["pending_execution_policies"].pop(pending_key, None)
         stored = None
         human_feedback = None
-    from phase_agent.analysis.state.round_budget_evidence import round_budget_evidence
-    from phase_agent.decisions.agent.round_budget_review import round_budget_review_errors
+    from phase_agent.evidence.round_budget_evidence import round_budget_evidence
+    from phase_agent.agents.strategic.round_budget_review import round_budget_review_errors
 
     budget_context = {"round_budget_evidence": round_budget_evidence(current)}
     if (
@@ -335,8 +372,8 @@ def _prepare_tool_proposal(frame):
         current["pending_execution_policies"].pop(pending_key, None)
         stored = None
         human_feedback = None
-    from phase_agent.analysis.state.post_dft_assessment import post_dft_assessment
-    from phase_agent.decisions.agent.post_dft_review import valid_post_dft_review
+    from phase_agent.evidence.post_dft_assessment import post_dft_assessment
+    from phase_agent.agents.common.post_dft_review import valid_post_dft_review
 
     closed_dft = post_dft_assessment(current, (context or {}).get("effective_config") or config)
     if (
@@ -362,6 +399,7 @@ def _prepare_tool_proposal(frame):
         current["pending_execution_policies"].pop(pending_key, None)
         stored = None
         human_feedback = None  # Old approval does not approve a freshly assessed choice.
+    pairing_block = None
     if (
         mode == "interactive"
         and closed_dft
@@ -383,7 +421,7 @@ def _prepare_tool_proposal(frame):
                 if row.get("reason") and row.get("task_id") in eligible_ids
             )
         )[:2]
-        return {
+        pairing_block = {
             "status": "not_configured",
             "state": current,
             "reason": "DFT 回收已结束；本轮原模型误差评估未完成 "
@@ -391,6 +429,18 @@ def _prepare_tool_proposal(frame):
             "请补齐超算同帧 MLIP 预测并回传 mlip_result.json 后继续；未重复派发 DFT、未训练。"
             + ("原因：" + "；".join(reasons) if reasons else ""),
         }
+        can_review_retry = any(
+            task.get("stage") in {"dft_single_point", "dft_relax"}
+            and task.get("status") in {"failed", "timeout"}
+            for task in current.get("tasks") or []
+        )
+        stored_retry = (
+            previous.get("tool") or previous.get("action_type")
+        ) == "restart_failed_task" and (previous.get("parameters") or {}).get(
+            "repair_profile"
+        ) == "dft_recalculation"
+        if not can_review_retry or (stored and not stored_retry):
+            return pairing_block
     if (
         mode == "interactive"
         and stored
@@ -441,7 +491,7 @@ def _prepare_tool_proposal(frame):
             for name in (config.get("agent") or {}).get("allowed_tools") or []
             if callable((registry.get(name) or {}).get("handler"))
         ]
-        from phase_agent.decisions.agent.choose_debug_next_action import choose_debug_next_action
+        from phase_agent.agents.strategic.choose_debug_next_action import choose_debug_next_action
 
         next_action = choose_debug_next_action(
             current,
@@ -450,9 +500,9 @@ def _prepare_tool_proposal(frame):
             allowed_tools=allowed,
             user_message="继续",
         )
-        has_mc_results = any(
-            row.get("stage") == "deep_search" for row in current.get("tasks") or []
-        )
+        from phase_agent.science.mc.second_round_state import has_relevant_mc_tasks
+
+        has_mc_results = has_relevant_mc_tasks(current)
         next_mode = ((next_action or {}).get("parameters") or {}).get("mode")
         is_mc_next_step = (next_action or {}).get("tool") == "allocate_mc_bohb" or (
             (next_action or {}).get("tool") == "prepare_local_batch_files"
@@ -533,7 +583,7 @@ def _prepare_tool_proposal(frame):
                 config_version=current.get("confirmed_config_version"),
                 _optimizations={"_owned": True},
             )
-            decision_state = agent_state_summary(current)
+            decision_state = agent_state_summary(current, manager=(context or {}).get("manager"))
     if (
         mode == "interactive"
         and stored
@@ -555,10 +605,12 @@ def _prepare_tool_proposal(frame):
                 config_version=current.get("confirmed_config_version"),
                 _optimizations={"_owned": True},
             )
-            decision_state = agent_state_summary(current)
+            decision_state = agent_state_summary(current, manager=(context or {}).get("manager"))
     if mode == "interactive" and stored and not rejecting:
         prior_action = (stored.get("agent_proposal") or {}).get("raw_action") or {}
-        has_mc_tasks = any(row.get("stage") == "deep_search" for row in current.get("tasks") or [])
+        from phase_agent.science.mc.second_round_state import has_relevant_mc_tasks
+
+        has_mc_tasks = has_relevant_mc_tasks(current)
         if (
             has_mc_tasks
             and prior_action.get("tool") == "allocate_mc_bohb"
@@ -566,7 +618,7 @@ def _prepare_tool_proposal(frame):
                 prior_action, current, (context or {}).get("effective_config") or config
             )
         ):
-            from phase_agent.decisions.agent.choose_debug_next_action import (
+            from phase_agent.agents.strategic.choose_debug_next_action import (
                 choose_debug_next_action,
             )
 
@@ -635,6 +687,21 @@ def _prepare_tool_proposal(frame):
         current, decision_state = selected["current"], selected["decision_state"]
         proposal, record_id = selected["proposal"], selected["record_id"]
 
+    if pairing_block is not None:
+        candidate_action = proposal.get("raw_action") or {}
+        if not (
+            (candidate_action.get("tool") or candidate_action.get("action_type"))
+            == "restart_failed_task"
+            and (candidate_action.get("parameters") or {}).get("repair_profile")
+            == "dft_recalculation"
+        ):
+            return pairing_block
+
+    if mode == "interactive" and not stored:
+        from phase_agent.tools.workflows.react_proposal import review_blocker
+
+        if blocked := review_blocker(frame, current, proposal, before_simulation=True):
+            return blocked
     if mode == "interactive" and proposal.get("recommended_action") == "select_dft_candidates":
         from phase_agent.tools.workflows.dft_template_review import gate_template
 
@@ -719,13 +786,102 @@ def _approval_graph_node(frame):
     record_id = frame["record_id"]
     pending_key = frame["pending_key"]
     invocation_id = frame["invocation_id"]
+    review = proposal.get("strategic_review") or {}
+    if review.get("status") == "awaiting_human_input":
+        from phase_agent.policies.execution_policy import _normalize_human_feedback
+        from phase_agent.agents.strategic.human_review import direction_review
+
+        feedback = _normalize_human_feedback(human_feedback)
+        if feedback and feedback["decision"] in {"approve", "modify"}:
+            if feedback["decision"] == "modify":
+                return {
+                    "status": "rejected",
+                    "state": current,
+                    "reason": "请先通过文字意见修订研究方向；方向接受不能直接修改并执行动作。",
+                }
+            proposal = deepcopy(proposal)
+            proposal["strategic_review"] = direction_review(
+                proposal["raw_action"], feedback=feedback
+            )
+            stored = {
+                **deepcopy(stored or {}),
+                "revision": int((stored or {}).get("revision", 0)) + 1,
+            }
+            stored.setdefault("feedback_history", []).append(
+                {"kind": "strategic_direction_accepted", "feedback": deepcopy(feedback)}
+            )
+            frame = {**frame, "proposal": proposal, "stored": stored}
+            human_feedback = None  # Direction acceptance never approves execution.
+    from phase_agent.agents.strategic.human_review import policy_auto_approved, review_reasons
+
+    effective_config = (frame.get("context") or {}).get("effective_config") or frame["config"]
+    can_resume = (
+        mode == "interactive"
+        and not (frame.get("context") or {}).get("proposal_only")
+        and not stored
+        and human_feedback is None
+    )
+    automatic = (
+        can_resume
+        and policy_auto_approved(
+            proposal["raw_action"],
+            frame["config"],
+            estimated_cost=(proposal.get("estimated_cost") or {}).get("estimated_total_cost"),
+        )
+        and not review_reasons(
+            proposal["raw_action"],
+            effective_config,
+            estimated_cost=(proposal.get("estimated_cost") or {}).get("estimated_total_cost"),
+        )
+    )
+    from phase_agent.tools.workflows.perturbation_direct import (
+        previously_approved_direct,
+        previously_approved_recovery_action,
+    )
+
+    inherited_recovery = can_resume and (
+        previously_approved_direct(current, proposal["raw_action"])
+        or previously_approved_recovery_action(current, proposal["raw_action"])
+    )
     policy = apply_execution_policy(
         proposal,
-        execution_mode=mode,
+        execution_mode="autonomous" if automatic or inherited_recovery else mode,
         human_feedback=human_feedback,
         replay_record=replay_record,
     )
-    from phase_agent.tools.policy.native_approval import native_approval_gate
+    if inherited_recovery:
+        policy["authorization_source"] = "approved_extrapolation_recovery"
+    elif automatic:
+        policy["authorization_source"] = "confirmed_policy"
+    # Reject malformed modifications before consuming the durable approval.
+    if policy.get("final_action") is not None:
+        from phase_agent.configuration.schema.action_state_schema import normalize_action
+
+        try:
+            policy["final_action"] = normalize_action(policy["final_action"])
+            from phase_agent.agents.simulation.agent import validate_frozen_plan
+
+            if (policy["final_action"].get("parameters") or {}).get(
+                "repair_profile"
+            ) == "dft_recalculation":
+                from phase_agent.agents.simulation.dft_recalculation import validate_action
+
+                validate_action(policy["final_action"], current)
+            if policy["final_action"].get("_simulation_plan") or policy["final_action"].get(
+                "_simulation_program"
+            ):
+                validate_frozen_plan(policy["final_action"], state=current)
+        except (ValueError, TypeError) as error:
+            return {
+                "status": "rejected",
+                "state": current,
+                "agent_proposal": proposal,
+                "record_id": record_id,
+                "validation": {"valid": False, "errors": [str(error)]},
+                "execution": None,
+                "reason": str(error),
+            }
+    from phase_agent.policies.native_approval import native_approval_gate
 
     recovery_block = native_approval_gate(frame, policy)
     if recovery_block is not None:
@@ -742,7 +898,7 @@ def _approval_graph_node(frame):
             deepcopy((stored or {}).get("feedback_history") or []),
         )
         _upsert_record(current, record)
-        from phase_agent.analysis.state.project_authority import project_identity
+        from phase_agent.evidence.project_authority import project_identity
 
         current["pending_execution_policies"][pending_key] = {
             "project_identity": project_identity(current),
@@ -790,7 +946,7 @@ def _approval_graph_node(frame):
                 deepcopy((stored or {}).get("feedback_history") or []),
             ),
         )
-        current.setdefault("decisions", []).append(deepcopy(response))
+        current.setdefault("decisions", []).append(compact_action_history(response))
         _store_completed(current, invocation_id, response)
         if not (frame.get("context") or {}).get("_event_state_owned"):
             current = call_with_optimizations(
@@ -802,6 +958,65 @@ def _approval_graph_node(frame):
         return {**response, "state": current, "idempotent_replay": False}
 
     return {**frame, "current": current, "policy": policy, "_graph_prepared": True}
+
+
+def _simulation_plan_node(frame):
+    from phase_agent.agents.simulation.agent import prepare_proposal
+
+    # A saved/approved proposal never calls a model again to plan execution.
+    if frame.get("stored") or frame.get("mode") == "replay":
+        return frame
+    try:
+        proposal = prepare_proposal(
+            frame["proposal"],
+            frame.get("agent_client"),
+            state=frame["current"],
+            config=(frame.get("context") or {}).get("effective_config") or frame["config"],
+            registry=frame["registry"],
+        )
+        if (
+            frame.get("mode") == "interactive"
+            and getattr(frame.get("agent_client"), "supports_strategic_review", False) is True
+        ):
+            from phase_agent.agents.strategic.human_review import (
+                direction_review, fixed_input_review, review_reasons,
+            )
+
+            reasons = review_reasons(
+                proposal["raw_action"],
+                frame["config"],
+                estimated_cost=(proposal.get("estimated_cost") or {}).get("estimated_total_cost"),
+            )
+            if reasons and not fixed_input_review(
+                proposal["raw_action"], frame["session"]["confirmed_snapshot"]
+            ):
+                proposal["strategic_review"] = {
+                    **direction_review(proposal["raw_action"]),
+                    "reasons": reasons,
+                }
+    except (ValueError, TypeError, OSError, RuntimeError) as error:
+        return {
+            "status": "rejected",
+            "state": frame["current"],
+            "reason": "Simulation planning: " + str(error),
+            "execution": None,
+        }
+    return {**frame, "proposal": proposal}
+
+
+def _simulation_check_node(frame):
+    from phase_agent.agents.simulation.agent import inspect_execution
+
+    if frame.get("execution") is not None and (
+        frame["action"].get("_simulation_plan") or frame["action"].get("_simulation_program")
+    ):
+        report = inspect_execution(frame["action"], frame["execution"], frame.get("agent_client"))
+        frame = {**frame, "simulation_report": report}
+        if report.get("llm_usage"):
+            frame["current"] = record_budget_usage(
+                frame["current"], {"llm_usage": report["llm_usage"]}
+            )
+    return frame
 
 
 def _validation_graph_node(frame):
@@ -816,34 +1031,36 @@ def _validation_graph_node(frame):
     execute = frame["execute"]
     action = policy["final_action"]
     validation = validate_tool_action(action, current, session, registry)
+    action = validation.pop("canonical_action", action)
     if (
         not validation["valid"]
         and mode != "interactive"
+        and getattr(frame.get("agent_client"), "_decision_source", None) != "codex"
         and (config.get("agent") or {}).get("rule_fallback", True)
     ):
         allowed = list((config.get("agent") or {}).get("allowed_tools") or [])
         action = propose_agent_tool_action(decision_state, agent_client=None, allowed_tools=allowed)
         action["fallback_reason"] = ",".join(validation["errors"])
         validation = validate_tool_action(action, current, session, registry)
+        action = validation.pop("canonical_action", action)
 
-    from phase_agent.tools.state.approved_direction import direction_action_errors
-
-    from phase_agent.tools.policy.workflow_policy import needs_human
+    from phase_agent.tools.workflows.react_proposal import check_execution_conditions
+    from phase_agent.policies.workflow_policy import needs_human
 
     effective = (frame.get("context") or {}).get("effective_config") or config
-    from phase_agent.configuration.schema.python_environments import dft_environment_error
+    from phase_agent.agents.strategic.human_review import review_reasons
 
-    environment_error = dft_environment_error(action, effective)
-    if environment_error:
+    if mode not in {"interactive", "dry_run"} and review_reasons(
+        action,
+        config,
+        estimated_cost=(frame["proposal"].get("estimated_cost") or {}).get("estimated_total_cost"),
+    ):
         validation["valid"] = False
-        validation.setdefault("errors", []).append(environment_error)
+        validation.setdefault("errors", []).append("strategic_human_review_required")
+    check_execution_conditions(validation, action, current, effective)
     if needs_human(action, effective) and mode not in {"interactive", "dry_run"}:
         validation["errors"].append("sensitive_action_requires_human_approval")
         validation["valid"] = False
-    direction_errors = direction_action_errors(action, current)
-    if direction_errors:
-        validation["valid"] = False
-        validation.setdefault("errors", []).extend(direction_errors)
     should_execute = policy["execute"] if explicit_mode else bool(execute)
     ready, status = False, "planned_only"
     if not validation["valid"]:
@@ -896,10 +1113,18 @@ def _dispatch_graph_node(frame):
             **(context or {}),
             "confirmed_config": config,
             "event_state": current,
+            "executor_role": "simulation",
             "invocation_id": record_id,
             "approval_record_id": record_id,
             "config_version": validation["config_version"],
             "execution_mode": mode,
+            "activation_approval_comment": (
+                policy["human_feedback"].get("comment")
+                if mode == "interactive"
+                and action.get("operation") == "activate_mlip_candidate"
+                and (policy.get("human_feedback") or {}).get("decision") == "approve"
+                else None
+            ),
             "human_approved_mc_full_plan": (
                 mode == "interactive"
                 and (policy.get("human_feedback") or {}).get("decision") == "approve"
@@ -925,12 +1150,20 @@ def _dispatch_graph_node(frame):
         _optimizations={
             "_owned": bool(
                 (frame.get("context") or {}).get("_event_state_owned")
-                and getattr(
-                    (registry.get(action.get("tool")) or {}).get("handler"),
-                    "_returns_owned_state",
-                    False,
+                and (
+                    getattr(
+                        (registry.get(action.get("tool")) or {}).get("handler"),
+                        "_returns_owned_state",
+                        False,
+                    )
+                    is True
+                    or (
+                        action.get("tool") == "prepare_local_batch_files"
+                        and action.get("operation") == "prepare_mlip_relax"
+                        and (action.get("parameters") or {}).get("selection_scope")
+                        == "candidate_ids"
+                    )
                 )
-                is True
             )
         },
     )
@@ -967,6 +1200,17 @@ def _finish_graph_node(frame):
         ),
         "record_id": record_id,
     }
+    if frame.get("simulation_report"):
+        response["simulation_report"] = deepcopy(frame["simulation_report"])
+        execution["simulation_report"] = deepcopy(frame["simulation_report"])
+    if policy.get("authorization_source"):
+        response["execution_authorization"] = {
+            "source": policy["authorization_source"],
+            "config_version": validation.get("config_version"),
+            "operation": action.get("operation"),
+        }
+        if execution is not None:
+            execution["execution_authorization"] = deepcopy(response["execution_authorization"])
     _upsert_record(
         current,
         _audit_record(
@@ -1024,7 +1268,7 @@ def _prepare_debug_relax_screen_action(
         return action
     stage = action.get("stage") or parameters.get("stage")
     if action.get("tool") == "run_calculation_stage" and stage == "deep_search":
-        from phase_agent.decisions.agent.choose_debug_next_action import choose_debug_next_action
+        from phase_agent.agents.strategic.choose_debug_next_action import choose_debug_next_action
 
         preparation = choose_debug_next_action(
             state,
@@ -1060,7 +1304,7 @@ def _prepare_debug_relax_screen_action(
         return action
     if "prepare_local_batch_files" not in allowed_tools:
         return action
-    from phase_agent.decisions.agent.choose_debug_next_action import choose_debug_next_action
+    from phase_agent.agents.strategic.choose_debug_next_action import choose_debug_next_action
 
     preparation = choose_debug_next_action(
         state,

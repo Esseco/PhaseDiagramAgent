@@ -4,6 +4,19 @@ import hashlib
 from pathlib import Path
 
 
+def audit_execution(state_path, state, *, inspect_artifacts=True):
+    from phase_agent.tools.state.execution_receipts import recovery_report
+
+    report = recovery_report(state_path, state)
+    checks = []
+    if inspect_artifacts:
+        checks = [
+            inspect_execution(state, issue, state_path=state_path)
+            for issue in report["unsettled"]
+        ]
+    return {**report, "checks": checks, "automatic_replay_allowed": False}
+
+
 def inspect_execution(state, issue, *, state_path=None):
     identity = issue.get("identity") or {}
     invocation = identity.get("invocation_id")
@@ -82,6 +95,18 @@ def inspect_execution(state, issue, *, state_path=None):
                             if path.is_file()
                             else "missing"
                         )
+                        if status == "missing" and key in {
+                            "input_directory",
+                            "output_directory",
+                            "directory",
+                        }:
+                            archived = (
+                                path.parent
+                                / "interrupted"
+                                / path.name.replace("_input", "").replace("_output", "")
+                            )
+                            if archived.is_dir():
+                                status = "archived"
                         if (
                             awaiting
                             and status == "missing"

@@ -2,6 +2,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from tests.test_decision_team import with_specialists
 
 from tests.test_unified_react_dialogue import make_handler
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
@@ -16,6 +17,7 @@ def test_return_notification_reaches_analysis_and_saved_proposal_in_one_turn(
 ):
     calls, executed = [], []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
         if len(calls) == 1:
@@ -63,9 +65,10 @@ def test_return_notification_reaches_analysis_and_saved_proposal_in_one_turn(
 def test_natural_approval_reuses_frozen_plan_and_survives_restart(tmp_path):
     calls, executed = [], []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
-        if len(calls) == 1:
+        if len(calls) == 1 or payload.get("agent_role") == "strategic":
             return {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "检查"}
         binding = payload["conversation_facts"]["presented_plan_binding"]
         return {
@@ -81,22 +84,29 @@ def test_natural_approval_reuses_frozen_plan_and_survives_restart(tmp_path):
     original = deepcopy(read_json(handler.state_path, {})["pending_execution_policies"])
     restarted = make_handler(tmp_path, model, tools)
     reply = restarted([{"role": "user", "content": "批准这个方案，生成文件"}], conversation_id="t")
-    assert len(executed) == 1 and len(calls) == 2
+    assert len(executed) == 1
+    assert [p.get("agent_role") for p in calls] == [None, "strategic", None]
     state = read_json(handler.state_path, {})
     assert not state.get("pending_execution_policies")
-    assert (
-        state["action_records"][-1]["agent_proposal"]
-        == next(iter(original.values()))["agent_proposal"]
-    )
+    actual = state["action_records"][-1]["agent_proposal"]
+    expected = next(iter(original.values()))["agent_proposal"]
+    # Audit history intentionally omits bulky decision context. Every approved
+    # action field and parameter must still match the frozen pending proposal.
+    assert actual["raw_action"] == {
+        key: value for key, value in expected["raw_action"].items() if key != "decision_context"
+    }
+    for field in ("recommended_action", "action_parameters", "reason", "expected_purpose"):
+        assert actual[field] == expected[field]
     assert "再次" not in reply
 
 
 def test_approval_must_reference_the_presented_plan(tmp_path):
     calls, executed = [], []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
-        if len(calls) == 1:
+        if len(calls) == 1 or payload.get("agent_role") == "strategic":
             return {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "检查"}
         return {"kind": "review", "plan_id": "invented", "decision": "approve"}
 
@@ -109,9 +119,10 @@ def test_approval_must_reference_the_presented_plan(tmp_path):
 def test_scientific_change_still_blocks_approval(tmp_path):
     calls, executed = [], []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
-        if len(calls) == 1:
+        if len(calls) == 1 or payload.get("agent_role") == "strategic":
             return {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "检查"}
         binding = payload["conversation_facts"]["presented_plan_binding"]
         return {"kind": "review", "plan_id": binding["plan_id"], "decision": "approve"}

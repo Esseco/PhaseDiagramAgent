@@ -18,6 +18,8 @@ from phase_agent.tools.relax_mc_batch.files import (
 from phase_agent.tools.relax_mc_batch.analysis import feedback, next_mc
 from phase_agent.tools.relax_mc_batch.run import (
     checkpoint,
+    check_submission_receipt,
+    submit_once,
     prepare_wave,
     publish,
     SchedulerQueryError,
@@ -46,21 +48,41 @@ def submit_phase(root, state, manager, manifest, io):
     batches = [b for b in state.get("slurm_batches", []) if not b.get("relax_mc_wave_done")]
     if not batches:
         raise RuntimeError("empty_GPU_phase; no dependent job submitted")
+    # Check the entire wave before dispatching even its first unsubmitted shard.
+    check_submission_receipt(control, "analysis")
+    check_submission_receipt(control.get("phase_groups") or {}, "phase_group")
+    for batch in batches:
+        check_submission_receipt(batch)
+    if control.get("batch_ids") and control["batch_ids"] != [b["batch_id"] for b in batches]:
+        raise RuntimeError("phase_batch_scope_changed")
+    if (control.get("job_id") or control.get("phase_groups")) and any(not b.get("job_id") for b in batches):
+        raise RuntimeError("submission_receipt_uncertain; phase dependencies already recorded")
     control["batch_ids"] = [b["batch_id"] for b in batches]
     checkpoint(root, state, manager)
     for batch in batches:
-        if batch.get("submission_state") == "submitting" and not batch.get("job_id"):
-            raise RuntimeError("submission_receipt_uncertain; inspect Slurm before retry")
-        if batch.get("job_id"):
-            continue
-        batch["submission_state"] = "submitting"
-        checkpoint(root, state, manager)
-        batch["job_id"] = io.submit(batch["script_path"])
-        batch["submission_state"] = "submitted"
-        checkpoint(root, state, manager)
-    if control.get("submission_state") == "submitting" and not control.get("job_id"):
-        raise RuntimeError("analysis_receipt_uncertain; inspect Slurm before retry")
+        submit_once(root, state, manager, io, batch, batch["script_path"])
+    return submit_analysis(root, state, manager, manifest, io, batches)
+
+
+def submit_analysis(root, state, manager, manifest, io, batches):
+    """Use the original CPU phase controller after initial or approved retry jobs."""
+    phase = state["relax_mc_remote"]["phase"]
+    control = state["relax_mc_remote"]["phase_controllers"][str(phase)]
+    check_submission_receipt(control, "analysis")
+    dependency_ids = [b["job_id"] for b in batches]
     if not control.get("job_id"):
+        from phase_agent.tools.relax_mc_batch.phase_groups import prepare_groups
+
+        grouped = control.get("phase_groups")
+        if grouped is None:
+            grouped = prepare_groups(root, state, manager, manifest, batches, phase)
+            if grouped:
+                control["phase_groups"] = grouped
+                checkpoint(root, state, manager)
+        if grouped:
+            check_submission_receipt(grouped, "phase_group")
+            dependency_ids = [submit_once(root, state, manager, io, grouped, grouped["script_path"],
+                                          dependency="afterany:" + ":".join(dependency_ids))]
         path = root / f"analyze_phase_{phase}.sh"
         command = (
             python_environment(root)
@@ -76,13 +98,7 @@ def submit_phase(root, state, manager, manifest, io):
             encoding="utf-8",
             newline="\n",
         )
-        control["submission_state"] = "submitting"
-        checkpoint(root, state, manager)
-        control["job_id"] = io.submit(
-            path, dependency="afterany:" + ":".join(b["job_id"] for b in batches)
-        )
-        control["submission_state"] = "submitted"
-        checkpoint(root, state, manager)
+        submit_once(root, state, manager, io, control, path, dependency="afterany:" + ":".join(dependency_ids))
     return {
         "status": "queued",
         "phase": phase,
@@ -125,7 +141,28 @@ def collect_phase(root, state, manager, manifest, io):
     )
     results = runner.collect_results(state)
     found = {r["task_id"]: r for r in results if r["task_id"] in expected}
-    missing = expected - found.keys()
+    # Processed MLIP tasks are deliberately omitted by the general collector.
+    # Verify their original signed artifacts instead of applying feedback twice.
+    from phase_agent.tools.remote.integrity import verify_result
+    from phase_agent.tools.remote.resolve_local_relax_structure import resolve_local_relax_structure
+
+    processed = set(state.get("processed_task_ids") or [])
+    retained = set()
+    for task in state.get("tasks") or []:
+        tid = task["task_id"]
+        if tid not in expected - found.keys() or tid not in processed:
+            continue
+        if task.get("status") != "completed":
+            continue
+        result = Path(task["result_path"]).with_name("result.json")
+        checked = verify_result(result, result.with_name("task.finished.json"), task)
+        if (
+            checked["valid"]
+            and checked["result"].get("status") == "completed"
+            and resolve_local_relax_structure(checked["result"], result.parent) is not None
+        ):
+            retained.add(tid)
+    missing = expected - found.keys() - retained
     from phase_agent.tools.relax_mc_batch.failure_diagnostics import record_remote_diagnostics
 
     results = list(found.values())
@@ -156,7 +193,7 @@ def collect_phase(root, state, manager, manifest, io):
     return state, results
 
 
-def advance(root, manifest, io, *, phase=None):
+def advance(root, manifest, io, *, phase=None, recollect_final=False):
     """Entry submits Relax; dependent analysis consumes exactly one completed phase."""
     root = Path(root)
     with _archive_lock(root):
@@ -167,7 +204,24 @@ def advance(root, manifest, io, *, phase=None):
         manager = PhaseDataManager(data["boundary"], data.get("system_config"))
         manager.data = data
         meta = state.setdefault("relax_mc_remote", {"phase": 0, "completed_mc_waves": []})
-        if meta.get("status") in {"completed", "paused", "partial", "failed"}:
+        if recollect_final and meta.get("status") != "completed":
+            if (
+                phase != 3
+                or meta.get("phase") != 3
+                or meta.get("status") not in {"paused", "partial", "failed"}
+                or not state.get("tasks")
+                or any(t.get("status") != "completed" for t in state["tasks"])
+            ):
+                raise ValueError("recollect_final_requires_completed_tasks_in_paused_final_phase")
+            control = meta["phase_controllers"]["3"]
+            jobs = [
+                b["job_id"] for b in state["slurm_batches"] if b["batch_id"] in control["batch_ids"]
+            ]
+            if control.get("job_id"):
+                jobs.append(control["job_id"])
+            if io.active(jobs):
+                raise ValueError("recollect_final_jobs_still_active")
+        elif meta.get("status") in {"completed", "paused", "partial", "failed"}:
             return {"status": meta["status"], "submitted": False}
         if phase is not None and phase != meta["phase"]:
             return {"status": "stale_phase", "submitted": False}
@@ -176,6 +230,17 @@ def advance(root, manifest, io, *, phase=None):
         checkpoint(root, state, manager)
         try:
             if phase is not None:
+                control = meta["phase_controllers"][str(phase)]
+                if control.get("phase_groups"):
+                    from phase_agent.tools.remote.phase_analysis_wave import verify_groups
+
+                    from phase_agent.tools.remote.integrity import file_checksum
+
+                    group = control["phase_groups"]
+                    spec = root / group["spec_relative"]
+                    if file_checksum(spec) != group["spec_checksum"]:
+                        raise ValueError("phase_analysis_frozen_spec_changed")
+                    verify_groups(root, spec)
                 state, results = collect_phase(root, state, manager, manifest, io)
                 meta = state["relax_mc_remote"]
                 if meta.get("scheduler_query_error"):
@@ -220,7 +285,6 @@ def advance(root, manifest, io, *, phase=None):
                         if plan["status"]
                         in {
                             "phase_diagram_unavailable",
-                            "continuation_pool_below_minimum",
                             "tasks_in_progress",
                         }
                         else "completed"

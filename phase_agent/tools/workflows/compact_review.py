@@ -47,6 +47,23 @@ def branch_lines(record):
         return ["计划新增 branch：0"]
     allocations = regions if regions is not None else plan.get("allocations") or []
     lines = ["Branch 计划（尚未生成）"]
+    initial = (params.get("region_preview") or {}).get("initial_coverage") or {}
+    if initial.get("required"):
+        lines.extend(
+            [
+                "首轮仅用 coverage：按需求广泛采样所选相、扩胞和 Na 范围，不要求穷举；端点按确认边界过滤。",
+                f"本次选择 {value(initial.get('selected_supercells'))} 种扩胞矩阵，可选 {value(initial.get('expected_cells'))} 个合法相/H/x 组合（仅为范围统计，不是采样目标）；Na 数量=x×氧数量/2，不按候选Na位点数归一化。",
+                "报告实际采样与未覆盖区域；资源保护触发或初始化失败时暂停审阅；branch/结构两级去重后才封装。",
+            ]
+        )
+    selected_h = {
+        str(matrix): matrix for row in allocations for matrix in (row.get("supercells") or [])
+    }
+    if selected_h:
+        from phase_agent.science.structures.boundary_utils import det_H
+
+        lines.append("选定扩胞矩阵（相对各自母结构）：")
+        lines.extend(f"det(H)={det_H(matrix)}：H={matrix}" for matrix in selected_h.values())
     if plan.get("candidate_quota") is not None:
         lines.append(
             f"候选配额：{value(plan['candidate_quota'])}；branch上限：{value(plan.get('selected_branch_upper'))}"
@@ -67,7 +84,7 @@ def branch_lines(record):
         )
         size = interval(row.get("min_det_H"), row.get("max_det_H"))
         lines.append(
-            f"{phases} | {na} | {size} | {value(row['quota']) if 'quota' in row else '生成后统计'}"
+            f"{phases} | {na} | {size} | {value(row.get('sample_count', row.get('quota', '生成后统计')))}"
         )
     if not allocations:
         from phase_agent.tools.workflows.branch_review_view import phase_rules

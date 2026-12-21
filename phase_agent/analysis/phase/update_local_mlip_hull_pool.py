@@ -66,8 +66,11 @@ def update_local_mlip_hull_pool(state, *, config, path, _owned=False):
         digest = output.get("structure_checksum") or (output.get("phase_identification") or {}).get(
             "structure_sha256"
         )
+        branch = (current.get("branches") or {}).get(task.get("branch_id")) or {}
+        source = branch.get("P") or output.get("source_phase") or task.get("source_phase")
         if outside_phase_boundary(
-            {"composition": output["composition"], "phase": output["actual_phase"]}, rule
+            {"composition": output["composition"], "phase": output["actual_phase"],
+             "source_phase": source}, rule
         ):
             continue
         if any(
@@ -94,7 +97,7 @@ def update_local_mlip_hull_pool(state, *, config, path, _owned=False):
                 "model_version": task_version,
                 "stage": task.get("stage"),
                 "source_task_id": task.get("task_id"),
-                "source_phase": output.get("source_phase"),
+                "source_phase": source,
                 "actual_phase": output.get("actual_phase"),
                 "structure_sha256": (output.get("phase_identification") or {}).get(
                     "structure_sha256"

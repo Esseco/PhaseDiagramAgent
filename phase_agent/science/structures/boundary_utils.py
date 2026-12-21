@@ -87,6 +87,15 @@ def allowed_phases_at_x(config: Any, x: int | float | str | Fraction) -> set[str
     return allowed_phases(intermediate) if 0 < fraction < 1 else set()
 
 
+def source_phases_at_x(config, x):
+    """A paired O3/O1 Na search uses only original O1 parents at x=0."""
+    phases = allowed_phases_at_x(config, x)
+    if isinstance(config, dict) and "at_x" in config and phases == {"O3", "O1"}:
+        if Fraction(normalize_fraction(x)) == 0:
+            return {"O1"}
+    return phases
+
+
 def allowed_supercells(config: Any, phase: str) -> list[list[list[int]]]:
     values = (
         config.get(phase, config.get(phase.upper(), [])) if isinstance(config, dict) else config

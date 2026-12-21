@@ -82,3 +82,30 @@ def test_refresh_scope_is_applied_before_unrelated_provenance_validation(tmp_pat
     result = RemoteBatchRunner.prepare(runner, state)
     assert result["batch"]["task_ids"] == ["D1"]
     assert result["state"]["tasks"][0] == state["tasks"][0]
+
+
+def test_frozen_refresh_can_prepare_registered_history_outside_generation_gate(tmp_path):
+    state = scoped_state()
+    task = {
+        "task_id": "refresh-history",
+        "task_key": "history",
+        "stage": "relax_and_feature",
+        "status": "pending",
+        "structure_id": "historical",
+        "model_refresh_id": "refresh",
+        "model_refresh_wave": 0,
+    }
+    state["tasks"].append(task)
+    state["budget_reservations"]["history"] = {"status": "reserved"}
+    state["dedup_gate"] = {"status": "ready", "valid_structure_ids": ["new"]}
+    normal = RemoteBatchRunner(tmp_path, worker_command=[], task_ids={task["task_id"]})
+    frozen = RefreshUploadRunner(
+        tmp_path, worker_command=[], task_ids={task["task_id"]}, refresh_id="refresh", wave=0
+    )
+    assert normal._select(state, state["tasks"]) == []
+    assert frozen._select(state, state["tasks"]) == [task]
+    state["dedup_gate"]["status"] = "pending"
+    assert frozen._select(state, state["tasks"]) == []
+    assert state["dedup_gate"]["valid_structure_ids"] == ["new"]
+
+

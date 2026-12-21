@@ -2,8 +2,9 @@
 
 from collections import Counter
 import json
+from phase_agent.tools.workflows.readonly_views import read_only_view
 from pathlib import Path
-from phase_agent.analysis.state.model_epoch import model_epoch_label, model_epoch
+from phase_agent.evidence.model_epoch import model_epoch_label, model_epoch
 from phase_agent.tools.state.task_waiting import awaiting_task_result
 from phase_agent.runtime.chat_state_presentation import (
     brief_chat_state,
@@ -31,6 +32,7 @@ STAGE_NAMES = {
 }
 
 
+@read_only_view
 def format_progress(state):
     model = state.get("active_model_version") or "未记录"
     epoch = model_epoch(state, model)
@@ -39,7 +41,8 @@ def format_progress(state):
         if epoch and model.startswith("remote-")
         else model_epoch_label(state, model)
     )
-    pending = state.get("pending_execution_policies") or {}
+    from phase_agent.runtime.pending_plan_state import visible_pending
+    pending = visible_pending(state)
     tasks = state.get("tasks") or []
     training = waiting_training_job(state)
     waiting = [row for row in tasks if awaiting_task_result(row)]
@@ -106,7 +109,11 @@ def format_progress(state):
                     "当前阶段：微调已完成，等待Agent评估下一步。\n下一步：回复‘继续’，比较换模型、补DFT或核查方案。"
                 )
                 continue
-            report_path = Path(job["directory"]) / "results" / "cv_baseline_review.json"
+            holdout = "test_metrics" in (job.get("returned_results") or {})
+            scope = "留出测试集" if holdout else "K折"
+            report_path = Path(job["directory"]) / "results" / (
+                "test_baseline_review.json" if holdout else "cv_baseline_review.json"
+            )
             if (
                 handoff.get("stage") == "validation_prerequisites_required"
                 and report_path.is_file()
@@ -115,7 +122,7 @@ def format_progress(state):
                 saved = job.get("returned_results") or {}
                 if report.get("training_fingerprint") == saved.get("fingerprint"):
                     reasons.append(
-                        f"模型清单已齐。K折对比报告：{report_path}；匹配结构 {report['structures']}，力分量 {report['force_components']}。"
+                        f"模型清单已齐。{scope}对比报告见 {report_path}。匹配结构 {report['structures']}，力分量 {report['force_components']}。"
                     )
                     for name, unit in (
                         ("energy_per_atom", "meV/atom"),
@@ -124,12 +131,12 @@ def format_progress(state):
                         old, new = report["old"].get(name), report["new"].get(name)
                         if old and new and old.get("mae") is not None:
                             reasons.append(
-                                f"{name} MAE/RMSE：旧模型 {old['mae'] * 1000:.2f}/{old['rmse'] * 1000:.2f} → K折 {new['mae'] * 1000:.2f}/{new['rmse'] * 1000:.2f} {unit}。"
+                                f"{name} MAE/RMSE：旧模型 {old['mae'] * 1000:.2f}/{old['rmse'] * 1000:.2f} → {scope} {new['mae'] * 1000:.2f}/{new['rmse'] * 1000:.2f} {unit}。"
                             )
                     reasons.append(
                         "下一步方案："
                         + report["next_proposal"]
-                        + " K折报告不等同于最终模型独立测试，未激活。"
+                        + (" 主模型尚未激活。" if holdout else " K折报告不等同于最终模型独立测试，未激活。")
                     )
                     continue
             reasons.append(handoff["reason"])
@@ -148,12 +155,16 @@ def format_progress(state):
         if job.get("status") == "results_received" and not job.get("activated")
     ]
     if recovered:
-        lines.append("已登记微调回收结果；下一步检查模型清单和验证记录，无需重复生成训练输入。")
+        lines.append(
+            "结果：本轮微调回传已登记，尚未分析或生成下一 epoch 的待审方案；无需重复生成训练输入。"
+        )
         for result in recovered:
             issues = result.get("issues") or []
             if issues:
                 lines.append("当前缺项：" + "；".join(str(issue) for issue in issues) + "。")
-            if result.get("kfold_metrics"):
+            if result.get("test_metrics"):
+                lines.append("主模型测试集指标已登记。")
+            elif result.get("kfold_metrics"):
                 lines.append("交叉验证指标已登记。")
         if any(result.get("issues") for result in recovered):
             lines.append(
@@ -161,7 +172,7 @@ def format_progress(state):
             )
         else:
             lines.append(
-                "执行方案：回复‘继续’，检查独立验证数据与标准并准备验证作业；验证通过后单独审批激活。"
+                "下一步：回复‘已回收’、‘继续’或同意分析，由项目 Agent 直接分析并生成本轮微调结果报告，再展示是否进入下一 epoch 的具体方案；切换模型需另行批准。"
             )
         if pending:
             lines.append(
@@ -176,7 +187,7 @@ def format_progress(state):
         tool = action.get("tool") or proposal.get("recommended_action")
         name = ACTION_NAMES.get(tool, tool or "待审批操作")
         params = action.get("parameters") or proposal.get("action_parameters") or {}
-        from phase_agent.tools.policy.branch_conditions import branch_entry_errors
+        from phase_agent.policies.branch_conditions import branch_entry_errors
 
         blocked = branch_entry_errors(action, state)
         if (
@@ -208,8 +219,11 @@ def format_progress(state):
         ]
     elif state.get("pending_dft_recovery_question"):
         lines.append("下一步：回复“继续回收”或“不再回收”，确认是否等待剩余 DFT。")
-    elif partial_recovery_facts(state):
-        lines.append("下一步：回复“继续”使用已回收子集，或回复“补全”只生成失败任务的重试方案；不会重跑整批。")
+    elif not training and partial_recovery_facts(state):
+        if any(row.get("kind") == "mc" for row in partial_recovery_facts(state)):
+            lines.append("下一步：回复“继续”使用已回收子集，或回复“补全”只生成失败任务的重试方案；不会重跑整批。")
+        else:
+            lines.append("下一步：使用有效 DFT 结果；失败数据不参与分析。")
     elif training:
         from phase_agent.runtime.training_reply import training_delivery_lines
 
@@ -241,9 +255,6 @@ def format_progress(state):
     lines.append(
         f"累计任务：完成 {completed}、失败/超时 {failed}、已取消 {cancelled}；仍需回收 {wait_text}；未回传但不再等待 {len(waived)}。"
     )
-    remaining = state.get("budget_remaining")
-    if isinstance(remaining, (float, int)) and not isinstance(remaining, bool):
-        lines.append(f"剩余相对预算约 {remaining:.1f}。")
     if detailed_response():
         lines.append(f"配置：{state.get('confirmed_config_version') or '未记录'}。")
         for method, snapshot in (state.get("phase_diagrams") or {}).items():

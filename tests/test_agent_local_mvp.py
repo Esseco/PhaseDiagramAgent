@@ -14,12 +14,13 @@ from phase_agent.persistence.memory.review_queue import propose_memory_update
 from phase_agent.tools.local.prepare_local_batch_files import prepare_local_batch_files
 from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
 from phase_agent.tools.workflows.run_tool_step import run_tool_step
-from phase_agent.tools.policy.file_approval import proposal_hash
+from phase_agent.policies.file_approval import proposal_hash
 from phase_agent.tools.step_runner.build_status_summary import build_status_summary
 from phase_agent.tools.step_runner.file_protocol import write_json
 from phase_agent.runtime.local_agent_control import LocalAgentControl
 from phase_agent.runtime.agent_api import OpenWebUIRequestError, RunWorkflowChatHandler
 from phase_agent.runtime.agent_api import format_workflow_reply
+from tests.test_decision_team import with_specialists
 
 
 class OpenWebUILocalMVPTest(unittest.TestCase):
@@ -73,11 +74,15 @@ class OpenWebUILocalMVPTest(unittest.TestCase):
                 "target_ids": ["S1"], "parameters": {"batch_id": "B1"}, "budget": 0,
                 "reason": "prepare reviewed local files", "expected_purpose": "manual upload review",
                 "_llm_usage": {"calls": 1, "input_tokens": 100, "output_tokens": 20, "cost": None}}
-            proposed = run_tool_step({}, session, registry=registry, agent_client=agent,
+            proposed = run_tool_step({}, session, registry=registry, agent_client=with_specialists(agent),
                 execution_mode="interactive", invocation_id="LOCAL-1",
                 context={"effective_config": {"local_action_directory": str(root)}})
             self.assertEqual(proposed["status"], "awaiting_approval"); self.assertFalse(root.exists())
-            self.assertEqual(proposed["state"]["budget_usage"]["llm"]["input_tokens"], 100)
+            usage = proposed["state"]["budget_usage"]["llm"]
+            # The consultation and two specialist replies each report 2 input and 1 output token.
+            self.assertEqual(usage["calls"], 1 + 3)
+            self.assertEqual(usage["input_tokens"], 100 + 3 * 2)
+            self.assertEqual(usage["output_tokens"], 20 + 3)
             approved = run_tool_step(proposed["state"], session, registry=registry,
                 execution_mode="interactive", invocation_id="LOCAL-1",
                 human_feedback={"decision": "approve", "comment": "页面已核对\napprove"},

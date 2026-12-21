@@ -16,6 +16,11 @@ from phase_agent.tools.relax_mc_batch.files import read, rebase, PATH_KEYS
 from phase_agent.tools.relax_mc_batch.handoff import result_archive, output_directory
 from phase_agent.tools.relax_mc_batch.failure_diagnostics import read_return_diagnostics
 from phase_agent.tools.state.reconcile_task_results import reconcile_task_results
+from phase_agent.tools.workflows.post_mc_dft_policy import (
+    current_sampling,
+    merge_sampled_candidates,
+    register_sampling,
+)
 from phase_agent.tools.workflows.apply_scientific_feedback import (
     apply_scientific_feedback,
 )
@@ -45,6 +50,82 @@ def _scientific_values(value):
     if isinstance(value, list):
         return [_scientific_values(item) for item in value]
     return value
+
+
+def _import_supplemental_dft_sampling(archive, destination, current, bundle_id, model, directory=None, expected_power=None):
+    rerun_archive = Path(archive).parent / "dft_sampling_rerun.zip"
+    if not rerun_archive.is_file():
+        return False
+    rerun_digest = checksum(rerun_archive)
+    existing = (current.get("remote_dft_sampling") or {}).get(bundle_id) or {}
+    from phase_agent.science.qbc.remote_dft_sampling import (
+        FPS_SAMPLING_METHOD,
+        INITIAL_DIRECT_POLICY,
+        verify_remote_dft_sampling,
+    )
+
+    if existing.get("dft_sampling_policy") == INITIAL_DIRECT_POLICY:
+        return False
+    fps = existing.get("sampling_method") == FPS_SAMPLING_METHOD
+    replay = fps and existing.get("archive_checksum") == rerun_digest
+    versioned = existing.get("model_version") and existing.get("hull_version")
+    # A new ZIP digest alone cannot reactivate a previously superseded batch.
+    if (replay or (fps and versioned)) and current_sampling(current) is not existing:
+        return False
+    if replay:
+        candidates = current.get("qbc_candidates") or []
+        restored = merge_sampled_candidates(candidates, existing)
+        if restored == candidates:
+            return False
+        current["qbc_candidates"] = restored
+        return True
+    rerun_dest = (
+        Path(destination).resolve().parent / f"{rerun_digest[:16]}_dft_sampling"
+    ).resolve()
+    rerun_dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(rerun_archive) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            target = (rerun_dest / info.filename).resolve()
+            if not target.is_relative_to(rerun_dest):
+                raise ValueError("supplemental_dft_sampling_path_outside_destination")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(info.filename))
+    sampling_acceptance = verify_remote_dft_sampling(
+        rerun_dest,
+        current,
+        expected_power=expected_power,
+        frozen_batch=current["relax_mc_batches"][bundle_id],
+        snapshot=(current.get("phase_diagrams") or {}).get("mlip"),
+    )
+    if sampling_acceptance.get("status") != "accepted":
+        return False
+    if sampling_acceptance.get("sampling_method") != FPS_SAMPLING_METHOD:
+        raise ValueError("supplemental_dft_sampling_requires_fps")
+    payload = read(rerun_dest / "dft_sampling_result.json")
+    if payload.get("bundle_id") != bundle_id or payload.get("model_version") != model:
+        raise ValueError("supplemental_dft_sampling_binding_mismatch")
+    if sampling_acceptance["preselected_dft_sha256"] != sorted(
+        (current["relax_mc_batches"][bundle_id].get("preselected_dft_sha256") or [])
+    ):
+        raise ValueError("supplemental_dft_sampling_preselected_mismatch")
+    sampling_payload = rebase(payload, rerun_dest)
+    accepted_entry = {
+        **sampling_acceptance,
+        "bundle_id": bundle_id,
+        "model_version": model,
+        "archive_checksum": rerun_digest,
+        "selected": sampling_payload.get("selected") or [],
+    }
+    candidates = merge_sampled_candidates(current.get("qbc_candidates") or [], accepted_entry)
+    register_sampling(current, accepted_entry)
+    current["qbc_candidates"] = candidates
+    current["relax_mc_batches"][bundle_id]["remote_dft_sampling"] = sampling_acceptance
+    from phase_agent.analysis.feedback.analysis_events import sampling_event
+
+    sampling_event(current, directory, sampling_payload, digest=rerun_digest)
+    return True
 
 
 def _restore_missing_return_files(archive, destination):
@@ -94,6 +175,9 @@ def import_results(*, action, context, _owned=False):
         )
     if recovery is not None:
         validate_recovery_scope(archive, record, state)
+    from phase_agent.tools.relax_mc_batch.completion_gate import require_complete_archive
+
+    require_complete_archive(archive)
     digest = checksum(archive)
     if record.get("import_checksum") == digest:
         current = state if _owned else deepcopy(state)
@@ -114,6 +198,10 @@ def import_results(*, action, context, _owned=False):
                 }
             prior.pop("return_error", None)
             prior.pop("return_diagnostic", None)
+            _import_supplemental_dft_sampling(
+                archive, destination, current, bundle_id, model, config.get("phase_diagram_directory"),
+                expected_power=(config.get("direct") or {}).get("distance_power"),
+            )
         from phase_agent.analysis.phase.phase_round_analysis import publish_relax_mc_analysis
 
         # Pre-feature historical imports have no round-bound analysis. Do not
@@ -122,6 +210,13 @@ def import_results(*, action, context, _owned=False):
             prior["phase_analysis"] = publish_relax_mc_analysis(
                 current, bundle_id, directory=config.get("phase_diagram_directory")
             )
+        from phase_agent.analysis.feedback.export_dft_products import publish_output_catalog
+
+        publish_output_catalog(
+            current,
+            config.get("phase_diagram_directory"),
+            action="relax_mc",
+        )
         return {
             "status": "already_imported",
             "state": current,
@@ -209,11 +304,17 @@ def import_results(*, action, context, _owned=False):
                 "composition",
                 "qbc",
                 "pool_summary",
+                "extrapolation_failures",
+                "relaxation_observations",
+                "relaxation_observations_complete",
             ):
                 if _scientific_values((raw.get("outputs") or {}).get(key)) != _scientific_values(
                     (task.get("outputs") or {}).get(key)
                 ):
                     raise ValueError("returned_state_result_disagreement:" + key)
+    from phase_agent.tools.relax_mc_batch.branch_limit import batch_reservation_limits
+
+    batch_limits = batch_reservation_limits(config["budgets"], record["branch_ids"])
     existing = {t["task_id"]: t for t in state.get("tasks") or []}
     for task in returned_tasks:
         sid = task.get("structure_id")
@@ -239,7 +340,7 @@ def import_results(*, action, context, _owned=False):
                 task_key=task["task_key"],
                 stage=task["stage"],
                 amount=task["planned_relative_cost"],
-                limits=config["budgets"],
+                limits=batch_limits,
                 config_version=record["config_version"],
                 model_version=model,
             )
@@ -280,24 +381,83 @@ def import_results(*, action, context, _owned=False):
     # Standard decision context already exposes qbc_candidates; retain other active candidates.
     by_id = {r.get("candidate_id"): r for r in state.get("qbc_candidates") or []}
     by_id.update({r["candidate_id"]: r for r in candidate["branch_candidates"]})
-    state["qbc_candidates"] = list(by_id.values())
+    candidates = list(by_id.values())
+    from phase_agent.science.qbc.remote_dft_sampling import verify_remote_dft_sampling
+
+    sampling_acceptance = verify_remote_dft_sampling(
+        destination,
+        state,
+        expected_power=(config.get("direct") or {}).get("distance_power"),
+        frozen_batch=record,
+        snapshot=(state.get("phase_diagrams") or {}).get("mlip"),
+    )
+    expected_sampling_policy = record.get("dft_sampling_policy")
+    if (
+        expected_sampling_policy
+        and summary["status"] in {"completed", "partial"}
+        and (state.get("phase_diagrams") or {}).get("mlip", {}).get("status") == "completed"
+        and (
+            sampling_acceptance.get("dft_sampling_policy") != expected_sampling_policy
+            or sampling_acceptance.get("preselected_dft_sha256") != record["preselected_dft_sha256"]
+        )
+    ):
+        raise ValueError("relax_mc_return_sampling_policy_mismatch")
+    if sampling_acceptance.get("status") == "accepted":
+        sampling_payload = read(destination / "dft_sampling_result.json")
+        if (
+            sampling_payload.get("bundle_id") != bundle_id
+            or sampling_payload.get("model_version") != model
+        ):
+            raise ValueError("relax_mc_dft_sampling_binding_mismatch")
+        sampling_payload = rebase(sampling_payload, destination)
+        accepted_entry = {
+            **sampling_acceptance,
+            "bundle_id": bundle_id,
+            "model_version": model,
+            "archive_checksum": digest,
+            "selected": sampling_payload.get("selected") or [],
+        }
+        register_sampling(state, accepted_entry)
+        candidates = merge_sampled_candidates(candidates, accepted_entry)
+    state["qbc_candidates"] = candidates
     state["relax_mc_batches"][bundle_id].update(
         status=summary["status"],
+        formal_recovery_status="accepted",
         import_checksum=digest,
         result_summary=summary,
         return_directory=str(destination),
         return_path_check=path_report,
         remote_diagnostics=remote_diagnostics,
+        remote_dft_sampling=sampling_acceptance,
     )
     state["relax_mc_batches"][bundle_id].pop("return_error", None)
     state["relax_mc_batches"][bundle_id].pop("return_diagnostic", None)
     from phase_agent.analysis.phase.phase_quality_actions import automatic_round_review
+    from phase_agent.analysis.feedback.analysis_events import ACTIVE_RELAX
 
+    token = ACTIVE_RELAX.set(bundle_id)
     try:
         ledger_path = config.get("ledger_path")
         if not ledger_path:
             raise ValueError("缺少台账位置，不能创建排除备份；本轮保留并交人工核查")
         backup_root = Path(ledger_path).resolve().parents[2] / "history_backups" / "phase_quality"
+        remote_quality_path = destination / "remote_phase_quality_report.json"
+        if remote_quality_path.is_file():
+            remote_quality = read(remote_quality_path)
+            snapshot = (state.get("phase_diagrams") or {}).get("mlip") or {}
+            from phase_agent.analysis.phase.phase_quality import snapshot_evidence_digest
+
+            if (
+                remote_quality.get("model_version") == model
+                and remote_quality.get("hull_version") == snapshot.get("version")
+                and snapshot.get("status") == "completed"
+                and remote_quality.get("snapshot_evidence_digest")
+                == snapshot_evidence_digest(snapshot)
+            ):
+                state.setdefault("phase_quality_reports", {})[remote_quality["hull_version"]] = (
+                    remote_quality
+                )
+                state["relax_mc_batches"][bundle_id]["remote_phase_quality_verified"] = True
         checked = automatic_round_review(
             state,
             context["manager"],
@@ -317,10 +477,24 @@ def import_results(*, action, context, _owned=False):
             "reason": str(error),
             "submitted": False,
         }
+    finally:
+        ACTIVE_RELAX.reset(token)
     from phase_agent.analysis.phase.phase_round_analysis import publish_relax_mc_analysis
 
     state["relax_mc_batches"][bundle_id]["phase_analysis"] = publish_relax_mc_analysis(
         state, bundle_id, directory=config.get("phase_diagram_directory")
+    )
+    if sampling_acceptance.get("status") == "accepted":
+        from phase_agent.analysis.feedback.analysis_events import sampling_event
+
+        sampling_event(state, config.get("phase_diagram_directory"), sampling_payload, digest=digest)
+    from phase_agent.analysis.feedback.export_dft_products import publish_output_catalog
+
+    publish_output_catalog(
+        state,
+        config.get("phase_diagram_directory"),
+        action="relax_mc",
+        epoch=epoch,
     )
     from phase_agent.analysis.phase.phase_quality_reports import candidate_quality_evidence
 
@@ -422,6 +596,18 @@ def recover_available(state, context, *, _owned=False):
             historical = model != record.get("model_version") or context.get(
                 "config_version"
             ) != record.get("config_version")
+            # A legacy receipt may have been marked blocked before delivery
+            # path migration support was available. If the current resolver
+            # now finds and verifies the archive, clear only that stale
+            # diagnostic before applying normal historical-batch rules.
+            stale_error = str(
+                (record.get("return_diagnostic") or {}).get("error")
+                or record.get("return_error")
+                or ""
+            )
+            if "recovery_receipt_archive_outside_batch" in stale_error:
+                record.pop("return_error", None)
+                record.pop("return_diagnostic", None)
             # A known historical receipt is not a request to activate or re-import it.
             if historical and record.get("import_checksum") == checksum(result_archive(record)):
                 diagnostic = record.get("return_diagnostic") or {}

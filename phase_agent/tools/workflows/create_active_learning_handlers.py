@@ -6,7 +6,7 @@ from copy import deepcopy
 import hashlib
 import json
 
-from phase_agent.decisions.strategy.choose_generation_strategy import (
+from phase_agent.agents.strategic.strategy.choose_generation_strategy import (
     choose_generation_strategy,
 )
 from phase_agent.tools.dispatch.dispatch_calculation_stage import (
@@ -26,7 +26,7 @@ from phase_agent.tools.state.branch_batch_state import (
     transition_branch_batch,
 )
 from phase_agent.science.mc.schedule_tiered_mc import schedule_tiered_mc
-from phase_agent.decisions.scoring.rank_branch_relax_prescreen import (
+from phase_agent.analysis.scoring.rank_branch_relax_prescreen import (
     rank_branch_relax_prescreen,
 )
 from phase_agent.tools.workflows.prepare_dedup_batch import prepare_dedup_batch
@@ -72,19 +72,22 @@ def _prepare_dedup(*, action, context):
 
 
 def _generate_branches(*, action, context):
-    from phase_agent.tools.policy.region_sampling import is_region
+    from phase_agent.policies.region_sampling import is_region
 
     if is_region(action):
         from phase_agent.tools.workflows.run_region_generation import (
             run_region_generation,
         )
 
-        return run_region_generation(action=action, context=context)
+        generated = run_region_generation(action=action, context=context)
+        from phase_agent.tools.workflows.scientific_module_scope import prepare_generated_module
+
+        return prepare_generated_module(action, generated, context)
     config = context["effective_config"]
     params = deepcopy(action.get("parameters") or {})
-    from phase_agent.tools.policy.workflow_policy import branch_batch_errors, settings
+    from phase_agent.policies.workflow_policy import branch_batch_errors, settings
 
-    from phase_agent.tools.policy.adaptive_branch_count import is_adaptive_generation
+    from phase_agent.policies.adaptive_branch_count import is_adaptive_generation
 
     if not any(
         key in params for key in ("generation_plan", "quotas", "total_quota")
@@ -97,7 +100,7 @@ def _generate_branches(*, action, context):
             "reason": ";".join(errors),
             "state": context.get("event_state") or {},
         }
-    from phase_agent.analysis.state.post_dft_assessment import post_dft_assessment
+    from phase_agent.evidence.post_dft_assessment import post_dft_assessment
 
     if post_dft_assessment(context.get("event_state") or {}, config) and not params.get(
         "generation_plan"
@@ -108,7 +111,7 @@ def _generate_branches(*, action, context):
             "reason": "DFT 后生成必须明确策略及目标相/Na分配；未生成结构。",
         }
     if params.get("generation_plan"):
-        from phase_agent.decisions.agent.generation_plan import (
+        from phase_agent.agents.exploration.generation_plan import (
             derive_generation_totals,
             validate_generation_plan,
         )
@@ -157,8 +160,8 @@ def _generate_branches(*, action, context):
             total_quota=int(params.get("total_quota", config.get("total_quota", 0))),
         )["quotas"]
     options = deepcopy(config.get("generation_options") or {})
-    from phase_agent.tools.policy.adaptive_branch_count import is_adaptive_generation
-    from phase_agent.tools.policy.adaptive_branch_count import generation_review_errors
+    from phase_agent.policies.adaptive_branch_count import is_adaptive_generation
+    from phase_agent.policies.adaptive_branch_count import generation_review_errors
 
     review_errors = generation_review_errors(action, context.get("event_state") or {})
     if review_errors:
@@ -286,7 +289,7 @@ def _generate_branches(*, action, context):
 
 
 def _allocate_mc_bohb(*, action, context):
-    from phase_agent.decisions.agent.mc_contracts import mc_contract_errors
+    from phase_agent.agents.exploration.mc_contracts import mc_contract_errors
 
     errors = mc_contract_errors(
         action.get("parameters", {}), fallback_budget=action.get("budget", 0)
@@ -359,9 +362,15 @@ def _allocate_mc_bohb(*, action, context):
     )
     requested = list(dict.fromkeys(action.get("target_ids") or []))
     lifecycle = state.get("branch_batch") or {}
+    lifecycle_pool = (state.get("branch_hull_batches") or {}).get(
+        lifecycle.get("hull_version")
+    ) or {}
+    lifecycle_model = lifecycle_pool.get("model_version")
+    active_model = state.get("active_model_version")
+    stale_lifecycle = lifecycle_model and active_model and lifecycle_model != active_model
     frozen_batch = (
         lifecycle
-        if lifecycle.get("status") in ACTIVE_BRANCH_BATCH_STATES
+        if lifecycle.get("status") in ACTIVE_BRANCH_BATCH_STATES and not stale_lifecycle
         else (state.get("pending_branch_screening") or {})
     )
     frozen_ids = list(frozen_batch.get("branch_ids") or [])
@@ -444,7 +453,12 @@ def _allocate_mc_bohb(*, action, context):
     bohb = deepcopy(config.get("bohb") or {})
     bohb["new_candidates_per_iteration"] = len(candidates)
     if second_round:
-        diagram = (state.get("phase_diagrams") or {}).get("mlip") or {}
+        from phase_agent.analysis.phase.mc_snapshot import mc_model_snapshot
+
+        try:
+            diagram = mc_model_snapshot(state, model_version)
+        except ValueError:
+            diagram = {}
         approved_diagram_version = params.get("phase_diagram_version") or (
             params.get("budget_preview") or {}
         ).get("phase_diagram_version")
@@ -504,6 +518,7 @@ def _allocate_mc_bohb(*, action, context):
                 "mc_hull_reference_version": params.get("hull_reference_version"),
                 "mc_phase_diagram_version": params.get("phase_diagram_version"),
             },
+            _owned=True,
         )
         state = screening["state"]
         if screening["status"] not in {"ready", "ready_partial"}:
@@ -548,6 +563,21 @@ def _allocate_mc_bohb(*, action, context):
         bohb.setdefault("scope", {})["hull_reference_version"] = screening["pool"]["version"]
         bohb["scope"]["mlip_version"] = screening["pool"]["model_version"]
         bohb["objective"] = {**bohb["objective"], "name": "relaxed_batch_hull_gap"}
+    from phase_agent.analysis.phase.mc_snapshot import mc_model_snapshot
+
+    try:
+        mc_diagram = mc_model_snapshot(
+            state,
+            (bohb.get("scope") or {}).get("mlip_version")
+            or (config.get("mlip") or {}).get("version")
+            or (config.get("mlip") or {}).get("name"),
+        )
+    except ValueError:
+        return {
+            "status": "not_configured",
+            "state": state,
+            "reason": "current_model_independent_hull_required",
+        }
     bohb.setdefault("budget_limits", config["budgets"])
     bohb.setdefault("scope", {})
     bohb["scope"] = {
@@ -559,9 +589,7 @@ def _allocate_mc_bohb(*, action, context):
         or _hull_version(state),
         "candidate_set_version": bohb["scope"].get("candidate_set_version")
         or _candidate_version(candidates),
-        "phase_diagram_version": ((state.get("phase_diagrams") or {}).get("mlip") or {}).get(
-            "version"
-        ),
+        "phase_diagram_version": mc_diagram.get("version"),
     }
     current_diagram_version = bohb["scope"].get("phase_diagram_version")
     if (
@@ -586,6 +614,8 @@ def _allocate_mc_bohb(*, action, context):
             "reason": "mc_requires_current_phase_diagram_ehull_per_atom",
         }
     if not bohb.get("bohb_selection_interface_enabled", False):
+        from phase_agent.science.mc.second_round_state import legacy_committee_task_keys
+
         tier_state = reconciled_mc_state(state)
         total_mc_budget = int(params.get("mc_budget", action.get("budget", 0)))
         mc_policy = config.get("mc_policy") or {
@@ -599,7 +629,7 @@ def _allocate_mc_bohb(*, action, context):
                 for value in bohb.get("budget_levels", [10, 30, 90])
             ],
             "max_segments_per_branch": 3,
-            "max_cumulative_cost_per_branch": 90,
+            "max_cumulative_cost_per_branch": None,
             "random_exploration_fraction": bohb.get("random_fraction", 0.1),
         }
         from phase_agent.science.mc.continuation_policy import effective_mc_policy
@@ -613,13 +643,12 @@ def _allocate_mc_bohb(*, action, context):
             tier_state,
             policy=mc_policy,
             scope_by_model=True,
+            excluded_history_task_keys=legacy_committee_task_keys(state),
             total_budget=total_mc_budget,
             seed=int(params.get("seed", config.get("seed", 0))),
             model_version=bohb["scope"]["mlip_version"],
             hull_reference_version=bohb["scope"]["hull_reference_version"],
-            phase_diagram_version=(state.get("phase_diagrams") or {})
-            .get("mlip", {})
-            .get("version"),
+            phase_diagram_version=mc_diagram.get("version"),
         )
         if scheduled["status"] == "continuation_pool_below_minimum":
             return {
@@ -644,7 +673,7 @@ def _allocate_mc_bohb(*, action, context):
         }
         preview = params.get("budget_preview")
         if preview:
-            from phase_agent.decisions.strategy.estimate_branch_mc_budget import (
+            from phase_agent.agents.strategic.strategy.estimate_branch_mc_budget import (
                 estimate_branch_mc_budget,
             )
 
@@ -691,44 +720,18 @@ def _allocate_mc_bohb(*, action, context):
             and preview.get("selected_branch_count") == preview.get("full_plan_branch_count")
             and preview.get("requested_steps") == preview.get("full_plan_steps")
         )
-        reservation_limits = deepcopy(config["budgets"])
-        if full_plan_approved:
-            active_reservations = [
-                row
-                for row in (state.get("budget_reservations") or {}).values()
-                if row.get("status") in {"reserved", "submitted", "running"}
-            ]
-            existing_total = sum(float(row.get("reserved_cost", 0)) for row in active_reservations)
-            existing_mc = [row for row in active_reservations if row.get("stage") == "deep_search"]
-            approved_cost = sum(float(row["planned_relative_cost"]) for row in scheduled["actions"])
-            stage_limit = reservation_limits.setdefault("stage_limits", {}).setdefault(
-                "deep_search", {}
+        from phase_agent.tools.relax_mc_batch.branch_limit import batch_reservation_limits
+
+        try:
+            reservation_limits = batch_reservation_limits(
+                config["budgets"], [row["branch_id"] for row in candidates]
             )
-            usage = state.get("budget_usage") or {}
-            stage_usage = (usage.get("stages") or {}).get("deep_search") or {}
-            reservation_limits["total_relative_cost"] = max(
-                float(reservation_limits["total_relative_cost"]),
-                float(usage.get("total_relative_cost", 0)) + existing_total + approved_cost,
-            )
-            stage_limit["max_cost"] = max(
-                float(stage_limit.get("max_cost") or 0),
-                float(stage_usage.get("cost", 0))
-                + sum(float(row.get("reserved_cost", 0)) for row in existing_mc)
-                + approved_cost,
-            )
-            stage_limit["max_tasks"] = max(
-                int(stage_limit.get("max_tasks") or 0),
-                int(stage_usage.get("tasks", 0)) + len(existing_mc) + len(scheduled["actions"]),
-            )
-            state.setdefault("approved_mc_budget_overrides", []).append(
-                {
-                    "allocation_checksum": preview["allocation_checksum"],
-                    "task_count": len(scheduled["actions"]),
-                    "estimated_relative_cost": approved_cost,
-                    "configured_limits": deepcopy(config["budgets"]),
-                    "reason": "explicit_full_plan_approval",
-                }
-            )
+        except ValueError as error:
+            return {
+                "status": "not_configured",
+                "state": context.get("event_state") or {},
+                "reason": str(error),
+            }
         from phase_agent.tools.budget.stratify_mc_actions import (
             interleave_mc_strata,
             summarize_mc_interception,

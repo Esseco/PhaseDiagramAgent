@@ -1,4 +1,4 @@
-"""Compare saved baseline predictions with matched out-of-fold results."""
+"""Compare the main model's test predictions or historical folds on matched DFT labels."""
 
 import csv
 import json
@@ -68,8 +68,13 @@ def prepare_cv_review(state, job, result):
             else None
         )
 
+    holdout = "test_metrics" in result
+    sample = "测试" if holdout else "折外"
+    model_label = "主模型" if holdout else "折外模型"
     report = {
-        "evaluation_type": "baseline_vs_grouped_out_of_fold",
+        "evaluation_type": "baseline_vs_grouped_holdout"
+        if holdout
+        else "baseline_vs_grouped_out_of_fold",
         "activatable": False,
         "training_fingerprint": result["fingerprint"],
         "structures": len(matched),
@@ -83,12 +88,37 @@ def prepare_cv_review(state, job, result):
             "forces": stats(force_errors),
         },
         "limitations": [
-            "K折评估训练方法，不是最终全数据模型的独立测试。",
+            (
+                "测试集未参与本轮拟合与早停，跨轮比较仍需核实数据重合。"
+                if holdout
+                else "K折评估训练方法，不是最终全数据模型的独立测试。"
+            ),
             "未匹配旧模型同帧预测的结构不用于改善幅度计算；未评估近凸包排序。",
         ],
-        "next_proposal": "按已确认路线申请切换本轮新模型，刷新结构与MLIP相图；交付前使用未参与当前模型训练的新DFT独立检验。",
+        "next_proposal": "按已确认路线申请切换本轮新模型，刷新结构与MLIP相图，进入下一轮科学决策。独立验证不因切换或刷新而自动完成。",
     }
-    path = root / "cv_baseline_review.json"
+    source_epoch = (job.get("report") or {}).get("epoch") or (
+        result.get("test_metrics") or result.get("kfold_metrics") or {}
+    ).get("epoch")
+    import re
+
+    epoch_match = re.fullmatch(r"epoch(\d+)", str(source_epoch or ""))
+    next_epoch = f"epoch{int(epoch_match[1]) + 1}" if epoch_match else "下一 epoch"
+    report.update(
+        source_epoch=source_epoch,
+        next_epoch=next_epoch,
+        report_path=str(root / "finetuning_results.md"),
+    )
+    overall = {
+        "structures": len(energies),
+        "force_components": len(forces),
+        "energy_per_atom": stats(
+            [float(r["E_MLIP_eV_per_atom"]) - float(r["E_DFT_eV_per_atom"]) for r in energies]
+        ),
+        "forces": stats([float(r["F_MLIP_eV_per_A"]) - float(r["F_DFT_eV_per_A"]) for r in forces]),
+    }
+    report["all_test" if holdout else "all_out_of_fold"] = overall
+    path = root / ("test_baseline_review.json" if holdout else "cv_baseline_review.json")
     content = json.dumps(report, ensure_ascii=False, indent=2)
     if not path.exists() or path.read_text(encoding="utf-8") != content:
         path.write_text(content, encoding="utf-8")
@@ -100,9 +130,69 @@ def prepare_cv_review(state, job, result):
             else "缺少匹配数据"
         )
 
+    markdown = "\n".join(
+        [
+            f"# {source_epoch or '本轮'} 微调结果",
+            "",
+            f"原模型：`{job['original_model_version']}`",
+            "",
+            "## 主模型留出测试集评估" if holdout else "## 本轮分组 K 折评估",
+            "",
+            f"本轮回传 {len(energies)} 个结构、{len(forces)} 个力分量。下表为{sample}误差。",
+            "",
+            "| 证据范围 | 能量 MAE/RMSE (meV/atom) | 力 MAE/RMSE (meV/Å) |",
+            "| --- | --- | --- |",
+            f"| 全部{sample}样本 | "
+            + metric(overall["energy_per_atom"], "")
+            + " | "
+            + metric(overall["forces"], "")
+            + " |",
+            "| 匹配样本：旧模型 | "
+            + metric(report["old"]["energy_per_atom"], "")
+            + " | "
+            + metric(report["old"]["forces"], "")
+            + " |",
+            f"| 匹配样本：{model_label} | "
+            + metric(report["new"]["energy_per_atom"], "")
+            + " | "
+            + metric(report["new"]["forces"], "")
+            + " |",
+            "",
+            f"可比范围：匹配结构 {len(matched)}/{len(energies)}；匹配力分量 {len(force_errors)}/{len(forces)}。",
+            "仅同帧、同标签和同分量的新旧指标可用于改善幅度比较。",
+            "",
+            "## 证据限制",
+            "",
+            *["- " + text for text in report["limitations"]],
+            "",
+            "## 下一步审批",
+            "",
+            f"候选结果交接及前置核对通过后，请批准是否进入 {next_epoch}（切换本轮新模型）。",
+            "当前模型保持不变；只有批准已展示的候选方案后才执行切换。",
+            "首批本地刷新输入以切换审批单展示的范围和成本为准，未列明时另审。提交计算另审。",
+            "",
+            "## 原始证据",
+            "",
+            *[
+                f"- `{root / name}`"
+                for name in (
+                    "training.finished.json",
+                    "models.json",
+                    "test_metrics.csv" if holdout else "kfold_metrics.csv",
+                    "energy_comparison.csv",
+                    "force_comparison.csv",
+                    path.name,
+                )
+            ],
+            "",
+        ]
+    )
+    markdown_path = Path(report["report_path"])
+    if not markdown_path.exists() or markdown_path.read_text(encoding="utf-8") != markdown:
+        markdown_path.write_text(markdown, encoding="utf-8")
     message = (
-        f"K折对比报告已生成：{path}。匹配结构 {len(matched)}/{len(energies)}，力分量 {len(force_errors)}。"
-        + "\n旧模型→折外模型：能量MAE/RMSE "
+        f"本轮微调结果报告已生成：{markdown_path}。匹配结构 {len(matched)}/{len(energies)}，力分量 {len(force_errors)}。"
+        + f"\n旧模型→{model_label}：能量MAE/RMSE "
         + metric(report["old"]["energy_per_atom"], "meV/atom")
         + " → "
         + metric(report["new"]["energy_per_atom"], "meV/atom")
@@ -117,19 +207,22 @@ def prepare_cv_review(state, job, result):
     return report, message
 
 
-def register_cv_candidate(current, key, job, result, report, handoff):
-    """Register a reviewed CV candidate; only a separate explicit command activates."""
+def register_cv_candidate(current, key, job, result, report, handoff=None):
+    """Register reviewed evidence. Only a local handoff needs a review-file digest."""
+    holdout = "test_metrics" in result
+    metric = result.get("test_metrics") or result.get("kfold_metrics") or {}
+    evaluation = "heldout_test_review" if holdout else "grouped_cross_validation_review"
     complete = (
         report["structures"] > 0
         and report["structures"] == report["returned_structures"]
-        and report["force_components"] == int(result["kfold_metrics"]["force_components"])
+        and report["force_components"] == int(metric["force_components"])
     )
     improved = complete and all(
         report["new"][name][metric] <= report["old"][name][metric]
         for name in ("energy_per_atom", "forces")
         for metric in ("mae", "rmse")
     )
-    if not complete:
+    if not holdout and (report["structures"] <= 0 or report["force_components"] <= 0):
         return False
     from copy import deepcopy
     from phase_agent.tools.local.training_handoff import digest_file
@@ -139,26 +232,40 @@ def register_cv_candidate(current, key, job, result, report, handoff):
     model.update(
         version=version,
         model_path=model.get("remote_model_path") or model["model_path"],
-        dataset_version=job["report"].get("training_round", Path(job["directory"]).name),
+        dataset_version=job["report"].get("training_round") or Path(job["directory"]).name,
         members=deepcopy(result["models"]),
         **deepcopy(job.get("report", {}).get("training_snapshot") or {}),
     )
     validation = {
         "status": "completed",
         "passed": True,
-        "evaluation_type": "grouped_cross_validation_review",
+        "evaluation_type": evaluation,
+        **({"heldout_test_completed": True, "test_metrics": report["all_test"]} if holdout else {}),
+        "evidence_status": "research_candidate",
         "independent_test_completed": False,
         "checks": {"fully_matched": complete},
         "energy_and_force_improved": improved,
         "old_metrics": report["old"],
         "new_metrics": report["new"],
         "validation_data_version": "cv-" + result["fingerprint"],
-        "limitations": report["limitations"],
+        "limitations": [
+            *report["limitations"],
+            *(
+                []
+                if complete
+                else [
+                    f"同帧新旧模型比较仅覆盖 {report['structures']}/{report['returned_structures']} 个结构；其余样本不用于改善判断。"
+                ]
+            ),
+        ],
         "activate_new_model": False,
     }
     stored = current.setdefault("candidate_models", {}).get(version)
     if stored and stored.get("status") == "user_rejected":
-        handoff.update(stage="candidate_rejected", reason="该候选已被拒绝，未重新申请激活。")
+        if handoff is None:
+            return False
+        handoff.update(stage="candidate_rejected", candidate_model_version=version,
+                       reason="该候选已被拒绝，未重新申请激活。")
         return True
     current["candidate_models"][version] = {
         "model": model,
@@ -167,17 +274,29 @@ def register_cv_candidate(current, key, job, result, report, handoff):
         "dft_data_version": model["dataset_version"],
         "validation_data_version": validation["validation_data_version"],
         "status": "validated_candidate",
+        "evidence_status": "research_candidate",
     }
     if stored and stored.get("validation") == validation and stored.get("model") == model:
         for field in ("agent_review", "agent_review_diagnostic", "superseded_agent_reviews"):
             if field in stored:
                 current["candidate_models"][version][field] = deepcopy(stored[field])
-    artifact = Path(job["directory"]) / "results" / "cv_baseline_review.json"
+    if handoff is None:
+        return True
+    filename = "test_baseline_review.json" if holdout else "cv_baseline_review.json"
+    artifact = Path(job["directory"]) / "results" / filename
     handoff.update(
         stage="awaiting_activation_approval",
         candidate_model_version=version,
-        evidence_type="grouped_cross_validation_review",
+        evidence_type=evaluation,
+        training_report_path=report.get("report_path"),
+        source_epoch=report.get("source_epoch"),
+        next_epoch=report.get("next_epoch"),
         review_sha256=digest_file(artifact),
-        reason=f"本轮微调已完成，K折同帧评估已完成，改善情况见指标。按已确认路线切换候选 {version}，随后刷新已有结构与凸包，再判断收敛、针对关键结构补DFT或下一轮搜索。K折不等同最终模型独立测试。\n如同意，回复：激活候选 {version} 原因：本轮训练完成，采用新模型刷新凸包后评估收敛与DFT缺口。",
+        reason=(
+            f"主模型已在 {report['returned_structures']} 帧留出测试集上完成评估。"
+            f"可比旧模型的同帧结构有 {report['structures']} 帧。切换候选 {version} 仍需审批。"
+            if holdout
+            else f"本轮微调已完成，K折同帧评估已完成，改善情况见指标。按已确认路线切换候选 {version}，随后刷新已有结构与凸包，进入下一轮科学决策。K折不等同最终模型独立测试。\n如同意，回复：激活候选 {version} 原因：本轮训练完成，采用新模型刷新凸包后评估收敛与DFT缺口。"
+        ),
     )
     return True

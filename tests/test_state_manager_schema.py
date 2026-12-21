@@ -6,6 +6,7 @@ from phase_agent.tools.state.state_manager import update_state_snapshot
 from tests.test_event_loop import _session
 from phase_agent.configuration.schema.state_schema_migrations import migrate_state_snapshot
 import pytest
+from tests.test_decision_team import with_specialists
 
 
 def test_snapshot_contains_required_scientific_and_runtime_summaries():
@@ -35,9 +36,9 @@ def test_agent_receives_snapshot_only_and_action_is_canonical():
     result = run_tool_step(
         {"tasks": [{"task_id": "private-task", "status": "completed"}]}, _session(),
         registry=registry, execute=False,
-        agent_client=lambda payload: payloads.append(payload) or {
+        agent_client=with_specialists(lambda payload: payloads.append(payload) or {
             "tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "check"
-        },
+        }),
     )
     visible = payloads[0]["state"]
     assert all(field in visible for field in STATE_REQUIRED_FIELDS)

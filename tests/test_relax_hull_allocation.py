@@ -84,7 +84,8 @@ def test_screening_reserves_relax_before_any_mc_and_reuses_results(tmp_path):
     assert ready['candidates'][0]['structure_id'] == state['tasks'][-1]['structure_id']
 
 
-def test_agent_branch_batch_is_filtered_before_relax(tmp_path):
+@pytest.mark.parametrize('frozen_model', [None, 'm0', 'm1', 'unknown'])
+def test_agent_branch_batch_is_filtered_before_relax(tmp_path, frozen_model):
     h = [[1,0,0],[0,1,0],[0,0,1]]
     manager = PhaseDataManager({'P':['O3'], 'H':{'O3':[h]}, 'TM_ratio':{'Fe':1}})
     selected = manager.add_branch(P='O3', H=h, x=1, T=['Fe'], composition={'Fe':1})
@@ -99,10 +100,20 @@ def test_agent_branch_batch_is_filtered_before_relax(tmp_path):
               'budgets': default_budget_rules(), 'seed': 42,
               'structure_directory': str(tmp_path/'structures'),
               'round_strategy': {'minimum_exploration_fraction': .1}}
+    state = {'active_model_version': 'm1'}
+    if frozen_model:
+        state['branch_batch'] = {
+            'status': 'hull_ready', 'branch_ids': [excluded], 'hull_version': 'prior-hull',
+        }
+        if frozen_model != 'unknown':
+            state['branch_hull_batches'] = {'prior-hull': {'model_version': frozen_model}}
     result = _allocate_mc_bohb(action={'task_key':'agent-batch', 'target_ids':[selected],
         'parameters':{'mc_budget':90, 'dft_budget':0, 'exploration_fraction':.1},
         'reason':'selected by agent'}, context={'manager':manager, 'phase_references':{},
-        'effective_config':config, 'event_state':{}, 'config_version':'v1'})
+        'effective_config':config, 'event_state':state, 'config_version':'v1'})
+    if frozen_model in {'m1', 'unknown'}:
+        assert result['error'] == 'agent_branch_batch_changed_during_screening'
+        return
     assert result['screening'] == 'screening_pending'
     assert result['state']['branch_batch']['status'] == 'relax_pending'
     assert {task['branch_id'] for task in result['state']['tasks']} == {selected}

@@ -7,17 +7,9 @@ the successful subset, or prepare a retry for the failed task IDs only.
 
 from copy import deepcopy
 
-from phase_agent.analysis.state.dft_round_status import dft_recovery_rounds
-from phase_agent.analysis.state.task_failure_facts import task_failure_facts
+from phase_agent.evidence.dft_round_status import dft_recovery_rounds
+from phase_agent.evidence.task_failure_facts import retryable_tasks
 from phase_agent.tools.state.task_waiting import awaiting_task_result
-
-
-def _retryable_ids(state):
-    return {
-        row.get("task_id")
-        for row in (task_failure_facts(state).get("actionable_failures") or [])
-        if row.get("task_id")
-    }
 
 
 def _fact(*, kind, identity, stage, expected, successful, failed_ids, waiting_ids, scope=None):
@@ -49,7 +41,7 @@ def partial_recovery_facts(state):
     """Return verified current-model partial batches that need a human choice."""
 
     model = state.get("active_model_version")
-    retryable = _retryable_ids(state)
+    retryable = retryable_tasks(state).keys()
     facts = []
 
     dft_groups = {}
@@ -106,37 +98,27 @@ def partial_recovery_facts(state):
             scope=scope,
         )
         if fact["partial"]:
-            fact["retryable_task_ids"] = sorted(
-                set(fact["failed_task_ids"]) & retryable
-            )
+            fact.update(choice_required=False, retryable_task_ids=[],
+                        continue_action=None, fill_action=None,
+                        instruction="已确认失败的 DFT 不参与分析；保留失败记录，不自动重试。")
             facts.append(fact)
 
     for bundle_id, batch in (state.get("relax_mc_batches") or {}).items():
         if model and batch.get("model_version") != model:
             continue
-        if batch.get("status") in {"cancelled", "superseded"} or not batch.get(
-            "import_checksum"
-        ):
+        if batch.get("status") in {"cancelled", "superseded"} or not batch.get("import_checksum"):
             continue
         members = [
-            row
-            for row in state.get("tasks") or []
-            if row.get("relax_mc_bundle_id") == bundle_id
+            row for row in state.get("tasks") or [] if row.get("relax_mc_bundle_id") == bundle_id
         ]
         summary = batch.get("result_summary") or {}
         failed_ids = list(summary.get("failed_task_ids") or [])
         failed_ids.extend(
-            row.get("task_id")
-            for row in members
-            if row.get("status") in {"failed", "timeout"}
+            row.get("task_id") for row in members if row.get("status") in {"failed", "timeout"}
         )
         failed_ids = sorted({value for value in failed_ids if value})
-        waiting_ids = [
-            row.get("task_id") for row in members if awaiting_task_result(row)
-        ]
-        successful_ids = [
-            row.get("task_id") for row in members if row.get("status") == "completed"
-        ]
+        waiting_ids = [row.get("task_id") for row in members if awaiting_task_result(row)]
+        successful_ids = [row.get("task_id") for row in members if row.get("status") == "completed"]
         expected = summary.get("task_count") or len(members)
         resolved_ids = set(successful_ids) | set(failed_ids)
         if (
@@ -156,8 +138,6 @@ def partial_recovery_facts(state):
             waiting_ids=waiting_ids,
         )
         if fact["partial"]:
-            fact["retryable_task_ids"] = sorted(
-                set(fact["failed_task_ids"]) & retryable
-            )
+            fact["retryable_task_ids"] = sorted(set(fact["failed_task_ids"]) & retryable)
             facts.append(fact)
     return facts

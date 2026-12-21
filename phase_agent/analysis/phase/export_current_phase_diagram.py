@@ -7,6 +7,11 @@ from phase_agent.analysis.phase.phase_snapshot_paths import phase_snapshot_direc
 
 
 def export_current_phase_diagram(state, *, directory=None, method="mlip"):
+    if method == "mlip":
+        from phase_agent.tools.relax_mc_batch.completion_gate import require_complete_imports
+
+        require_complete_imports(state)
+
     if method not in {"mlip", "dft", "combined"}:
         raise ValueError("相图方法只能是 mlip、dft 或 combined")
     snapshot = (state.get("phase_diagrams") or {}).get(method) or {}
@@ -48,7 +53,9 @@ def export_current_phase_diagram(state, *, directory=None, method="mlip"):
         if not snapshot.get("path"):
             raise ValueError("未配置相图输出目录")
         parent = Path(snapshot["path"]).parent
-        if parent.name == "history":
+        if parent.name == "history" and parent.parent.parent.name == "_internal":
+            directory = parent.parents[4]
+        elif parent.name == "history":
             directory = (
                 parent.parent.parent.parent
                 if parent.parent.name == "phase_diagrams"

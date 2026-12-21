@@ -1,4 +1,5 @@
 import pytest
+from tests.test_decision_team import with_specialists
 from phase_agent.runtime.chat_application import RunWorkflowChatHandler, OpenWebUIRequestError
 from phase_agent.runtime.studio_session_scope import studio_project_session
 
@@ -87,6 +88,7 @@ def test_continue_after_restart_reuses_pending_plan_without_model(tmp_path):
 
     calls = []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
         return {
@@ -105,18 +107,18 @@ def test_continue_after_restart_reuses_pending_plan_without_model(tmp_path):
     reply = restarted([{"role": "user", "content": "继续"}], conversation_id="A")
     assert "同意" in reply
     assert read_json(first.state_path, {})["pending_execution_policies"] == before
-    assert len(calls) == 1
+    assert [p.get("agent_role") for p in calls] == [None, "strategic"]
 
 
 def test_continue_cannot_reoffer_delivered_approval_without_execution_receipt(tmp_path):
     from tests.test_unified_react_dialogue import make_handler
     from phase_agent.tools.step_runner.file_protocol import read_json
     from phase_agent.graphs.approval_graph import durable_approval
-    from phase_agent.tools.policy.file_approval import proposal_hash
+    from phase_agent.policies.file_approval import proposal_hash
 
     first = make_handler(
         tmp_path,
-        lambda p: {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "核对"},
+        with_specialists(lambda p: {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "核对"}),
         {},
     )
     first([{"role": "user", "content": "建议"}], conversation_id="A")

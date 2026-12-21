@@ -36,7 +36,7 @@ def create_lifecycle_nodes(
 
         return node
 
-    from phase_agent.graphs.training_handoff_graph import build_training_handoff_graph
+    from phase_agent.graphs.recovery.training_handoff_graph import build_training_handoff_graph
 
     training_graph = build_training_handoff_graph()
 
@@ -54,13 +54,15 @@ def create_lifecycle_nodes(
             context.frame = _advance_training_workflow(context.frame, graph=training_graph)
         return {"phase": "training_checked"}
 
-    from phase_agent.graphs.batch_recovery_graph import build_batch_recovery_graph
+    from phase_agent.graphs.recovery.batch_recovery_graph import build_batch_recovery_graph
 
     batch_graph = build_batch_recovery_graph()
-    from phase_agent.graphs.execution_recovery_graph import build_execution_recovery_graph
+    from phase_agent.graphs.recovery.execution_recovery_graph import build_execution_recovery_graph
 
     recovery_graph = build_execution_recovery_graph()
-    from phase_agent.graphs.recovery_observation_graph import build_recovery_observation_graph
+    from phase_agent.graphs.recovery.recovery_observation_graph import (
+        build_recovery_observation_graph,
+    )
 
     recovery_observation = build_recovery_observation_graph(batch_graph, recovery_graph)
 
@@ -155,21 +157,40 @@ def create_lifecycle_nodes(
                 if context.stages.get("durable"):
                     from phase_agent.graphs.business_checkpoint import checkpoint_frame
 
-                    projected = checkpoint_frame(context.frame, state.get("business_frame") or {})
-                    if projected != (state.get("business_frame") or {}):
+                    prev_frame = state.get("business_frame") or {}
+                    projected = checkpoint_frame(
+                        context.frame,
+                        prev_frame,
+                        seal_lists=context.stages.get("seal_checkpoint_lists", False),
+                    )
+
+                    def same(left, right):
+                        # checkpoint_frame returns the previous object for unchanged
+                        # containers; scalars are cheap to compare by value.
+                        if left is right:
+                            return True
+                        if isinstance(left, (dict, list)) or isinstance(right, (dict, list)):
+                            return False
+                        return left == right
+
+                    if projected.keys() != prev_frame.keys() or not all(
+                        same(projected[k], prev_frame[k]) for k in projected
+                    ):
                         # Preserve the existing channel version for observation
                         # nodes that did not change durable business facts.
                         update["business_frame"] = projected
                     if context.response is not None:
-                        import json
-
                         if (
                             context.response is context.frame.get("result")
                             and "result" in projected
                         ):
                             update["completed_response"] = projected["result"]
                         else:
-                            update["completed_response"] = json.loads(json.dumps(context.response))
+                            update["completed_response"] = checkpoint_frame(
+                                {"result": context.response},
+                                {"result": projected.get("result") or prev_frame.get("result")},
+                                seal_lists=context.stages.get("seal_checkpoint_lists", False),
+                            )["result"]
                 update["current_node"] = name
                 business_status = (context.response or {}).get("status", "")
                 from phase_agent.graphs.wait_contract import wait_boundary

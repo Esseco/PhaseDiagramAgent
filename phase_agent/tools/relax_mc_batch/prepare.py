@@ -22,10 +22,32 @@ from phase_agent.science.structures.boundary_utils import load_structure
 
 
 def _runtime_source_checksums():
-    return {
+    checksums = {
         name: file_checksum(Path(__file__).with_name(name))
-        for name in ("run.py", "dependencies.py", "return_payload.py", "prepare.py")
+        for name in ("run.py", "dependencies.py", "analysis.py", "return_payload.py", "prepare.py")
     }
+    checksums["hpc_policy.py"] = file_checksum(Path(__file__).parents[1] / "slurm/hpc_policy.py")
+    return checksums
+
+
+def _copy_frozen_inputs(entries, root):
+    """Reuse identical input bytes while preserving every source-path reference."""
+    mapping, by_digest = {}, {}
+    for entry in entries:
+        source = Path(entry["path"])
+        digest = file_checksum(source)
+        if digest != entry["sha256"]:
+            raise ValueError("input_file_changed_during_packaging")
+        target = by_digest.get(digest)
+        if target is None:
+            target = Path(root) / "inputs" / f"{len(by_digest):05d}.vasp"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            if file_checksum(target) != digest:
+                raise ValueError("input_copy_checksum_mismatch")
+            by_digest[digest] = target
+        mapping[str(source)] = str(target)
+    return mapping
 
 
 def prepare_batch(*, action, context):
@@ -56,6 +78,11 @@ def prepare_batch(*, action, context):
         }
     existing = (state.get("relax_mc_batches") or {}).get(approved["bundle_id"])
     if existing:
+        from phase_agent.analysis.feedback.review_recovery import externally_finished
+
+        if approved["bundle_id"] in externally_finished(state):
+            return {"status": "rejected", "reason": "external_execution_recorded_do_not_repackage",
+                    "state": state, "submitted": False}
         if existing.get("status") in {"cancelled", "superseded"}:
             return {
                 "status": "rejected",
@@ -126,18 +153,31 @@ def prepare_batch(*, action, context):
             **existing,
             "submitted": False,
         }
-    plan = timed_call(
-        "RelaxMC：校验已批准方案",
-        diagnose,
-        action.get("target_ids") or [],
-        state,
-        manager,
-        config,
-        context["config_version"],
-        max_concurrent_jobs=(action.get("parameters") or {}).get("max_concurrent_jobs"),
-        phase_references=context.get("phase_references"),
-        category="processing",
-    )
+    try:
+        params = action.get("parameters") or {}
+        plan = timed_call(
+            "RelaxMC：校验已批准方案",
+            diagnose,
+            action.get("target_ids") or [],
+            state,
+            manager,
+            config,
+            context["config_version"],
+            max_concurrent_jobs=params.get("max_concurrent_jobs"),
+            phase_references=context.get("phase_references"),
+            accepted_refresh=params.get("accepted_refresh"),
+            bundle_post_mc_dft=params.get("bundle_post_mc_dft"),
+            max_dft_frames=params.get("max_dft_frames"),
+            max_small_det_h=int(params.get("max_small_det_h", 6)),
+            adopted_relax=context.get("adopted_relax"),
+            category="processing",
+        )
+    except ValueError as error:
+        if not str(error).startswith(
+            ("na_layer_occupancy_invalid:", "invalid_na_composition_or_template:")
+        ):
+            raise
+        return {"status": "rejected", "reason": str(error), "state": state, "submitted": False}
     if plan["checksum"] != approved["checksum"]:
         return {
             "status": "awaiting_approval",
@@ -176,6 +216,9 @@ def prepare_batch(*, action, context):
         raise FileExistsError("Unregistered bundle already exists; inspect before retry")
     tasks = relax_tasks(plan, config)
     coordinator_profile(plan["stage_profiles"])
+    from phase_agent.tools.slurm.hpc_policy import check_profiles
+
+    check_profiles(plan["stage_profiles"])
     process_event(
         "RelaxMC输入准备",
         {
@@ -184,8 +227,9 @@ def prepare_batch(*, action, context):
             "reuse_approved_plan": True,
         },
     )
+    adoption = plan.get("adopted_relax")
     reservation_started = perf_counter()
-    for task in tasks:
+    for task in ([] if adoption else tasks):
         reservation = reserve_owned_budget(
             state,
             task_key=task["task_key"],
@@ -208,19 +252,26 @@ def prepare_batch(*, action, context):
     from phase_agent.graphs.cancellation import check_cancelled
 
     check_cancelled()
+    from phase_agent.science.qbc.committee_identity import configured_committee, require_calibration
+    from phase_agent.science.qbc.remote_dft_sampling import TRAJECTORY_SAMPLING_POLICY
+
+    adaptive = (
+        (config.get("direct") or {}).get("adaptive_ft")
+        if plan["dft_sampling_policy"] == TRAJECTORY_SAMPLING_POLICY else None
+    )
+    references = plan["model_references"]
+    committee = configured_committee(
+        plan["model_version"],
+        {**config["mlip"], **references, "members": references["model_file_evidence"]},
+    )
+    if adaptive is not None:
+        require_calibration(adaptive, committee)
     preparation_progress("effects_started", {"directory": str(root)})
     root.mkdir(parents=True)
-    mapping = {}
-    for index, entry in enumerate(plan["inputs"]):
-        source = Path(entry["path"])
-        if file_checksum(source) != entry["sha256"]:
-            raise ValueError("input_file_changed_during_packaging")
-        target = root / "inputs" / f"{index:05d}.vasp"
-        target.parent.mkdir(exist_ok=True)
-        shutil.copy2(source, target)
-        mapping[str(source)] = str(target)
+    mapping = _copy_frozen_inputs(plan["inputs"], root)
     structures = {}
     branches = {}
+    frozen_branches = {row["branch_id"]: row for row in plan["branches"]}
     for bid in plan["branch_ids"]:
         branch = manager.data["branches"][bid]
         branches[bid] = {
@@ -228,6 +279,8 @@ def prepare_batch(*, action, context):
             for key in ("branch_id", "P", "H", "x", "T", "composition")
             if key in branch
         }
+        if frozen_branches[bid].get("mc_no_vacancies") is True:
+            branches[bid]["mc_no_vacancies"] = True
         branches[bid]["structure_ids"] = [
             r["structure_id"] for r in plan["structures"] if r["branch_id"] == bid
         ]
@@ -259,6 +312,29 @@ def prepare_batch(*, action, context):
         path.parent.mkdir(exist_ok=True)
         load_structure(reference).to(filename=path, fmt="poscar")
         references[name] = str(path)
+    dft_references = []
+    for index, rec in enumerate(state.get("dft_dataset_records") or []):
+        if not (
+            rec.get("status") == "completed"
+            and rec.get("checks_passed") is True
+            and rec.get("converged") is True
+            and rec.get("final_frame_valid") is True
+            and rec.get("training_ready") is True
+            and isinstance(rec.get("structure"), dict)
+        ):
+            continue
+        from pymatgen.core import Structure
+
+        ref_path = root / "references" / "dft_refs" / f"dft_{index:04d}.vasp"
+        ref_path.parent.mkdir(parents=True, exist_ok=True)
+        Structure.from_dict(rec["structure"]).to(filename=ref_path, fmt="poscar")
+        dft_references.append(
+            {
+                "task_id": rec.get("task_id"),
+                "path": str(ref_path),
+                "sha256": file_checksum(ref_path),
+            }
+        )
     system = {
         "species": deepcopy(
             (manager.data.get("system_config") or {}).get("species") or {"mobile": ["Na"]}
@@ -271,7 +347,24 @@ def prepare_batch(*, action, context):
         "branches": branches,
         "structures": structures,
     }
+    for row in plan["preselected_dft"]:
+        ref_path = root / "references" / "dft_refs" / f"preselected_{len(dft_references):04d}.vasp"
+        ref_path.parent.mkdir(parents=True, exist_ok=True)
+        ref_path.write_bytes(Path(row["structure_path"]).read_bytes())
+        if file_checksum(ref_path) != row["sha256"]:
+            raise ValueError("relax_mc_preselected_dft_geometry_mismatch:" + row["task_id"])
+        dft_references.append(
+            {
+                "task_id": row["task_id"],
+                "path": str(ref_path),
+                "sha256": row["sha256"],
+                "preselected": True,
+            }
+        )
+
     model = deepcopy(config["mlip"])
+    for key in ("relax_parameters", "mc_parameters"):
+        model[key] = {**(model.get(key) or {}), "save_relax_traj": True}
     model.update(plan["model_references"])
     if plan["model_references"]["model_paths"]:
         model["members"] = deepcopy(plan["model_references"]["model_file_evidence"])
@@ -280,8 +373,14 @@ def prepare_batch(*, action, context):
         model.update(plan["model_references"]["model_file_evidence"][0])
     for key in ("model_directory", "local_model_path", "local_model_paths"):
         model.pop(key, None)
+    from phase_agent.science.history_dft.features import fixed_sampling_spec
+
+    direct = deepcopy(config.get("direct") or {})
+    if fixed := fixed_sampling_spec(config):
+        direct["fixed_features"] = fixed
     remote_config = {
         "mlip": model,
+        "direct": direct,
         "mc_policy": plan["mc_policy"],
         "budgets": deepcopy(config["budgets"]),
         "bohb": deepcopy(config.get("bohb") or {}),
@@ -293,28 +392,59 @@ def prepare_batch(*, action, context):
     remote_tasks = deepcopy(tasks)
     for row in remote_tasks:
         row["structure_path"] = mapping[row["structure_path"]]
-    history = deepcopy(plan["history_records"])
-    for row in history:
+    phase_records = deepcopy(plan["history_records"])
+    for row in phase_records:
         if row.get("structure_path") in mapping:
             row["structure_path"] = mapping[row["structure_path"]]
         elif row.get("structure_path"):
             row.pop(
                 "structure_path"
             )  # Historical energy evidence remains; absent geometry is not fabricated.
+    history_evidence = deepcopy(plan.get("historical_phase_evidence_tasks") or [])
+    for item in history_evidence:
+        output = item["outputs"]
+        if output.get("structure_path"):
+            if output["structure_path"] not in mapping:
+                raise ValueError("historical_phase_evidence_geometry_missing")
+            output["structure_path"] = mapping[output["structure_path"]]
     runtime = root / "runtime"
     source = Path(__file__).resolve().parents[2]
-    timed_call(
+    from phase_agent.tools.relax_mc_batch.runtime_inventory import copy_runtime
+
+    runtime_payloads = timed_call(
         "RelaxMC：复制运行代码",
-        shutil.copytree,
+        copy_runtime,
         source,
         runtime / "phase_agent",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        remote_config["supercomputer"]["worker"],
         category="processing",
     )
     from phase_agent.tools.remote.manual_upload_runner import _bundle_mc_backend
 
     _bundle_mc_backend(runtime)
+    history = config.get("history_dft") or {}
+    joint = None
+    from phase_agent.science.qbc.remote_dft_sampling import INITIAL_DIRECT_POLICY
+
+    if (history.get("enabled") and history.get("joint_first_round")
+            and plan["dft_sampling_policy"] == INITIAL_DIRECT_POLICY):
+        from phase_agent.science.history_dft.archive import load_archive
+        from phase_agent.science.history_dft.pool import build_pool
+        from phase_agent.science.training.joint_sampling import history_inputs
+
+        scope = dict(system_id=history["system_id"], protocol_id=history["protocol_id"])
+        archive = load_archive(history["manifest"], **scope)
+        pool = build_pool(archive["records"], seed=history.get("seed", 2026), **scope)
+        if archive.get("pool_fingerprint", pool["fingerprint"]) != pool["fingerprint"]:
+            raise ValueError("History pool fingerprint changed")
+        if dft_references or not direct.get("fixed_features"):
+            raise ValueError("Joint initial sampling needs fixed features and no earlier project DFT")
+        joint = history_inputs(pool)
+    elif (direct.get("joint_first_round") and not history.get("enabled")
+          and plan["dft_sampling_policy"] == INITIAL_DIRECT_POLICY):
+        joint = {"excluded": []}
     manifest = {
+        **({"joint_sampling": joint} if joint else {}),
         "schema_version": 1,
         "runtime_source_checksums": _runtime_source_checksums(),
         "bundle_id": plan["bundle_id"],
@@ -324,14 +454,47 @@ def prepare_batch(*, action, context):
         "config": remote_config,
         "manager": data,
         "phase_references": references,
+        "dft_references": dft_references,
+        "dft_sampling_policy": plan["dft_sampling_policy"],
+        "dft_sample_target": plan["dft_sample_target"],
         "bootstrap_first_mc": plan["bootstrap_first_mc"],
         "require_hull_before_first_mc": True,
+        "prepare_dft_on_remote": bool(plan.get("prepare_dft_on_remote", False)),
+        **(
+            {"bundled_dft_policy": deepcopy(plan["bundled_dft_policy"])}
+            if plan.get("bundled_dft_policy")
+            else {}
+        ),
         "stage_profiles": plan["stage_profiles"],
         "workload": plan["workload"],
         "seed": plan["seed"],
         "initial_state": {
             "tasks": remote_tasks,
-            "phase_records": history,
+            "phase_records": phase_records,
+            "historical_phase_evidence_tasks": history_evidence,
+            "historical_unidentified_required_ids": deepcopy(
+                plan.get("historical_unidentified_required_ids") or []
+            ),
+            **(
+                {
+                    "mlip_energy_policy": plan["history_energy_policy"],
+                    "upload_layout": {"model_rounds": deepcopy(plan["history_model_rounds"])},
+                }
+                if plan.get("history_energy_policy") == "latest_valid_per_structure_v1"
+                else {}
+            ),
+            **(
+                {
+                    "mlip_energy_policy": "latest_valid_per_structure_v1",
+                    "upload_layout": {"model_rounds": deepcopy(plan["history_model_rounds"])},
+                    "model_refresh": {
+                        "hull_source_policy": "current_model_only_v1",
+                        "new_model_version": plan["model_version"],
+                    },
+                }
+                if plan.get("history_energy_policy") == "current_model_only_v1"
+                else {}
+            ),
             "active_model_version": plan["model_version"],
             "confirmed_config_version": plan["config_version"],
             "budget_reservations": deepcopy(state["budget_reservations"]),
@@ -349,8 +512,19 @@ def prepare_batch(*, action, context):
         'export PYTHONPATH="$PWD/runtime/mc_backend:$PWD/runtime:${PYTHONPATH:-}"\n'
         'python3 run_batch.py run --root "$PWD" --submit'
     )
+    from phase_agent.tools.remote.slurm_walltime import estimate_slurm_walltime
+
+    coordinator_time = estimate_slurm_walltime(
+        "relax_mc_coordinator",
+        count=max(1, len(plan.get("relax_batches") or []) + len(plan.get("mc_batches") or [])),
+    )["slurm_time"]
     (root / "submit_all.sh").write_text(
-        script(coordinator_profile(plan["stage_profiles"]), command, name=plan["bundle_id"]),
+        script(
+            coordinator_profile(plan["stage_profiles"]),
+            command,
+            name=plan["bundle_id"],
+            walltime=coordinator_time,
+        ),
         encoding="utf-8",
         newline="\n",
     )
@@ -359,7 +533,7 @@ def prepare_batch(*, action, context):
         "Short CPU entry submits grouped GPU Relax jobs and an afterany analysis job, then exits. Analysis verifies the whole phase before submitting parallel MC jobs and the next dependency analysis. No resident coordinator.\n"
         f"Workload upper GPU compute jobs:{sum(plan['workload']['gpu_jobs_upper_by_wave'])}; up to five short CPU entry/analysis jobs.\n"
         "No model weights are copied: model references must exist on HPC and are checked before child submission.\n"
-        "The mace environment needs numpy/scipy/pymatgen/ase/torch/MACE; scientific code and Process_AL_MC are shipped.\n"
+        "The mace environment needs numpy/scipy/pymatgen/ase/torch/MACE and Joey mat-core. Joey mlip-kit is bundled.\n"
         "Resume with the same uploaded directory; do not delete its workflow_state.json or rerun a batch already active.\n"
     )
     (root / "README.md").write_text(guide, encoding="utf-8")
@@ -370,6 +544,7 @@ def prepare_batch(*, action, context):
         input_files(root),
         root / "inputs.zip",
         kind="inputs",
+        payloads=runtime_payloads,
         category="processing",
     )
     import zipfile
@@ -395,6 +570,11 @@ def prepare_batch(*, action, context):
     record = {
         "bundle_id": plan["bundle_id"],
         "plan_checksum": plan["checksum"],
+        "dft_sampling_policy": plan["dft_sampling_policy"],
+        "dft_sample_target": plan["dft_sample_target"],
+        "adaptive_ft": deepcopy(adaptive),
+        **({"force_qbc_committee": committee} if committee is not None else {}),
+        "preselected_dft_sha256": sorted({row["sha256"] for row in plan["preselected_dft"]}),
         "config_version": plan["config_version"],
         "model_version": plan["model_version"],
         "branch_ids": plan["branch_ids"],
@@ -409,12 +589,17 @@ def prepare_batch(*, action, context):
         "workload": plan["workload"],
         "verification": verification,
     }
-    for row in tasks:
-        row.update(slurm_batch_id=plan["bundle_id"], relax_mc_bundle_id=plan["bundle_id"])
-    state.setdefault("tasks", []).extend(tasks)
-    state.setdefault("pending_tasks", []).extend(deepcopy(tasks))
-    state.setdefault("relax_mc_batches", {})[plan["bundle_id"]] = record
-    write_submission_index(config["upload_batches_directory"], state)
+    if not validation_error or not adoption:
+        for row in tasks:
+            row.update(slurm_batch_id=plan["bundle_id"], relax_mc_bundle_id=plan["bundle_id"])
+        if adoption:
+            _replace_local_delivery(state, tasks, adoption, record)
+        else:
+            state.setdefault("tasks", []).extend(tasks)
+            state.setdefault("pending_tasks", []).extend(deepcopy(tasks))
+        state.setdefault("relax_mc_batches", {})[plan["bundle_id"]] = record
+        if not adoption:
+            write_submission_index(config["upload_batches_directory"], state)
     if validation_error:
         return {
             "status": "not_configured",
@@ -438,3 +623,16 @@ def prepare_batch(*, action, context):
         },
     )
     return {"status": "prepared", "state": state, **record, "submitted": False}
+
+
+def _replace_local_delivery(state, tasks, adoption, record):
+    replacements = {task["task_id"]: task for task in tasks}
+    for field in ("tasks", "pending_tasks"):
+        state[field] = [deepcopy(replacements.get(row["task_id"], row))
+                        if row["task_id"] in replacements else row
+                        for row in state.get(field, [])]
+    for batch in state.get("slurm_batches") or []:
+        if batch["batch_id"] in adoption["batch_ids"]:
+            batch["status"] = "superseded_inputs"
+            batch["superseded_by_relax_mc"] = record["bundle_id"]
+    record["adopted_relax"] = deepcopy(adoption)

@@ -39,6 +39,10 @@ def _update_mlip(*, action, context):
     state = context.get("event_state") or {}
     parameters = action.get("parameters") or {}
     trigger = {**parameters, "action": parameters.get("action", "RETRAIN_MLIP")}
+    if trigger["action"] == "ACTIVATE_CANDIDATE_MODEL" and context.get(
+        "activation_approval_comment"
+    ):
+        trigger.setdefault("user_approval_reason", context["activation_approval_comment"])
     input_only = (
         parameters.get("prepare_inputs_only") is True and trigger["action"] == "RETRAIN_MLIP"
     )
@@ -49,16 +53,26 @@ def _update_mlip(*, action, context):
                 "reason": "微调未启用；请先修订并确认配置。",
                 "state": state,
             }
-        from phase_agent.analysis.state.post_dft_assessment import post_dft_assessment
+        from phase_agent.evidence.post_dft_assessment import post_dft_assessment
 
         assessment = post_dft_assessment(state, config)
-        if assessment and assessment["status"] != "evaluated":
+        active_version = state.get("active_model_version")
+        has_evaluated_comparisons = any(
+            isinstance(c, dict)
+            and c.get("status") == "completed"
+            and (
+                not active_version
+                or (c.get("round_scope") or {}).get("model_version") in {None, active_version}
+            )
+            for c in state.get("dft_mlip_comparisons") or []
+        )
+        if assessment and assessment["status"] != "evaluated" and not has_evaluated_comparisons:
             return {
                 "status": "not_configured",
                 "reason": "本轮原模型误差评估尚未完成；先补齐模型与评估。",
                 "state": state,
             }
-        from phase_agent.tools.policy.workflow_policy import settings, new_dft_ids, active_tasks
+        from phase_agent.policies.workflow_policy import settings, new_dft_ids
 
         minimum = settings(config)["finetune_min_new_dft"]
         from copy import deepcopy
@@ -68,27 +82,40 @@ def _update_mlip(*, action, context):
             "minimum_new_dft_records"
         ] = minimum
         valid = new_dft_ids(state, config)
-        if active_tasks(state):
+        from phase_agent.tools.workflows.manual_training_coexistence import blocking_tasks
+
+        if blocking_tasks(state, action):
             return {
                 "status": "not_configured",
                 "state": state,
                 "reason": "fine_tune_waits_for_inflight_tasks",
             }
-        if len(valid) < minimum:
+        history_batch = parameters.get("history_dft_batch")
+        history_enabled = (config.get("history_dft") or {}).get("enabled") is True
+        if len(valid) < minimum and history_batch is None and not history_enabled:
             return {
                 "status": "insufficient_new_data",
                 "reason": f"新增合格数据 {len(valid)}/{minimum}；未训练。",
                 "state": state,
             }
     handler = context.get("model_update_handler")
-    if input_only or (
-        trigger["action"] == "RETRAIN_MLIP"
-        and not callable(handler)
-        and not callable(context.get("mlip_trainer"))
+    if trigger["action"] == "RETRAIN_MLIP" and (
+        input_only
+        or history_batch is not None
+        or history_enabled
+        or (not callable(handler) and not callable(context.get("mlip_trainer")))
     ):
         from phase_agent.tools.workflows.prepare_remote_finetune import prepare_remote_finetune
 
-        return prepare_remote_finetune(state, config)
+        return prepare_remote_finetune(
+            state,
+            config,
+            training_action=action,
+            transition_policy=parameters.get("post_training_transition"),
+            transition_approval_reason=(
+                parameters.get("post_training_transition_reason") or action.get("reason")
+            ),
+        )
     if not callable(handler):
         from phase_agent.tools.workflows.create_model_update_handler import (
             create_model_update_handler,
@@ -113,14 +140,9 @@ def _check_convergence(*, action, context):
             "reason": "partial_model_refresh_not_global_convergence_evidence",
         }
     rules = (context.get("effective_config") or {}).get("convergence") or {}
-    rules = {
-        **rules,
-        "stable_feedback_cycles": rules.get("stable_feedback_cycles", 1),
-        "minimum_ground_state_dft_fraction": 0.6,
-        "final_energy_mae_tolerance": 0.005,
-        "final_force_rmse_tolerance": 0.05,
-    }
-    result = check_global_convergence(state, rules=_normalize_rules(rules))
+    from phase_agent.analysis.convergence.check_global_convergence import feedback_rules
+
+    result = check_global_convergence(state, rules=feedback_rules(rules))
     if result.get("status") == "finished":
         from phase_agent.persistence.memory.maybe_draft_converged_skill import (
             maybe_draft_converged_skill,
@@ -137,22 +159,111 @@ def _pause_search(*, action, context):
 
 
 def _restart_failed_task(*, action, context):
-    target = (action.get("target_ids") or [None])[0]
+    from copy import deepcopy
+    from phase_agent.evidence.task_failure_facts import retryable_tasks
+
+    targets = action.get("target_ids") or [None]
     config = context.get("effective_config") or {}
-    return restart_failed_task(
-        context.get("event_state") or {},
-        target,
-        budget_limits=config.get("budgets") or {},
-        config_version=context.get("config_version"),
-        max_retries=int((action.get("parameters") or {}).get("max_retries", 1)),
+    parameters = action.get("parameters") or {}
+    profile = parameters.get("repair_profile")
+    if profile not in {
+        None,
+        "vasp_symmetry_single_gpu",
+        "mixing_parameters",
+        "dft_scf_diagnostic",
+        "dft_recalculation",
+        "mc_threshold_recovery",
+    }:
+        raise ValueError("unknown_retry_repair_profile")
+    from phase_agent.tools.workflows.dft_failure_retry import (
+        apply_retry_settings,
+        mixing_retry_settings,
+        scf_diagnostic_retry_settings,
+        symmetry_retry_settings,
     )
 
+    original_state = context.get("event_state") or {}
+    if profile == "dft_recalculation":
+        from phase_agent.agents.simulation.dft_recalculation import validate_action
 
-def _normalize_rules(rules):
-    aliases = {
-        "hull_tolerance": "hull_change_tolerance",
-        "stable_rounds": "stable_iterations",
-        "coverage_threshold": "minimum_coverage_fraction",
-        "dft_correction_tolerance": "final_frame_error_tolerance",
+        validate_action(action, original_state)
+    if profile == "dft_scf_diagnostic":
+        strategies = parameters.get("strategies")
+        if (
+            not isinstance(strategies, dict)
+            or set(strategies) != set(targets)
+            or any(x not in {"nelm_200", "nelm_200_slow_mixing"} for x in strategies.values())
+            or len(targets) != len(set(targets))
+            or not targets
+        ):
+            raise ValueError("invalid_scf_diagnostic_scope")
+        taskmap = {t.get("task_id"): t for t in original_state.get("tasks") or []}
+        if any(
+            t not in taskmap
+            or taskmap[t].get("stage") != "dft_single_point"
+            or taskmap[t].get("status") not in {"failed", "timeout"}
+            for t in targets
+        ):
+            raise ValueError("invalid_scf_diagnostic_target")
+    limits = config.get("budgets") or {}
+    if profile == "mc_threshold_recovery":
+        from phase_agent.tools.budget.check_budget import budget_is_hard
+        from phase_agent.tools.state.mc_threshold_retry import validate_mc_threshold_retry
+
+        if parameters.get("prepare_inputs_after_approval"):
+            raise ValueError("mc_retry_input_preparation_requires_separate_action")
+        validate_mc_threshold_retry(original_state, targets)
+        if not budget_is_hard(limits):
+            limits = deepcopy(limits)
+            (limits.get("stage_limits", {}).get("deep_search") or {}).pop("max_tasks", None)
+    state = deepcopy(original_state)
+    eligible = retryable_tasks(state)
+    prepared = []
+    task_by_id = {t.get("task_id"): t for t in state.get("tasks") or []}
+    for target in targets:
+        original = task_by_id[target]
+        strategy = parameters["strategies"][target] if profile == "dft_recalculation" else None
+        remediation = (
+            scf_diagnostic_retry_settings(original, strategy)
+            if strategy in {"nelm_200", "nelm_200_slow_mixing"}
+            else mixing_retry_settings(original)
+            if strategy == "mixing_parameters"
+            else symmetry_retry_settings(original)
+            if strategy == "vasp_symmetry_single_gpu"
+            else scf_diagnostic_retry_settings(original, parameters["strategies"][target])
+            if profile == "dft_scf_diagnostic"
+            else mixing_retry_settings(original)
+            if profile == "mixing_parameters"
+            else symmetry_retry_settings(original)
+            if profile == "vasp_symmetry_single_gpu"
+            else None
+        )
+        result = restart_failed_task(
+            state,
+            target,
+            budget_limits=limits,
+            config_version=context.get("config_version"),
+            max_retries=int(parameters.get("max_retries", 1)),
+            _batch=eligible,
+        )
+        if result.get("status") != "prepared":
+            return {**result, "state": original_state}
+        state = result["state"]
+        if remediation is not None:
+            apply_retry_settings(result["task"], *remediation, profile=profile)
+        if profile == "dft_recalculation":
+            result["task"]["retry_strategy"] = strategy
+        prepared.append(result["task"])
+    result = {"status": "prepared", "state": state, "tasks": prepared}
+    if not parameters.get("prepare_inputs_after_approval"):
+        return result
+    from phase_agent.tools.local.prepare_dft_upload_batches import prepare_dft_upload_batches
+
+    return {
+        **prepare_dft_upload_batches(
+            action={"target_ids": [t["task_id"] for t in prepared]},
+            context={**context, "event_state": state},
+        ),
+        "retry_task_ids": [t["task_id"] for t in prepared],
+        "retry_of": list(targets),
     }
-    return {aliases.get(key, key): value for key, value in rules.items() if value is not None}

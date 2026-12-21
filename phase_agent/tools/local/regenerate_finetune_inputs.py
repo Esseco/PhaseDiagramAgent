@@ -61,6 +61,11 @@ def _files(directory):
         root_names = {
             "GPU.sh",
             "run_training.sh",
+            "run_training_task.py",
+            "prepare_pt.sh",
+            "prepare_pt_replay.py",
+            "train_multihead.py",
+            "collect_results.sh",
             "collect_training_results.py",
             "transfer_bundle.py",
             "_gpu_accounting.py",
@@ -75,7 +80,14 @@ def _files(directory):
                 or re.fullmatch(r"com_\d+|main_cv_\d+", relative.parts[0])
             )
             and path.name
-            in {"train.xyz", "valid.xyz", "test.xyz", "mace_train.yaml", "train_bootstrap.xyz"}
+            in {
+                "train.xyz",
+                "valid.xyz",
+                "test.xyz",
+                "mace_train.yaml",
+                "train_bootstrap.xyz",
+                "parents.xyz",
+            }
         )
         if not valid:
             raise ValueError(f"目录含结果、日志或未知文件：{relative}；不能自动替换")
@@ -123,10 +135,18 @@ def regenerate_finetune_inputs(state, config, approved):
         directory.rename(backup)
         moved = True
     try:
+        previous_job = current["remote_finetune_jobs"][approved["job_key"]]
+        previous_transition = deepcopy(previous_job.get("post_training_transition"))
         current["remote_finetune_jobs"][approved["job_key"]]["status"] = "abandoned"
         from phase_agent.tools.workflows.prepare_remote_finetune import prepare_remote_finetune
 
-        result = prepare_remote_finetune(current, config, replacement_directory=directory)
+        result = prepare_remote_finetune(
+            current,
+            config,
+            replacement_directory=directory,
+            transition_policy=(previous_transition or {}).get("mode"),
+            transition_approval_reason=(previous_transition or {}).get("approval_reason"),
+        )
         if result["status"] != "awaiting_remote_training":
             raise ValueError(result.get("reason", "微调输入未准备好"))
     except Exception:

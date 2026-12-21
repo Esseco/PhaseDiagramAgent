@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from phase_agent.module_references import import_saved_module
+from phase_agent.compatibility.module_references import import_saved_module
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ from pathlib import Path
 from phase_agent.configuration.defaults.default_slurm_cluster_config import (
     default_slurm_cluster_config,
 )
-from phase_agent.decisions.agent.create_deepseek_client import create_deepseek_client
+from phase_agent.models.create_deepseek_client import create_deepseek_client
 from phase_agent.tools.slurm.slurm_batch_runner import SlurmBatchRunner
 from phase_agent.tools.step_runner import (
     advise_next_actions,
@@ -82,7 +82,7 @@ def main(argv=None):
             state_path,
             scheduler=_scheduler(config),
             node_role=args.node_role,
-            limit=args.limit,
+            limit=args.limit, confirm_dft=args.confirm_dft,
         )
     else:
         result = read_runner_status(state_path, node_role=args.node_role)
@@ -112,6 +112,7 @@ def _parser():
     prepare.add_argument("--config-version", required=True)
     submit = sub.add_parser("submit")
     submit.add_argument("--limit", type=int)
+    submit.add_argument("--confirm-dft", help="本批 DFT 经用户明确确认后使用的一次性确认码")
     sub.add_parser("status")
     return parser
 

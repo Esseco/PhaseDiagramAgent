@@ -23,9 +23,48 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
     ]
 
     if tasks:
+        from phase_agent.evidence.dft_extrapolation import candidate_extrapolation
+        from phase_agent.evidence.unknown_gs_dft import is_authorized_unknown_gs_tasks
+
+        authorized_unknown = is_authorized_unknown_gs_tasks(
+            state,
+            tasks,
+            approval_record_id=context.get("approval_record_id"),
+            approved_action=context.get("_approved_unknown_gs_selection"),
+        )
+        for task in tasks:
+            if task.get("mp_reference_id") and task.get("parent_decision_id"):
+                continue
+            evidence = candidate_extrapolation(
+                {
+                    "structure_path": task.get("structure_path"),
+                    "structure_sha256": task.get("input_structure_sha256"),
+                    "model_version": state.get("active_model_version")
+                    if authorized_unknown
+                    else (task.get("extrapolation_model_version") or task.get("model_version")),
+                },
+                state,
+            )
+            if (
+                evidence["status"] != "normal"
+                and not (task.get("retry_of") and evidence["status"] == "unknown")
+                and not (
+                    authorized_unknown
+                    and evidence["status"] == "unknown"
+                    and task.get("stage") == "dft_single_point"
+                )
+            ):
+                return {
+                    "status": "rejected",
+                    "reason": "dft_extrapolation_" + evidence["status"],
+                    "detail": evidence["reason"],
+                    "task_id": task.get("task_id"),
+                    "state": state,
+                }
         from phase_agent.configuration.schema.python_environments import python_environment
 
-        python_environment(config, "remote", mlip=True)
+        if any(not task.get("mp_reference_id") for task in tasks):
+            python_environment(config, "remote", mlip=True)
 
     from phase_agent.persistence.shared_dft import reusable_results
     from phase_agent.tools.state.reconcile_task_results import reconcile_task_results
@@ -54,27 +93,49 @@ def prepare_dft_upload_batches(*, action, context, _owned=False):
         import re
         from phase_agent.tools.workflows.comparison_model_registry import original_round_model
 
-        model, digest, _ = original_round_model(state, config, task.get("model_version"))
         from phase_agent.configuration.schema.python_environments import remote_comparison_model
 
-        model = remote_comparison_model(model, config)
-        if digest:
-            model["model_sha256"] = digest
+        model = None
+        if not task.get("mp_reference_id"):
+            model, digest, _ = original_round_model(state, config, task.get("model_version"))
+            model = remote_comparison_model(model, config)
+            if digest:
+                model["model_sha256"] = digest
         started, succeeded = perf_counter(), False
         try:
             result = prepare_pycode_relax(task, manager=context["manager"], comparison_model=model)
             succeeded = True
         finally:
             generation_samples.append((perf_counter() - started, succeeded))
+        from phase_agent.tools.remote.slurm_walltime import (
+            apply_slurm_time,
+            estimate_slurm_walltime,
+        )
+
+        dft_stage = "dft_relax" if task.get("stage") == "dft_relax" else "dft_single_point"
+        dft_walltime = estimate_slurm_walltime(
+            dft_stage,
+            count=1 if task.get("retry_of") else 2,
+            atom_count=task.get("atom_count") or (task.get("outputs") or {}).get("atom_count"),
+        )["slurm_time"]
         if task.get("reviewed_submit_script"):
             script = re.sub(
                 r"(?m)^#SBATCH --job-name=.*$",
                 "#SBATCH --job-name=DFT-" + task["task_id"],
                 task["reviewed_submit_script"],
             )
+            script = apply_slurm_time(script, dft_walltime, overwrite=False)
             Path(task["work_directory"]).joinpath("submit_gpu.sh").write_text(
                 script, encoding="utf-8", newline="\n"
             )
+        else:
+            for script_name in ("submit_gpu.sh", "GPU.sh"):
+                script_file = Path(task["work_directory"]) / script_name
+                if script_file.is_file():
+                    raw_text = script_file.read_text(encoding="utf-8")
+                    updated_text = apply_slurm_time(raw_text, dft_walltime, overwrite=False)
+                    if updated_text != raw_text:
+                        script_file.write_text(updated_text, encoding="utf-8", newline="\n")
         return result
 
     ids = {row["task_id"] for row in tasks}

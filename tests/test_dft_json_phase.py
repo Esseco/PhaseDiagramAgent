@@ -65,7 +65,7 @@ def test_json_phase_record_refresh_without_task_or_file():
 
 def test_na_layer_check_accepts_json():
     result = json_result()
-    with patch("Process_Vasp.structure.check_layer_equal", return_value=True) as check:
+    with patch("mat_core.vasp.structures.check_layer_equal", return_value=True) as check:
         actual = check_na_layer_uniformity(None, {"Na": 1}, structure_data=result["outputs"]["structure"])
     assert actual["status"] == "checked"
     assert isinstance(check.call_args.args[0], Structure)

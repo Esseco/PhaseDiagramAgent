@@ -109,7 +109,7 @@ def test_comparison_transforms_crosses_and_publishes_reference_metadata(tmp_path
 
 
 def test_normal_plot_adapter_also_rebases_and_keeps_saved_snapshot(tmp_path, monkeypatch):
-    import Process_Phasediagram
+    from mat_core.struct import phasediagram
 
     state = diagram()
     for row in state["phase_diagrams"]["mlip"]["entries"]:
@@ -117,13 +117,13 @@ def test_normal_plot_adapter_also_rebases_and_keeps_saved_snapshot(tmp_path, mon
         row["eform_per_O2"] += 0.14 * (1 - x)
     before = deepcopy(state)
     received = []
-    original = Process_Phasediagram.plot_phase_diagram
+    original = phasediagram.plot_phase_diagram
 
     def record(x, energy, phases, stable, **kwargs):
         received.append(energy)
         return original(x, energy, phases, stable, **kwargs)
 
-    monkeypatch.setattr(Process_Phasediagram, "plot_phase_diagram", record)
+    monkeypatch.setattr(phasediagram, "plot_phase_diagram", record)
     reply = phase_diagram_reply(state, operation="plot", directory=tmp_path)
     assert received[0] == pytest.approx([0, -200, 0])
     assert "端点归一化" in reply and state == before
@@ -138,9 +138,12 @@ def test_old_plot_receipt_is_republished_without_changing_review_ids(tmp_path, m
 
     def plot(*args, **kwargs):
         calls.append(1)
+        hd = tmp_path / "hd.png"
+        hd.write_bytes(b"hd-fixture")
+        kwargs["artifacts"].update(main=[str(image)], hd=[str(hd)])
         return f"PNG：`{image}`"
 
-    monkeypatch.setattr(chat, "phase_diagram_reply", plot)
+    monkeypatch.setattr(chat, "_plot", plot)
     state = registered(tmp_path)
     first = publish_relax_mc_analysis(state, "b1")
     receipt = json.loads(open(first["receipt_path"], encoding="utf-8").read())
@@ -153,3 +156,49 @@ def test_old_plot_receipt_is_republished_without_changing_review_ids(tmp_path, m
         json.loads(open(first["review_report_path"], encoding="utf-8").read())["structures"]
         == diagnose_phase_diagram(state)["structures"]
     )
+
+
+def test_hd_output_is_one_panel_with_complete_legend(tmp_path, monkeypatch):
+    from mat_core.struct import phasediagram
+
+    state = masked_endpoint()
+    report = diagnose_phase_diagram(state)
+    captured = []
+    original = phasediagram.plot_phase_diagram
+
+    def capture(*args, **kwargs):
+        fig, ax = original(*args, **kwargs)
+        captured.append((fig, ax))
+        return fig, ax
+
+    monkeypatch.setattr(phasediagram, "plot_phase_diagram", capture)
+    result = publish_quality_comparison(state, report, directory=tmp_path)
+    assert result["status"] == "completed"
+    assert len(captured) == 1 and len(captured[0][0].axes) == 1
+    labels = [text.get_text() for text in captured[0][1].get_legend().get_texts()]
+    assert any(label.startswith("O3") for label in labels)
+    assert "Global hull" in labels and "Phase hulls" in labels
+    assert any(label.startswith("Tier 1:") for label in labels)
+
+
+def test_main_plot_includes_high_energy_non_hull_entry(tmp_path, monkeypatch):
+    from mat_core.struct import phasediagram
+
+    state = diagram()
+    entries = state["phase_diagrams"]["mlip"]["entries"]
+    unstable = deepcopy(entries[1])
+    unstable.update(record_id="high-energy", structure_id="high-energy",
+                    eform_per_O2=0.5, is_stable=False)
+    entries.append(unstable)
+    received = []
+    original = phasediagram.plot_phase_diagram
+
+    def capture(x, energy, phases, stable, **kwargs):
+        received.append((list(x), list(energy), list(stable)))
+        return original(x, energy, phases, stable, **kwargs)
+
+    monkeypatch.setattr(phasediagram, "plot_phase_diagram", capture)
+    phase_diagram_reply(state, operation="plot", directory=tmp_path)
+    assert len(received[0][0]) == len(entries) == 4
+    assert received[0][2][-1] is False
+    assert received[0][1][-1] == pytest.approx(500)

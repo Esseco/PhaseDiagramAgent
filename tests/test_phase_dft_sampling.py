@@ -86,7 +86,7 @@ def test_reference_has_no_weights_quotas_or_D_cutoff():
 
 
 def test_current_read_context_refreshes_evidence_without_changing_saved_candidates():
-    from phase_agent.analysis.state.build_decision_context import build_decision_context
+    from phase_agent.evidence.build_decision_context import build_decision_context
     s = sample()
     s["qbc_candidates"] = [dict(candidate_id="c", structure_sha256="g1", model_version="m1")]
     before = deepcopy(s)
@@ -108,8 +108,8 @@ def test_saved_selection_details_preserve_fixed_D_and_conditional_H():
 
 
 def test_semantic_proposal_receives_reference_without_new_model_call(monkeypatch):
-    import phase_agent.decisions.agent.propose_tool_action as module
-    from phase_agent.analysis.state.build_decision_context import build_decision_context
+    import phase_agent.agents.strategic.propose_tool_action as module
+    from phase_agent.evidence.build_decision_context import build_decision_context
     # Intercept the existing validated client boundary, not the scientific executor.
     captured = []
     def validated(client, payload):
@@ -140,26 +140,27 @@ def test_missing_structure_file_is_explicitly_unknown(tmp_path):
 
 
 def test_review_plot_preserves_points_and_makes_sparse_phases_visible(tmp_path, monkeypatch):
-    import Process_Phasediagram
+    from mat_core.struct import phasediagram
     from matplotlib.figure import Figure
     from phase_agent.analysis.phase.phase_quality_comparison import publish_quality_comparison
     state = masked_endpoint()
     report = diagnose_phase_diagram(state)
     before = deepcopy(state)
     received, legends = [], []
-    original_plot = Process_Phasediagram.plot_phase_diagram
+    original_plot = phasediagram.plot_phase_diagram
     original_save = Figure.savefig
     def plot(*args, **kwargs):
         received.append(kwargs)
         return original_plot(*args, **kwargs)
     def save(figure, *args, **kwargs):
         legends.extend(t.get_text() for legend in figure.legends for t in legend.get_texts())
+        legends.extend(t.get_text() for ax in figure.axes if ax.get_legend() for t in ax.get_legend().get_texts())
         return original_save(figure, *args, **kwargs)
-    monkeypatch.setattr(Process_Phasediagram, "plot_phase_diagram", plot)
+    monkeypatch.setattr(phasediagram, "plot_phase_diagram", plot)
     monkeypatch.setattr(Figure, "savefig", save)
     result = publish_quality_comparison(state, report, directory=tmp_path)
     assert result["status"] == "completed" and state == before
-    assert len(received) == 2 and all(r["unstable_alpha"] >= .6 for r in received)
+    assert len(received) == 1 and received[0]["unstable_alpha"] >= .6
     assert any("(n=" in text for text in legends)
     assert len(result["plot_paths"]) == 1 and result["plot_paths"][0].endswith(".png")
 
@@ -167,7 +168,7 @@ def test_review_plot_preserves_points_and_makes_sparse_phases_visible(tmp_path, 
 
 def test_reference_patterns_use_existing_purposes_and_preserve_scientific_authority():
     from typing import get_args
-    from phase_agent.decisions.agent.scientific_decisions import SelectionPurpose
+    from phase_agent.agents.strategic.scientific_decisions import SelectionPurpose
 
     rules = dft_sampling_reference()
     allowed = set(get_args(SelectionPurpose.model_fields["purpose"].annotation))

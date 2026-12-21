@@ -37,8 +37,8 @@ def write_relax_upload_plan(state, upload_root):
             "Each task directory contains initial.vasp, "
             "task.json. Each batch root contains one run_mlip_batch.py. Submit GPU.sh once from the batch root; "
             "it runs the compatible Relax tasks and collects all results in the stage-level results/. "
-            "The remote mace environment must import Process_PhaseDiagram and "
-            "Process_AL_MC; the MACE model path in task.json must exist remotely."
+            "The remote MACE environment needs phase_agent, Joey mat-core, and mlip-kit. "
+            "The MACE model path in task.json must exist remotely."
         ),
         "branch_count": len(grouped),
         "task_count": sum(len(row["task_ids"]) for row in grouped.values()),

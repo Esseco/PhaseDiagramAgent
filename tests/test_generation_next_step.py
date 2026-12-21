@@ -1,8 +1,9 @@
 from types import SimpleNamespace
+from tests.test_decision_team import with_specialists
 from unittest.mock import patch
 from phase_agent.tools.state.restore_generation_gate import restore_generation_gate
-from phase_agent.decisions.agent.choose_debug_next_action import choose_debug_next_action
-from phase_agent.decisions.agent.propose_tool_action import propose_agent_tool_action
+from phase_agent.agents.strategic.choose_debug_next_action import choose_debug_next_action
+from phase_agent.agents.strategic.propose_tool_action import propose_agent_tool_action
 from phase_agent.configuration.defaults.default_budget_rules import default_budget_rules
 
 
@@ -35,7 +36,9 @@ def test_missing_evidence_does_not_declare_dedup_completed():
 
 def test_registered_nested_action_is_supported():
     result = propose_agent_tool_action({}, allowed_tools=["prepare_local_batch_files"],
-        agent_client=lambda _: {"action": {"tool": "prepare_local_batch_files", "parameters": {}},
-                                "_llm_usage": {"calls": 1}})
+        agent_client=with_specialists(lambda _: {
+            "action": {"tool": "prepare_local_batch_files", "parameters": {}},
+            "_llm_usage": {"calls": 1},
+        }))
     assert result["tool"] == "prepare_local_batch_files"
-    assert result["_llm_usage"]["calls"] == 1
+    assert result["_llm_usage"]["calls"] == 4  # routing, two opinions and one decision

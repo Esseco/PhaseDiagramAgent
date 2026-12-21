@@ -24,12 +24,12 @@ from phase_agent.tools.remote.transfer_bundle import import_bundle
 from phase_agent.tools.remote.batch_runner import RemoteBatchRunner
 from phase_agent.tools.state.reconcile_task_results import reconcile_task_results
 from phase_agent.analysis.feedback.dft_result_products import record_dft_products
-from phase_agent.analysis.state.post_dft_assessment import post_dft_assessment
+from phase_agent.evidence.post_dft_assessment import post_dft_assessment
 from phase_agent.tools.workflows.create_dft_comparison_evaluator import (
     create_dft_comparison_evaluator,
 )
 from phase_agent.tools.workflows.create_workflow_handlers import _update_mlip
-from Process_Vasp.workflows import atomate_runner
+from mat_core.vasp.workflows import atomate_runner
 
 
 @pytest.fixture
@@ -67,7 +67,7 @@ def test_actual_selection_reassessment_pair_import_and_training_inputs(
         "recover_results.py",
     }
     script = (input_folder / "submit_all.sh").read_text()
-    assert "source /data/app/anaconda3/2024.10-1/bin/activate" in script
+    assert "source /data/app/anaconda3/2024.10-1/etc/profile.d/conda.sh" in script
     assert "conda activate mace" in script and "python3 recover_results.py" in script
     source = tmp_path / "hpc" / Path(original["folder"]).name
     source.mkdir(parents=True)
@@ -272,11 +272,13 @@ def test_actual_selection_reassessment_pair_import_and_training_inputs(
     train_root = Path(job["directory"]) / "inputs"
     plan = job["report"]
     assert len(plan["committees"]) == 4
-    assert len(plan["main_model"]["fold_jobs"]) == 5
-    assert len(read(train_root / "_shared_data/train.xyz", index=":")) == accepted
-    for fold in plan["main_model"]["fold_jobs"]:
-        assert not set(fold["train_groups"]).intersection(fold["valid_groups"])
-    for model in [*plan["committees"], *plan["main_model"]["fold_jobs"]]:
+    assert "fold_jobs" not in plan["main_model"]
+    assert sum(plan["split_counts"].values()) == accepted
+    groups = plan["split_groups"]
+    assert len(set().union(*groups.values())) == sum(map(len, groups.values()))
+    for split, count in plan["split_counts"].items():
+        assert len(read(train_root / f"_shared_data/{split}.xyz", index=":")) == count > 0
+    for model in plan["committees"]:
         path = train_root / model["model_id"] / "mace_train.yaml"
         params = yaml.safe_load(path.read_text())
         assert params["foundation_model"] == model_path

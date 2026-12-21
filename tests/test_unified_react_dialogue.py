@@ -1,6 +1,7 @@
 from copy import deepcopy
 from pathlib import Path
 import pytest
+from tests.test_decision_team import with_specialists
 
 from tests.integration.test_unified_workflow_bohb import _session, H
 from phase_agent.persistence.ledger.phase_data_manager import PhaseDataManager
@@ -56,11 +57,12 @@ def test_propose_question_then_approve_exactly_once(tmp_path):
         "expected_purpose": "决定后续搜索",
     }
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
         return (
             {"kind": "answer", "answer": "这是一次只读收敛检查。"}
-            if len(calls) == 2
+            if len(calls) == 3
             else deepcopy(action)
         )
 
@@ -70,16 +72,16 @@ def test_propose_question_then_approve_exactly_once(tmp_path):
 
     handler = make_handler(tmp_path, model, {"check_convergence": tool})
     proposed = handler([{"role": "user", "content": "分析并建议下一步"}], conversation_id="t")
-    assert len(calls) == 1 and not executed
+    assert not executed and [p.get("agent_role") for p in calls] == [None, "strategic"]
     state = read_json(handler.state_path, {})
     original = deepcopy(state["pending_execution_policies"])
     answer = handler([{"role": "user", "content": "这个检查具体有什么作用？"}], conversation_id="t")
     assert "只读收敛检查" in answer
     assert read_json(handler.state_path, {})["pending_execution_policies"] == original
     handler([{"role": "user", "content": "同意"}], conversation_id="t")
-    assert len(calls) == 2 and len(executed) == 1
+    assert len(calls) == 3 and len(executed) == 1
     handler([{"role": "user", "content": "同意"}], conversation_id="t")
-    assert len(executed) == 1 and len(calls) == 2
+    assert len(executed) == 1 and len(calls) == 3
     # A repeated affirmative without a pending object never asks for new work.
     assert not read_json(handler.state_path, {}).get("pending_execution_policies")
 
@@ -123,9 +125,10 @@ def test_memory_is_thread_scoped_and_survives_handler_restart(tmp_path):
 def test_repeated_question_is_a_new_turn_and_rejection_never_executes(tmp_path):
     calls, executed = [], []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
-        if len(calls) == 1:
+        if len(calls) == 1 or payload.get("agent_role") == "strategic":
             return {
                 "tool": "check_convergence",
                 "parameters": {},
@@ -137,11 +140,11 @@ def test_repeated_question_is_a_new_turn_and_rejection_never_executes(tmp_path):
 
     handler = make_handler(tmp_path, model, {"check_convergence": lambda **kw: executed.append(kw)})
     handler([{"role": "user", "content": "建议下一步"}], conversation_id="t")
-    for expected in ["解释2", "解释3"]:
+    for expected in ["解释3", "解释4"]:
         assert expected in handler([{"role": "user", "content": "再解释一下"}], conversation_id="t")
     handler([{"role": "user", "content": "查看方案"}], conversation_id="t")
     handler([{"role": "user", "content": "拒绝"}], conversation_id="t")
-    assert len(calls) == 3 and not executed
+    assert len(calls) == 4 and not executed
     assert not read_json(handler.state_path, {}).get("pending_execution_policies")
 
 
@@ -149,13 +152,14 @@ def test_repeated_question_is_a_new_turn_and_rejection_never_executes(tmp_path):
 def test_return_to_configuration_preserves_pending_proposal(tmp_path, malformed):
     calls, executed, configured = [], [], []
 
+    @with_specialists
     def model(payload):
         calls.append(payload)
-        if len(calls) == 1:
+        if len(calls) == 1 or payload.get("agent_role") == "strategic":
             return {"tool": "check_convergence", "parameters": {}, "budget": 0, "reason": "核对"}
         assert payload["unified_dialogue"]
         assert "dialogue_outcome" in payload["output_contracts"]
-        if malformed and len(calls) == 2:
+        if malformed and len(calls) == 3:
             return {"reply": "返回初始设置"}
         return {"kind": "configure", "answer": "返回初始设置，保留待审批方案"}
 
@@ -179,4 +183,4 @@ def test_return_to_configuration_preserves_pending_proposal(tmp_path, malformed)
         assert configured == ["返回初始设置"]
     assert read_json(handler.state_path, {})["pending_execution_policies"] == original
     assert not executed
-    assert len(calls) == 2
+    assert [p.get("agent_role") for p in calls] == [None, "strategic", None]

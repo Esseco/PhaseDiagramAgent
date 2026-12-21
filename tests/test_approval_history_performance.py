@@ -1,5 +1,4 @@
 from copy import deepcopy
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -71,6 +70,11 @@ def test_public_migration_and_snapshot_own_their_results():
     assert state == original
 
 
+def _validate_saved_proposal(*args, before_simulation):
+    assert before_simulation is False
+    return {"valid": True}
+
+
 @pytest.mark.parametrize("decision", ["approve", "reject"])
 def test_frozen_dft_selection_reuses_existing_template_gate(monkeypatch, decision):
     from phase_agent.tools.workflows.react_proposal import prepare_react_proposal
@@ -102,7 +106,7 @@ def test_frozen_dft_selection_reuses_existing_template_gate(monkeypatch, decisio
     )
     monkeypatch.setattr(
         "phase_agent.tools.workflows.react_proposal.validate_tool_action",
-        lambda *a: {"valid": True},
+        _validate_saved_proposal,
     )
     gate = Mock(side_effect=lambda p, *args: ({**p, "template_preview": "existing gate"}, True))
     monkeypatch.setattr("phase_agent.tools.workflows.dft_template_review.gate_template", gate)
@@ -263,7 +267,7 @@ def test_frozen_selection_passes_real_template_confirmation_without_reselection(
     )
     monkeypatch.setattr(
         "phase_agent.tools.workflows.react_proposal.validate_tool_action",
-        lambda *a: {"valid": True},
+        _validate_saved_proposal,
     )
 
     def preview(action, current, *args, **kwargs):

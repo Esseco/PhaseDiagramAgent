@@ -12,6 +12,7 @@ def test_new_proposal_never_inherits_approval():
     frame,result=fixture();calls=[]
     def proposal(state,session,**kwargs):
         calls.append(kwargs)
+        assert kwargs["context"]["proposal_only"] is True
         assert kwargs['human_feedback'] is None and kwargs['replay_record'] is None
         assert kwargs['execution_mode']=='interactive' and kwargs['invocation_id']=='g1:next-proposal'
         return {'status':'awaiting_approval','state':{'pending_execution_policies':{'next':{}}},'events':[{'status':'awaiting_approval'}],'steps_executed':1}

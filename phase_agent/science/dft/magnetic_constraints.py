@@ -5,7 +5,7 @@ import math
 
 def magnetic_abs_ranges(manager=None, *, overrides=None):
     """Resolve inclusive |m| intervals in mu_B; partial overrides retain Fe/Mn defaults."""
-    from Process_Vasp.results.magnetic_check import RANGES
+    from mat_core.vasp.results.magnetic_check import RANGES
     from pymatgen.core import Element
 
     ranges = {key: list(value) for key, value in RANGES.items()}
@@ -39,7 +39,7 @@ def check_magnetic_constraints(
     total_moment=None,
 ):
     """Implicit Fe/Mn defaults are scoped; explicit element ranges apply to any phase."""
-    from Process_Vasp import check_layered_oxide_moments
+    from mat_core.vasp import check_layered_oxide_moments
 
     # Preserve shared validation and diagnostics for the unchanged default path.
     report = check_layered_oxide_moments(

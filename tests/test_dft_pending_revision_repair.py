@@ -40,7 +40,7 @@ def revised(ids, key="human-revision"):
     }
 
 
-def run_revision(monkeypatch, responses):
+def run_revision(monkeypatch, responses, tmp_path, *, ambiguous_sampling=False):
     import phase_agent.tools.workflows.tool_proposal_revision as module
 
     monkeypatch.setattr(module, "update_state_snapshot", lambda state, **kwargs: deepcopy(state))
@@ -74,8 +74,32 @@ def run_revision(monkeypatch, responses):
             for value in ("near", "audit")
         ],
     }
+    from tests.dft_plot_fixture import add_dft_plot_evidence
+
+    add_dft_plot_evidence(current, tmp_path)
+    if ambiguous_sampling:
+        from tests.test_remote_dft_sampling import _sample
+
+        current["remote_dft_sampling"] = {
+            key: {**_sample(key), "hull_version": current["phase_diagrams"]["mlip"]["version"]}
+            for key in ("f", "a")
+        }
     before = deepcopy(current)
-    client = Mock(side_effect=responses)
+    revision_client = Mock(side_effect=responses)
+    from tests.test_role_permissions_and_research_plan import SimulationModel
+
+    class Client:
+        supports_simulation = True
+
+        def __init__(self):
+            self.simulation = SimulationModel()
+
+        def __call__(self, request):
+            if request.get("mode") in {"simulation_plan", "simulation_diagnosis"}:
+                return self.simulation(request)
+            return revision_client(request)
+
+    client = Client()
     handler = Mock(side_effect=AssertionError("no handler may execute during revision"))
 
     def fake_revise(proposal, opinion, *, agent_client, state, allowed_tools, **kwargs):
@@ -108,13 +132,21 @@ def run_revision(monkeypatch, responses):
     )
     handler.assert_not_called()
     assert result["state"]["tasks"] == before["tasks"]
-    return result, before, client
+    return result, before, revision_client
 
 
-def test_missing_audit_candidate_is_revised_once_by_fake_agent(monkeypatch):
+def test_ambiguous_sampling_preserves_pending_proposal_without_a_model_call(monkeypatch, tmp_path):
+    result, before, client = run_revision(monkeypatch, [], tmp_path, ambiguous_sampling=True)
+    assert result["status"] == "rejected"
+    assert "ambiguous_post_mc_dft_sampling" in result["reason"]
+    assert result["state"] == before
+    client.assert_not_called()
+
+
+def test_missing_audit_candidate_is_revised_once_by_fake_agent(monkeypatch, tmp_path):
     result, before, client = run_revision(
         monkeypatch,
-        [revised(["near"]), revised(["near", "audit"], "model-correction")],
+        [revised(["near"]), revised(["near", "audit"], "model-correction")], tmp_path,
     )
     assert result["status"] == "awaiting_approval"
     assert result["revision"] == 4
@@ -127,7 +159,9 @@ def test_missing_audit_candidate_is_revised_once_by_fake_agent(monkeypatch):
     saved = pending["agent_proposal"]["raw_action"]
     assert saved["task_key"] == "model-correction"
     assert [row["candidate_id"] for row in saved["parameters"]["decisions"]] == ["near", "audit"]
-    assert saved["parameters"]["dft_input_preview"]["task_count"] == 2
+    assert saved["parameters"]["dft_selection_preview"]["task_count"] == 2
+    assert saved["parameters"]["prepare_inputs_after_approval"] is True
+    assert "dft_input_preview" not in saved["parameters"]
     assert (
         pending["feedback_history"][-1]["prior_proposal"]
         == before["pending_execution_policies"]["p"]["agent_proposal"]
@@ -142,8 +176,8 @@ def test_missing_audit_candidate_is_revised_once_by_fake_agent(monkeypatch):
         {"revision_status": "revision_failed", "analysis": "fake model unavailable"},
     ],
 )
-def test_failed_bounded_correction_keeps_original_pending(monkeypatch, second):
-    result, before, client = run_revision(monkeypatch, [revised(["near"]), second])
+def test_failed_bounded_correction_keeps_original_pending(monkeypatch, second, tmp_path):
+    result, before, client = run_revision(monkeypatch, [revised(["near"]), second], tmp_path)
     assert result["status"] == "rejected"
     assert "independent_dft_audit_required" in result["reason"]
     assert client.call_count == 2
@@ -151,9 +185,19 @@ def test_failed_bounded_correction_keeps_original_pending(monkeypatch, second):
     assert result["state"]["action_records"] == before["action_records"]
 
 
-def test_valid_revision_does_not_request_an_extra_fake_model_call(monkeypatch):
-    result, before, client = run_revision(monkeypatch, [revised(["audit"], "valid-first")])
+def test_valid_revision_does_not_request_an_extra_fake_model_call(monkeypatch, tmp_path):
+    result, before, client = run_revision(monkeypatch, [revised(["audit"], "valid-first")], tmp_path)
     assert result["status"] == "awaiting_approval"
     client.assert_called_once()
     assert result["action"]["task_key"] == "valid-first"
     assert result["execution"] is None
+
+
+@pytest.fixture(autouse=True)
+def normal_extrapolation_for_unrelated_selection_tests(monkeypatch):
+    # These tests isolate decision identity/audit behavior; exact-frame
+    # extrapolation checks have their own dedicated regression tests.
+    monkeypatch.setattr(
+        "phase_agent.evidence.dft_extrapolation.candidate_extrapolation",
+        lambda candidate, state: {"status": "normal", "reason": "synthetic"},
+    )

@@ -18,7 +18,22 @@ def create_tool_nodes(
         if result.get("_graph_prepared"):
             require_runtime(runtime).frame = result
             return {"phase": phase}
-        return {"phase": phase, "response": require_runtime(runtime).finish(result)}
+        context = require_runtime(runtime)
+        binding = getattr(context.frame.get("agent_client"), "_proposal_binding", None)
+        if (
+            binding
+            and phase in {"proposed", "simulation_planned", "approval_checked"}
+            and result.get("status") in {"not_configured", "rejected"}
+            and not any(result.get(k) for k in (
+                "agent_proposal", "record_id", "execution", "execution_result", "submitted"
+            ))
+        ):
+            # Only a terminal return before routing to a handler can issue this evidence.
+            result = {**result, "proposal_rejection": {
+                **binding, "error_code": "proposal_validation_rejected",
+                "execution_started": False, "submitted": False,
+            }}
+        return {"phase": phase, "response": context.finish(result)}
 
     def initial(state, runtime: Runtime[WorkflowRuntime]):
         context = require_runtime(runtime)
@@ -73,10 +88,26 @@ def create_tool_nodes(
             "response": context.finish(context.callback("finish", finish)(context.frame)),
         }
 
+    def simulation_plan(state, runtime: Runtime[WorkflowRuntime]):
+        context = require_runtime(runtime)
+        callback = context.stages.get("simulation_plan")
+        return accept(
+            callback(context.frame) if callback else context.frame, runtime, "simulation_planned"
+        )
+
+    def simulation_check(state, runtime: Runtime[WorkflowRuntime]):
+        context = require_runtime(runtime)
+        callback = context.stages.get("simulation_check")
+        if callback:
+            context.frame = callback(context.frame)
+        return {"phase": "simulation_checked"}
+
     return {
         "initialize_action": initial,
         "model_refresh_barrier": gated("refresh", refresh, "refresh_checked"),
         "prepare_proposal": gated("prepare", prepare, "proposed"),
+        "simulation_plan": simulation_plan,
+        "simulation_check": simulation_check,
         "approval_gate": gated("approve", approve, "approval_checked"),
         "validate_action": validation_node,
         "audit_outcome": finish_node,

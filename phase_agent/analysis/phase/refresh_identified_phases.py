@@ -24,6 +24,8 @@ def refresh_identified_phases(state):
         if task.get("task_id"):
             by_task[task["task_id"]] = output
         if (
+            not task.get("history_replacement_ids")
+            and
             output.get("actual_phase")
             and (output.get("phase_identification") or {}).get("status") == "identified"
             and output.get("energy") is not None
@@ -35,7 +37,7 @@ def refresh_identified_phases(state):
 
     changed = False
     for record in state.get("phase_records") or []:
-        if record.get("status") in {
+        if str(record.get("status", "")).startswith("excluded_") or record.get("status") in {
             EXCLUDED,
             "excluded_invalid_result",
             "excluded_phase_quality_review",

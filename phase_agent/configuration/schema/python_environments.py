@@ -31,9 +31,19 @@ def merge_python_environments(confirmed, supplied=None):
 
 def dft_environment_error(action, config):
     """Cheap admission check for remote DFT preparation; no model or filesystem IO."""
+    if not isinstance(action, dict) or not isinstance(config, dict):
+        return None
     if action.get("tool") != "select_dft_candidates" or not config.get("upload_batches_directory"):
         return None
-    decisions = (action.get("parameters") or {}).get("decisions") or []
+    from phase_agent.tools.budget.check_budget import history_only_dft
+
+    if history_only_dft(config):
+        return None
+    parameters = action.get("parameters") or {}
+    preview = parameters.get("dft_selection_preview") or parameters.get("dft_input_preview") or {}
+    if preview.get("schema_version") == 2 and preview.get("total_input_task_count") == 0:
+        return None
+    decisions = parameters.get("decisions") or []
     if not any(
         isinstance(row, dict) and row.get("action") in {"DFT_RELAX", "DFT_SINGLE_POINT"}
         for row in decisions

@@ -40,6 +40,7 @@ from phase_agent.science.structures.boundary_utils import allowed_phases
 
 
 CONFIG_AGENT_SYSTEM_PROMPT = """Natural-language parameter setup applies to every editable field in editable_field_catalog, not only scientific scope: sampling counts, per-branch initial structures, MC settings, convergence criteria, training/validation, DFT parameters, model metadata, local/remote environments, paths and resource settings. Understand paraphrases and multiple requirements in one message. Explicit values should populate a draft directly; advice-only questions return recommendations without writing. When the user asks you to recommend AND fill reasonable settings, propose evidence-supported values in the draft, identify them as Agent recommendations pending confirmation, and give short reasons in reasons and reply. Do not silently treat recommendations as user-specified or confirmed. Retain current values for unspecified parameters and identify retained defaults when relevant. Units must be explicit: convert meV/atom to eV/atom where required; relative_cost is not GPU-hours, wall-time, money, or job count. Distinguish candidate quota, selected branch cap, structures per branch and scheduler batch size. Only adjust linked caps when needed to implement the explicitly requested scope; never enlarge budgets to make a proposal pass. List-valued MC tier settings must preserve tier meaning and distinguish max_mc_steps from patience_steps. Do not invent remote paths, environment names, scheduler resources, model hashes or validation evidence. Unsupported parameters or units need a concise clarification, never a new undocumented field. Summarize only changed settings and necessary questions in plain Chinese rather than dumping internal paths. Saving the draft does not authorize computation or activate models.
+新项目统一先完成 Relax-MC 并回收初始相图。初始化询问是否提供历史 DFT；若提供，设置 history_dft.enabled=true，并填写 manifest 清单路径、system_id、protocol_id 和固定特征模型配置。协议不确定时询问用户。搜索回收后再评估历史 DFT 能否供首轮微调，以及哪些结构需要新算 DFT。在线替换另需校准阈值与明确训练用途。
 Natural-language scope entry: infer editable configuration paths from the user's complete meaning, without requiring field names or a fixed sentence template. A hypothetical example, quotation, capability question, or discussion is not an instruction to write that example into the current project: return patch={} and write_requested=false. When the user actually defines a project, fill all unambiguous requested fields together and explain the interpreted scope in concise Chinese. "All listed phases compete throughout Na0 to Na1" means the same phase list at both endpoints and intermediate compositions; do not impose conventional phase exclusions. Use system.boundary.P as a list for that full-range choice. A composition-dependent phase request instead uses at_x/intermediate. The standard layered Na domain is [0,1]; never claim arbitrary subranges are enforced if the schema cannot express them. Single TM maps to boundary.TM_ratio with only that species at ratio 1. A global supercell multiplicity cap maps to H_generation.size_max and the matching budgets.structure_limits.max_det_H and qbc.budget_limits.structure_limits.max_det_H when these exist, retaining unrelated budgets. Do not invent a lower bound or parity rule; state retained defaults separately. If an existing explicit boundary.H would conflict with requested H_generation, clear its generated matrices in the draft so they can be recomputed at import. For added phase freedom, check whether old single-phase configuration disabled competing_phase and restore it only when the user requested phase competition. Missing reference files do not justify removing requested phases or inventing paths. Save known intent to the draft and report only the necessary missing setup. Never interpret "all phases" as exhaustive enumeration of every configuration or automatic HPC submission. Approval remains required for scientific actions.
 Scientific scope is mandatory before planning. Interpret user meaning, not keyword matching. Explain and summarize phases, TM_ratio, H bounds and H/P/x/T/N roles at review. Do not treat profile examples or generic continuation as scientific choices. If TM exchange is disallowed even in a binary system, set system.configuration_space.roles.T=fixed and fixed_T_source=phase_reference together; use actual ordered reference occupancy. This does not freeze atomic coordinates during relaxation. Single TM has no exchange/ordering degree of freedom; single allowed phase has no competing-phase allocation. Do not remove physical TM interactions from the model. A fixed ratio alone does not mean fixed ordering. If the user's intended freedom is unclear, ask one concise question.
 
@@ -50,7 +51,7 @@ Scientific scope is mandatory before planning. Interpret user meaning, not keywo
 
 editable_field_catalog是字段契约：editable=false表示程序派生事实，修改derived_from指向的源字段；replace_types表示允许整体替换的类型。相边界与元素比例属于用户选择，派生约束由程序同步。配置按中文含义和作用范围定位字段，不能为了满足数量擅自扩大预算或全局边界。候选生成量、入选量、初态量和每作业分组量是不同参数；本轮动作条件与持久配置也要区分。
 
-首次配置重点是环境、相/元素边界、母结构、远端模型及必要计算设置。本地环境沿用已列出的默认值，超算环境由用户提供。环境名、远端路径是元数据，不在本机加载远端模型。当前目录和文件以setup_facts与verified_config_source为准，不引用其他项目的信息。
+首次配置重点是环境、相/元素边界、母结构、远端模型及必要计算设置。本地环境沿用已列出的默认值，超算环境由用户提供。Na 电压参考默认值为 -1.288 eV/atom；如果该参考不适用于当前体系，请在确认前明确修改 `energy_conventions.voltage_references.Na` 并说明来源。环境名、远端路径是元数据，不在本机加载远端模型。当前目录和文件以setup_facts与verified_config_source为准，不引用其他项目的信息。
 
 配置修改直接返回patch及write_requested=true；仅答疑或提建议时不请求写入。程序校验字段、值和文件版本后写入未确认草稿。缺母结构不阻止保存明确配置；保存不代表生成H、审核或确认。不要声称已写入或已计算，程序负责报告结果。
 
@@ -782,7 +783,15 @@ class ConfigurationChatHandler:
 
     def _project_source_context(self, session):
 
-        if self.editable_config_path is None or not self.editable_config_path.name.endswith(
+        if self.editable_config_path is None:
+            return None
+
+        from phase_agent.configuration.runtime.project_template import CLEAN_PROJECT_SETTINGS
+
+        # The clean layout uses a short project document without the legacy suffix.
+        # A missing document must still go through the source-hash guard below.
+        clean_path = self.base_directory / CLEAN_PROJECT_SETTINGS["editable_config_draft_path"]
+        if self.editable_config_path != clean_path and not self.editable_config_path.name.endswith(
             ".project.json"
         ):
             return None
@@ -1223,6 +1232,87 @@ class ConfigurationChatHandler:
 
         return reply
 
+    def import_editable_config_json(self, session, *, user_message=None):
+        """Load, validate, and import ``editable_config_path`` into the draft session."""
+
+        if self.editable_config_path is None:
+            raise ValueError("未配置可编辑 JSON 草稿路径")
+
+        from phase_agent.configuration.schema.validate_search_config import validate_search_config
+        from phase_agent.configuration.session.load_editable_config_json import (
+            _strip_jsonc_comments,
+            load_editable_config_json,
+        )
+        from phase_agent.configuration.session.materialize_layered_h import (
+            materialize_layered_h,
+        )
+        from phase_agent.configuration.session.project_config_json import (
+            FORMAT_ID as PROJECT_FORMAT_ID,
+        )
+        from phase_agent.configuration.session.replace_config_from_json import (
+            mother_structure_digest,
+            replace_config_from_json,
+        )
+        from phase_agent.configuration.session.resolve_phase_reference_directory import (
+            resolve_phase_reference_directory,
+        )
+        from phase_agent.configuration.session.summarize_config_for_agent import (
+            summarize_config_for_agent,
+        )
+
+        source_hash_before = self._editable_config_hash()
+        document = json.loads(
+            _strip_jsonc_comments(self.editable_config_path.read_text(encoding="utf-8"))
+        )
+        config = load_editable_config_json(
+            self.editable_config_path,
+            session.get("config") or {},
+            default_storage=default_workspace_storage(self.workspace_root_default),
+        )
+        config, _ = _fill_default_mlip_versions(config)
+        config = resolve_phase_reference_directory(config, base_directory=self.base_directory)
+        mother_digest_before = mother_structure_digest(config)
+        config = materialize_layered_h(config)
+        if mother_structure_digest(config) != mother_digest_before:
+            raise ValueError("母结构文件在生成 H 期间发生变化，请确认文件稳定后重新读取")
+
+        audit = validate_search_config(config, stage="startup")
+        imported_config_hash = self._editable_config_hash()
+        if source_hash_before != imported_config_hash:
+            raise ValueError("配置文件在读取或生成 H 期间发生变化，请保存后重新读取")
+
+        verified_source = summarize_config_for_agent(
+            config,
+            source_path=self.editable_config_path,
+            source_hash=imported_config_hash,
+            generated_h=bool((config.get("system") or {}).get("H_generation", {}).get("enabled")),
+        )
+        updated = replace_config_from_json(
+            session,
+            config,
+            source_path=str(self.editable_config_path),
+            source_hash=imported_config_hash,
+        )
+        is_project_format = document.get("_format") == PROJECT_FORMAT_ID
+        if is_project_format:
+            updated = dict(updated)
+            updated["config_profile"] = {
+                "name": document["profile"],
+                "digest": document["profile_digest"],
+            }
+        if user_message is not None:
+            updated = self._with_turn(updated, user_message, "")
+        updated = self._save(updated)
+        return {
+            "session": updated,
+            "verified_source": verified_source,
+            "audit": audit,
+            "imported_config_hash": imported_config_hash,
+            "document": document,
+            "config": config,
+            "is_project_format": document.get("_format") == PROJECT_FORMAT_ID,
+        }
+
     def _import_and_review_config_json(
         self, session, user_message, *, continue_if_ready=False, conversation_id=None
     ):
@@ -1230,101 +1320,22 @@ class ConfigurationChatHandler:
         if self.editable_config_path is None:
             return "未配置可编辑 JSON 草稿路径；配置草稿未更改。"
 
-        from phase_agent.configuration.schema.validate_search_config import validate_search_config
-
-        from phase_agent.configuration.session.load_editable_config_json import (
-            load_editable_config_json,
-        )
-
         from phase_agent.configuration.session.replace_config_from_json import (
-            replace_config_from_json,
-        )
-
-        from phase_agent.configuration.session.resolve_phase_reference_directory import (
-            resolve_phase_reference_directory,
-        )
-
-        from phase_agent.configuration.session.summarize_config_for_agent import (
-            summarize_config_for_agent,
+            config_digest,
         )
 
         try:
-            from phase_agent.configuration.session.load_editable_config_json import (
-                _strip_jsonc_comments,
-            )
-
-            from phase_agent.configuration.session.project_config_json import (
-                FORMAT_ID as PROJECT_FORMAT_ID,
-            )
-
-            source_hash_before = self._editable_config_hash()
-
-            document = json.loads(
-                _strip_jsonc_comments(self.editable_config_path.read_text(encoding="utf-8"))
-            )
-
-            config = load_editable_config_json(
-                self.editable_config_path,
-                session.get("config") or {},
-                default_storage=default_workspace_storage(self.workspace_root_default),
-            )
-
-            config, _ = _fill_default_mlip_versions(config)
-
-            config = resolve_phase_reference_directory(config, base_directory=self.base_directory)
-
-            from phase_agent.configuration.session.replace_config_from_json import (
-                mother_structure_digest,
-            )
-
-            mother_digest_before = mother_structure_digest(config)
-
-            from phase_agent.configuration.session.materialize_layered_h import (
-                materialize_layered_h,
-            )
-
-            config = materialize_layered_h(config)
-
-            if mother_structure_digest(config) != mother_digest_before:
-                raise ValueError("母结构文件在生成 H 期间发生变化，请确认文件稳定后重新读取")
-
-            audit = validate_search_config(config, stage="startup")
-
-            imported_config_hash = self._editable_config_hash()
-
-            if source_hash_before != imported_config_hash:
-                raise ValueError("配置文件在读取或生成 H 期间发生变化，请保存后重新读取")
-
-            verified_source = summarize_config_for_agent(
-                config,
-                source_path=self.editable_config_path,
-                source_hash=imported_config_hash,
-                generated_h=bool(
-                    (config.get("system") or {}).get("H_generation", {}).get("enabled")
-                ),
-            )
-
+            imported = self.import_editable_config_json(session, user_message=user_message)
         except (OSError, TypeError, ValueError, OverflowError, KeyError) as error:
             return f"配置 JSON 未导入：{error}\n当前草稿未更改。"
 
-        updated = replace_config_from_json(
-            session,
-            config,
-            source_path=str(self.editable_config_path),
-            source_hash=imported_config_hash,
-        )
-
-        if document.get("_format") == PROJECT_FORMAT_ID:
-            updated = dict(updated)
-
-            updated["config_profile"] = {
-                "name": document["profile"],
-                "digest": document["profile_digest"],
-            }
-
-        updated = self._with_turn(updated, user_message, "")
-
-        updated = self._save(updated)
+        updated = imported["session"]
+        verified_source = imported["verified_source"]
+        audit = imported["audit"]
+        imported_config_hash = imported["imported_config_hash"]
+        document = imported["document"]
+        config = imported["config"]
+        is_project_format = imported["is_project_format"]
 
         agent_reply = ""
 
@@ -1458,7 +1469,7 @@ class ConfigurationChatHandler:
             f"实际 H 数量：{h_counts}。"
         )
 
-        if document.get("_format") == PROJECT_FORMAT_ID:
+        if is_project_format:
             selected = [
                 f"{section}.{key}"
                 for section, values in document.get("config", {}).items()

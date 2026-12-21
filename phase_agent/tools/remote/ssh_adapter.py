@@ -215,8 +215,23 @@ class OpenSSHJobScheduler:
         self.cancel_script = _remote_path(cancel_script)
         self.find_submission_command = find_submission_command
 
+    def submit_verified(self, *, script_path, submission_token, expected_digest):
+        from phase_agent.tools.remote.dft_package import checked_submit_command
+
+        command = checked_submit_command(_remote_path(script_path), self.submit_script, expected_digest)
+        result = self.runner(
+            [self.ssh, self.host, command], check=False, capture_output=True, text=True
+        )
+        if result.returncode == 79:
+            return {"status": "dft_package_mismatch"}
+        result.check_returncode()
+        return self._submission_result(result.stdout, submission_token)
+
     def submit(self, *, script_path, submission_token):
-        output = self._call(self.submit_script, script_path)
+        return self._submission_result(self._call(self.submit_script, script_path), submission_token)
+
+    @staticmethod
+    def _submission_result(output, submission_token):
         job_id = _job_id(output)
         if not job_id:
             return {

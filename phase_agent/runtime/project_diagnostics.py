@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from phase_agent.tools.workflows.readonly_views import read_only_view
 from pathlib import Path
 
 from phase_agent.runtime.boundary_diagnostics import describe_failure
@@ -30,6 +31,7 @@ def _inspect(sections, issues, name, callback, path=None):
         return None
 
 
+@read_only_view
 def inspect_project(state_path):
     state_path = Path(state_path).resolve()
     sections, issues = {}, []
@@ -167,6 +169,7 @@ def inspect_project(state_path):
     }
 
 
+@read_only_view
 def inspect_runtime(runtime_path):
     """Diagnose independent project files, including a not-yet-created scientific state."""
     from phase_agent.runtime.runtime_config_io import (
@@ -174,6 +177,7 @@ def inspect_runtime(runtime_path):
         _resolve_path,
         _reject_secrets,
         runtime_base_directory,
+        runtime_phase_references,
     )
 
     path = Path(runtime_path).expanduser().resolve()
@@ -348,9 +352,6 @@ def inspect_runtime(runtime_path):
             from phase_agent.configuration.session.relocate_workspace_paths import (
                 relocate_workspace_paths,
             )
-            from phase_agent.configuration.session.resolve_phase_reference_directory import (
-                resolve_phase_reference_directory,
-            )
             from phase_agent.science.structures.boundary_utils import allowed_phases
 
             effective = config
@@ -358,9 +359,14 @@ def inspect_runtime(runtime_path):
                 effective = relocate_workspace_paths(
                     effective, settings["local_path_relocations"], base
                 )
-            effective = resolve_phase_reference_directory(effective, base_directory=base)
+            reference_file = settings.get("phase_references_path")
+            configured = runtime_phase_references(
+                settings,
+                effective,
+                base,
+                _resolve_path(reference_file, base) if reference_file else None,
+            )
             system = effective.get("system") or {}
-            configured = system.get("phase_references") or {}
             phases = (
                 (system.get("boundary") or {}).get("P")
                 or (system.get("constraints") or {}).get("phases")

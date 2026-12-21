@@ -3,8 +3,8 @@ import gzip
 
 import pytest
 from pymatgen.core import Lattice, Structure
-from Process_AL_MC.MC_sample import LayeredOxide_MCOrderingClass
-from Process_AL_MC.occupation_history import pack_occupation, site_layout, decode_snapshot
+from mlip_kit.layered_mc.engine import LayeredOxide_MCOrderingClass
+from mlip_kit.layered_mc.occupation_history import pack_occupation, site_layout, decode_snapshot
 from phase_agent.science.mc.project_occupation_history import history_seed
 from phase_agent.science.mc.occupation_database import OccupationHistory
 from phase_agent.tools.remote.run_mlip_batch import _worker_environment
@@ -175,8 +175,8 @@ def test_project_import_is_compact_idempotent_and_shared_across_models(tmp_path)
 
 def test_backend_and_delta_are_in_portable_handoff(tmp_path):
     _bundle_mc_backend(tmp_path)
-    package = tmp_path / "mc_backend/Process_AL_MC"
-    assert (package / "MC_sample.py").is_file() and (package / "occupation_history.py").is_file()
+    package = tmp_path / "mc_backend/mlip_kit/layered_mc"
+    assert (package / "engine.py").is_file() and (package / "occupation_history.py").is_file()
     env = _worker_environment(tmp_path)
     assert env["PYTHONPATH"].startswith(str(tmp_path / "mc_backend"))
     (tmp_path / "mc_occupations.bin").write_bytes(b"compact")
@@ -207,3 +207,44 @@ def test_optional_reference_file_and_no_reference_mode(tmp_path):
     plain.run()
     assert plain.actual_mc_steps == 1
     assert plain._history is None
+
+def test_agent_na_geometry_preserves_relaxed_cell_and_accepted_state(tmp_path):
+    from phase_agent.science.mlip.mace_worker import RelaxedNaGeometry
+
+    class AgentMC(RelaxedNaGeometry, FakeMC):
+        pass
+
+    full = full_template()
+    start = Structure(Lattice.cubic(13), ["Na", "Na", "Co", "O", "O"],
+                      [[0.51, 0, 0], [0.99, 0, 0], [0, 0.51, 0.5],
+                       [0.2, 0.5, 0.5], [0.7, 0.5, 0.5]])
+    mc = AgentMC(structure=start, full_na_structure=full, mode="Na_MC_input",
+                 out_dir=tmp_path, max_steps=1, seed=42)
+    mc.evaluated = []
+    mc.run()
+    initial, trial = mc.evaluated
+    assert initial == start
+    assert trial.lattice == start.lattice
+    assert list(trial)[2:] == list(start)[2:]
+    assert sum(a != b for a, b in zip(start, trial)) == 1
+    mc.current_structure = start.copy()
+    mc.na_occupation = ["Na", "Vac", "Na", "Vac"]
+    moved = mc._structure_from_na_occ(["Vac", "Na", "Na", "Vac"])
+    assert moved[0] == start[0]
+    assert moved[1].frac_coords.tolist() == [0.25, 0, 0]
+    assert mc.current_structure == start
+    mc.na_occupation = ["Vac", "Na", "Na", "Vac"]
+    with pytest.raises(ValueError, match="occupation_mismatch"):
+        mc._structure_from_na_occ(["Na", "Vac", "Na", "Vac"])
+    # A hop after acceptance changes the starting occupation, not the visited inputs.
+    mc.visited = set()
+    mc._history = None
+    candidate, key, proposed = mc._trial_na()
+    assert mc.na_occupation == ["Na", "Vac", "Na", "Vac"]
+    assert mc.current_key == mc._na_key(mc.na_occupation)
+    assert key == mc._na_key(proposed)
+    assert sum(a != b for a, b in zip(start, candidate)) == 1
+    assert mc.current_structure == start and not mc.visited
+    mc.current_structure.remove_sites([0])
+    with pytest.raises(ValueError, match="site_count_mismatch"):
+        mc._trial_na()

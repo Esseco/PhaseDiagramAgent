@@ -4,7 +4,7 @@ import json
 import pytest
 from pymatgen.core import Lattice, Structure
 
-from Process_AL_MC.structure_check import LayeredFrameworkReference, check_structure
+from mat_core.struct.analysis.framework_check import LayeredFrameworkReference, check_structure
 from tests.test_phase_framework_review import slab
 from tests.test_exact_mc_occupations import fake_runner
 
@@ -120,7 +120,7 @@ def test_basic_check_avoids_distance_matrix(monkeypatch):
 def test_noncompetitive_small_energy_change_skips_framework(tmp_path, monkeypatch):
     runner = fake_runner(tmp_path / "run")
     runner._prepare_structure_check(runner.structure)
-    runner.current_eval = {"energy_mean_per_atom": -1.0}
+    runner.current_eval = {"energy_per_model_per_atom": [-1.0]}
     runner.pool_size = 1
     runner.pool = [{"energy": -2.0}]
     calls = []
@@ -131,11 +131,11 @@ def test_noncompetitive_small_energy_change_skips_framework(tmp_path, monkeypatc
 
     monkeypatch.setattr(runner._framework_reference, "inspect", inspect)
     assert (
-        runner._check_candidate(runner.structure, {"energy_mean_per_atom": -0.99})["scope"]
+        runner._check_candidate(runner.structure, {"energy_per_model_per_atom": [-0.99]})["scope"]
         == "basic"
     )
     assert not calls
-    assert runner._check_candidate(runner.structure, {"energy_mean_per_atom": -0.94})[
+    assert runner._check_candidate(runner.structure, {"energy_per_model_per_atom": [-0.94]})[
         "energy_jump_triggered"
     ]
     assert len(calls) == 1
@@ -173,7 +173,7 @@ def test_remote_backend_carries_shared_checker(tmp_path):
     from phase_agent.tools.remote.manual_upload_runner import _bundle_mc_backend
 
     _bundle_mc_backend(tmp_path)
-    assert (tmp_path / "mc_backend/Process_AL_MC/structure_check.py").is_file()
+    assert (tmp_path / "mc_backend/mlip_kit/layered_mc/engine.py").is_file()
 
 
 def test_simple_stage_rejects_overlap_before_branch_identification(monkeypatch):
@@ -189,9 +189,9 @@ def test_simple_stage_rejects_overlap_before_branch_identification(monkeypatch):
 
 
 def test_joint_ordering_rejects_bad_candidate_and_continues(tmp_path):
-    from Process_AL_MC import plan_ordering_search
-    from Process_AL_MC.ordering.history import OccupationStore
-    from Process_AL_MC.ordering.search import run_chain
+    from mlip_kit.layered_mc import plan_ordering_search
+    from mlip_kit.layered_mc.ordering.history import OccupationStore
+    from mlip_kit.layered_mc.ordering.search import run_chain
     from pymatgen.core import Lattice, Structure
 
     s = Structure(

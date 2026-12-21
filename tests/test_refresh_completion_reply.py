@@ -90,7 +90,27 @@ def test_refresh_gate_emits_compact_completion_evidence():
     response = run_model_refresh_gate(original, {}, registry={}, context={})
     assert response["status"] == "completed"
     assert response["completed_refresh"] == completion()["events"][0]["completed_refresh"]
+    assert not response["state"].get("phase_diagrams_by_model", {}).get("new")
+    assert response["state"]["phase_diagrams"]["mlip"]["refresh_coverage"] == {
+        "refreshed": 1,
+        "deferred": 1,
+        "partial": True,
+    }
     assert original["model_refresh"]["status"] == "waiting_results"
+
+
+def test_refresh_updates_existing_independent_diagram_without_changing_its_identity():
+    state = refreshed_state()
+    independent = {**deepcopy(state["phase_diagrams"]["mlip"]), "version": "new-only"}
+    state["phase_diagrams_by_model"] = {"new": independent}
+    response = run_model_refresh_gate(state, {}, registry={}, context={})
+    assert response["status"] == "completed"
+    result = response["state"]
+    assert result["phase_diagrams_by_model"]["new"] == {
+        **independent,
+        "refresh_coverage": result["phase_diagrams"]["mlip"]["refresh_coverage"],
+    }
+    assert "refresh_coverage" not in independent
 
 
 def test_refresh_milestone_requests_one_next_proposal_without_carrying_approval():
@@ -194,8 +214,9 @@ def test_pending_refresh_does_not_claim_completion():
 
 def test_real_single_action_runner_stops_at_next_approval(tmp_path):
     from tests.test_event_loop import _session
+    from tests.test_decision_team import with_specialists
     from phase_agent.tools.workflows.lifecycle_finalization import _run_workflow_actions
-    from phase_agent.tools.workflows.run_event_loop import run_action_turn
+    from phase_agent.tools.workflows.run_action_turn import run_action_turn
 
     executed, calls = [], []
 
@@ -218,7 +239,7 @@ def test_real_single_action_runner_stops_at_next_approval(tmp_path):
         feedback={"state": refreshed_state()},
         config_session=session,
         effective_registry={"check_convergence": {"handler": handler}},
-        agent_client=model,
+        agent_client=with_specialists(model),
         max_steps=1,
         state_path=str(tmp_path / "state.json"),
         human_feedback={"decision": "approve", "comment": "同意刷新"},

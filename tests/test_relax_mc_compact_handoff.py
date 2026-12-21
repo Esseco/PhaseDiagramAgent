@@ -193,13 +193,16 @@ def test_actual_coordinator_and_local_recovery_from_named_output(tmp_path, monke
     executor, calls = helpers.fake_executor(monkeypatch)
     monkeypatch.setenv("SLURM_JOB_ID", "fake-test-job")
 
+    outcomes = []
+
     def compute(*args, **kw):
         outcome = run_batch(kw["cwd"], submit=True, batch_executor=executor)
+        outcomes.append(outcome)
         assert outcome["status"] in {"completed", "paused"}, outcome
         return 0
 
     monkeypatch.setattr(driver.subprocess, "call", compute)
-    assert driver.main(result["upload_folder"]) == 0
+    assert driver.main(result["upload_folder"]) == 0, (Path(result["upload_folder"]) / "run.log").read_text(encoding="utf8")
     assert calls
     # Old metadata must also discover the newly downloaded output folder.
     incoming = result["state"]
@@ -208,5 +211,31 @@ def test_actual_coordinator_and_local_recovery_from_named_output(tmp_path, monke
     )
     recovered = recover_available(incoming, context)
     record = recovered["relax_mc_batches"][result["bundle_id"]]
-    assert record["status"] in {"completed", "paused"} and "return_error" not in record
-    assert recovered["qbc_candidates"]
+    if outcomes[0]["status"] == "completed":
+        assert record["status"] == "completed" and "return_error" not in record
+        assert recovered["qbc_candidates"]
+    else:
+        assert "relax_mc_formal_recovery_blocked" in record["return_error"]
+        assert not record.get("import_checksum")
+        assert recovered["tasks"] == incoming["tasks"]
+
+
+def test_relax_mc_preflight_checks_installed_dependencies_before_dispatch(tmp_path, monkeypatch):
+    root = tmp_path / "Batch_input"
+    root.mkdir()
+    work = root / "work"
+    work.mkdir()
+    monkeypatch.setenv("SLURM_JOB_ID", "test")
+    monkeypatch.setattr(driver, "prepare_work", lambda _root: work)
+    seen = []
+
+    def preflight(_root, _scripts, *, required_modules):
+        seen.extend(required_modules)
+        raise RuntimeError("missing dependency")
+
+    monkeypatch.setattr(driver, "preflight_environment", preflight)
+    monkeypatch.setattr(driver.subprocess, "call", lambda *a, **k: pytest.fail("must not dispatch"))
+    monkeypatch.setattr(driver, "publish_diagnostics", lambda *a, **k: None)
+    assert driver.main(root) != 0
+    assert "mace" in seen
+    assert "Process_MLIP.forgetting" not in seen

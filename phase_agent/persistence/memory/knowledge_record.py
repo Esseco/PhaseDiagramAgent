@@ -24,6 +24,11 @@ def knowledge_record(value):
         raise ValueError("knowledge category is required")
     if not isinstance(row.get("applicability", {}), dict):
         raise ValueError("applicability must be an object")
+    from phase_agent.persistence.memory.applicability import applicability_errors
+
+    errors = applicability_errors(row.get("applicability", {}))
+    if errors:
+        raise ValueError("; ".join(errors))
     refs = row.get("evidence_refs", [])
     if not isinstance(refs, list) or any(
         not isinstance(ref, str) or not ref.strip() for ref in refs
@@ -46,6 +51,7 @@ def knowledge_record(value):
             "category",
             "statement",
             "source_project",
+            "project_id",
             "system_id",
             "applicability",
         )
@@ -57,4 +63,30 @@ def knowledge_record(value):
             :16
         ],
     )
+    row.setdefault("knowledge_family_id", row["knowledge_id"])
+    row["revision_id"] = knowledge_revision(row)
     return row
+
+
+def knowledge_revision(row):
+    """Content revision is separate from stable historical knowledge references."""
+    fields = (
+        "scope",
+        "category",
+        "statement",
+        "source_project",
+        "project_id",
+        "system_id",
+        "applicability",
+        "model_version",
+        "model_dependent",
+        "config_version",
+        "maturity",
+        "evidence_refs",
+        "evidence_fingerprint",
+    )
+    payload = {key: row.get(key) for key in fields}
+    return (
+        "KR-"
+        + hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:24]
+    )

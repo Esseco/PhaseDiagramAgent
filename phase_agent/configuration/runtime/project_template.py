@@ -7,6 +7,7 @@ import sys
 PROJECT_CONFIG_NAME = "agent_runtime.json"
 DEFAULT_PROJECT_SETTINGS = {
     "agent_web_port": 7932,
+    "remote_workspace": None,
     "config_session_path": "parameters/config_session.json",
     "editable_config_draft_path": "parameters/search_config.project.json",
     "state_path": "workflow_state/state.json",
@@ -29,6 +30,25 @@ DEFAULT_PROJECT_SETTINGS = {
     },
     "manual_upload": {"enabled": False, "submit": False},
     "runtime_adapters": {},
+}
+
+CLEAN_PROJECT_SETTINGS = {
+    **DEFAULT_PROJECT_SETTINGS,
+    "project_layout": "clean_v2",
+    "config_session_path": ".phase/config_session.json",
+    "editable_config_draft_path": "inputs/search_config.json",
+    "state_path": ".phase/state.json",
+    "ledger_path": ".phase/ledger.json",
+    "new_runs_directory": "runs",
+    "phase_diagram_directory": "outputs",
+    "approval_directory": ".phase/approvals",
+    "local_action_directory": ".phase/approved_batches",
+    "output_preferences": {
+        "formats": ["png", "csv", "json", "npz"],
+        "exclude_formats": ["pdf"],
+        "concise_summary": True,
+        "save_sampling_features": True,
+    },
 }
 
 
@@ -62,6 +82,8 @@ def write_project_entry(root):
 
 BOOTSTRAP_HINTS = {
     "notes": [
+        "初始化时询问是否已有历史 DFT 数据。若有，登记历史数据清单路径、体系和计算协议；若无则保留禁用，不阻止项目初始化。历史数据须通过质量和来源检查。",
+        "初始化须登记本项目超算工作根目录 remote_workspace（Linux绝对路径）；未知时询问用户，不从项目名推测。可通过phase_set_remote_workspace修改，修改不搬移远端文件或授权上传提交。",
         "初始时提示用户可发送‘项目名称：Cr 相图’设置交互显示名称；名称可稍后设置，不阻止配置。",
         "母结构目录使用当前项目的配置；不要沿用其他项目的目录或相列表。",
         "远端模型路径由用户提供，仅保存为元数据。",

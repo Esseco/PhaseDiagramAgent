@@ -9,6 +9,7 @@ from phase_agent.science.mc.schedule_tiered_mc import (
     _hb_improvement_class,
 )
 from phase_agent.science.mc.second_round_state import first_round_source
+from tests.test_decision_team import with_specialists
 
 
 def candidate(i, gap=0.015):
@@ -321,9 +322,9 @@ def test_high_and_weak_protected_are_both_mandatory_and_medium_only_fills_remain
 def test_mc_dry_run_calls_no_handlers_and_creates_no_tasks(mode, tmp_path, monkeypatch):
     import subprocess
     from tests.test_relax_mc_handoff import _completed_relax_fixture
-    from phase_agent.decisions.agent.choose_debug_next_action import choose_debug_next_action
+    from phase_agent.agents.strategic.choose_debug_next_action import choose_debug_next_action
     from phase_agent.tools.dispatch.create_tool_registry import create_tool_registry
-    from phase_agent.tools.workflows.run_event_loop import run_event_loop
+    from phase_agent.tools.workflows.run_action_turn import run_action_turn
 
     calls = []
 
@@ -334,6 +335,8 @@ def test_mc_dry_run_calls_no_handlers_and_creates_no_tasks(mode, tmp_path, monke
     monkeypatch.setattr(subprocess, "run", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     manager, state, config = _completed_relax_fixture(tmp_path)
+    # Standalone MC allocation is available after the unified initial search.
+    state["initial_direct_sampling"] = {"status": "completed"}
     state["search_mode"] = mode
     before = deepcopy(state)
     action = choose_debug_next_action(
@@ -346,15 +349,15 @@ def test_mc_dry_run_calls_no_handlers_and_creates_no_tasks(mode, tmp_path, monke
         "actions": [{"id": "mc", "kind": "MC", "depends_on": [], "action": action}],
     }
     registry = create_tool_registry({name: forbidden for name in create_tool_registry()})
-    result = run_event_loop(
+    result = run_action_turn(
         state,
         {"status": "confirmed", "confirmed_snapshot": {"config_version": "v1", "config": config}},
         registry=registry,
         context={"manager": manager},
         execution_mode="dry_run",
         max_steps=1,
-        agent_client=lambda request: deepcopy(
-            plan if request.get("mode") == "adaptive_plan" else action
+        agent_client=with_specialists(
+            lambda request: deepcopy(plan if request.get("mode") == "adaptive_plan" else action)
         ),
         state_path=tmp_path / "dry-state.json",
     )
@@ -389,10 +392,16 @@ def test_mc_worker_leaves_library_default_stopping_threshold_untouched(
     from types import SimpleNamespace
     from phase_agent.science.mlip.mace_worker import run_mace_worker
 
+    monkeypatch.setattr(
+        "phase_agent.science.mlip.mace_worker._extrapolation_monitor_factory",
+        lambda: lambda atoms: object(),
+    )
     captured = {}
     sentinel = object()
 
     class FakeMC:
+        MC_ENERGY_BASIS = "main_model"
+
         def __init__(self, min_improvement=sentinel, **kwargs):
             captured.update(kwargs)
             captured["threshold"] = min_improvement
@@ -401,7 +410,14 @@ def test_mc_worker_leaves_library_default_stopping_threshold_untouched(
             return None
 
     monkeypatch.setitem(
-        sys.modules, "Process_AL_MC", SimpleNamespace(LayeredOxide_MCOrderingClass=FakeMC)
+        sys.modules, "mlip_kit.layered_mc", SimpleNamespace(LayeredOxide_MCOrderingClass=FakeMC)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mlip_kit.layered_mc.engine",
+        SimpleNamespace(
+            InitialExtrapolationFailure=type("InitialExtrapolationFailure", (Exception,), {})
+        ),
     )
     run_mace_worker(
         {
@@ -421,7 +437,7 @@ def test_prepared_mc_payload_omits_inherited_threshold_and_is_not_submitted(tmp_
     import json
     from pathlib import Path
     from tests.test_relax_mc_handoff import _completed_relax_fixture
-    from phase_agent.decisions.agent.choose_debug_next_action import choose_debug_next_action
+    from phase_agent.agents.strategic.choose_debug_next_action import choose_debug_next_action
     from phase_agent.tools.workflows.create_active_learning_handlers import _allocate_mc_bohb
 
     manager, state, config = _completed_relax_fixture(tmp_path)

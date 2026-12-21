@@ -5,6 +5,12 @@ import hashlib
 import json
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import (
+    resolve_workspace_paths,
+    state_storage,
+    workspace_root_from_state,
+)
+
 
 def inspect_registered_branches(state, action, state_path):
     try:
@@ -19,9 +25,10 @@ def _inspect(state, action, state_path):
     from phase_agent.tools.workflows.generation_artifacts import artifact_path
     from phase_agent.tools.workflows.branch_review_view import raw_record
 
-    root = Path(state_path).resolve().parent.parent
+    state_path = Path(state_path).resolve()
+    root = workspace_root_from_state(state_path)
     path = artifact_path(state, action.get("task_key"), action.get("parameters") or {})
-    from phase_agent.tools.policy.region_sampling import is_region
+    from phase_agent.policies.region_sampling import is_region
 
     if is_region(action):
         from phase_agent.tools.workflows.region_review import path_for
@@ -42,13 +49,60 @@ def _inspect(state, action, state_path):
     ):
         if raw.get(key) != expected:
             problems.append("inventory_identity_mismatch:" + key)
-    if raw.get("status") != "completed":
-        problems.append("inventory_not_completed")
-    ledger_path = Path(state_path).resolve().parent / "ledgers/phase_data.json"
+    storage = state_storage(state)
+    if (storage.get("paths") or {}).get("ledger"):
+        paths = resolve_workspace_paths({"storage": storage}, base_directory=root)
+        if paths["workspace_root"] != root or paths["state"] != state_path:
+            problems.append("configured_structure_ledger_state_mismatch")
+            return output
+        ledger_path = paths["ledger"]
+    else:
+        ledger_path = state_path.parent / "ledgers/phase_data.json"
     if not ledger_path.is_file():
         problems.append("missing_structure_ledger")
         return output
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    if raw.get("status") == "awaiting_approval" and raw.get("actual") is None and not problems:
+        candidates = Path(
+            (storage.get("paths") or {}).get("structures", "structures/candidate_structures")
+        )
+        if not candidates.is_absolute():
+            candidates = root / candidates
+        if not candidates.resolve().is_relative_to(root):
+            raise ValueError("candidate_directory_outside_project")
+        # A frozen regional proposal is not a generated inventory. Prove that
+        # neither its ledger nor its dedicated output directory has changed.
+        if is_region(action):
+            from types import SimpleNamespace
+            from phase_agent.policies.region_sampling import ledger_fingerprint
+
+            frozen = ((action.get("parameters") or {}).get("region_preview") or {}).get(
+                "ledger_fingerprint"
+            )
+            identity = str(action.get("task_key") or "")
+            output_dir = candidates / (
+                "RegionSampling-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
+            )
+            prior = any(
+                row.get("task_key") == identity for row in state.get("generation_history") or []
+            )
+            if (
+                identity
+                and frozen
+                and frozen == ledger_fingerprint(SimpleNamespace(data=ledger))
+                and not prior
+                and not output_dir.exists()
+            ):
+                return None
+        # A review document is not an output; retain strict checks for any actual effect.
+        if (
+            not ledger.get("branches")
+            and not ledger.get("structures")
+            and not any(p.is_file() for p in candidates.rglob("*"))
+        ):
+            return None
+    if raw.get("status") != "completed":
+        problems.append("inventory_not_completed")
     actual = raw.get("actual") or {}
     rows = actual.get("branches") or []
     if not rows:

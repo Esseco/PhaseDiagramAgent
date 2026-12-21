@@ -27,7 +27,18 @@ class ProposeRequest(ControlRequest):
     instruction: Identifier
 
 
+class CodexProposalRequest(ControlRequest):
+    action: dict
+    context_version: Identifier
+    context_digest: Identifier | None = None
+
+
+class CodexReportRequest(ControlRequest):
+    plan_id: Identifier
+
+
 class DecisionRequest(ControlRequest):
+    operator: Literal["agent", "codex"] = "agent"
     decision: Literal["approve", "reject", "confirm_sensitive", "modify"]
     plan_id: Identifier
     state_version: Identifier
@@ -37,11 +48,12 @@ class DecisionRequest(ControlRequest):
 
 class RecoveryProposeRequest(ControlRequest):
     invocation_id: Identifier
-    resolution: Literal["verified_no_effect", "verified_registered_effects"]
+    resolution: Literal["verified_no_effect", "verified_registered_effects", "verified_abandoned_staging"]
     evidence_note: Identifier
     external_jobs: Literal["none_found", "registered_only", "not_applicable"]
-    output_inventory: Literal["checked_no_outputs", "registered_outputs"]
+    output_inventory: Literal["checked_no_outputs", "registered_outputs", "abandoned_local_staging"]
     external_cost: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    staging_directory: str | None = None
 
 
 class PauseRequest(ControlRequest):
@@ -86,6 +98,9 @@ class SkillPublishRequest(ControlRequest):
 MODELS = {
     "/phase/operations/resolve": OperationResolveRequest,
     "/phase/propose": ProposeRequest,
+    "/phase/codex/propose": CodexProposalRequest,
+    "/phase/codex/report": CodexReportRequest,
+    "/phase/codex/plot": ControlRequest,
     "/phase/recovery/transaction/resume": RecoveryTransactionResumeRequest,
     "/phase/decision": DecisionRequest,
     "/phase/recovery/propose": RecoveryProposeRequest,

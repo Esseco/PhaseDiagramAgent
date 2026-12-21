@@ -53,6 +53,17 @@ class FileBackedMockRemoteScheduler(MockRemoteScheduler):
         self.status_directory = Path(status_directory)
         self.status_directory.mkdir(parents=True, exist_ok=True)
 
+    def submit_verified(self, *, script_path, submission_token, expected_digest):
+        from phase_agent.tools.remote.dft_package import tree_digest
+
+        try:
+            matches = tree_digest(Path(script_path).parent) == expected_digest
+        except (OSError, ValueError):
+            matches = False
+        if not matches:
+            return {"status": "dft_package_mismatch"}
+        return self.submit(script_path=script_path, submission_token=submission_token)
+
     def submit(self, **kwargs):
         result = super().submit(**kwargs)
         self._save(result)

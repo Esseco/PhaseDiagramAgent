@@ -3,7 +3,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 from phase_agent.tools.workflows.attach_dft_preview import attach_dft_preview
-from phase_agent.tools.policy.execution_policy import build_agent_proposal
+from phase_agent.policies.execution_policy import build_agent_proposal
 from phase_agent.tools.budget.record_budget_usage import record_budget_usage
 
 
@@ -37,7 +37,12 @@ def _preview_with_complete_feedback(action, state, config):
             for row in rows
             if row.get("candidate_id") not in known
         )
-        errors.extend(coverage_errors(action, candidates))
+        from phase_agent.tools.workflows.validate_dft_agent_decisions import _is_direct_recovery_selection
+        selected = {row.get("candidate_id") for row in rows
+                    if row.get("action") in {"DFT_SINGLE_POINT", "DFT_RELAX"}}
+        from phase_agent.evidence.unknown_gs_dft import is_authorized_unknown_gs_scope
+        if not _is_direct_recovery_selection(state, selected) and not is_authorized_unknown_gs_scope(state, rows):
+            errors.extend(coverage_errors(action, candidates))
     prepared, preview_error = attach_dft_preview(action, state, config)
     if errors:
         detail = "DFT 身份或D/H审阅未通过：" + "; ".join(errors)
@@ -48,12 +53,15 @@ def _preview_with_complete_feedback(action, state, config):
 def prepare_dft_proposal(action, state, decision_state, config, *, agent_client=None, revise):
     from phase_agent.configuration.schema.python_environments import dft_environment_error
 
-    environment_error = dft_environment_error(action, config)
-    if environment_error:
-        return DFTProposalPreparation(deepcopy(action), state, environment_error)
+    if (config.get("history_dft") or {}).get("enabled") is not True:
+        environment_error = dft_environment_error(action, config)
+        if environment_error:
+            return DFTProposalPreparation(deepcopy(action), state, environment_error)
     prepared, error = _preview_with_complete_feedback(action, state, config)
     if not error or agent_client is None:
         if not error and prepared is not None:
+            if environment_error := dft_environment_error(prepared, config):
+                return DFTProposalPreparation(deepcopy(action), state, environment_error)
             # The first approval is for the scientific DFT decision.  Keep the
             # selection preview for the decision record, but defer batch input
             # generation until that decision is approved.
@@ -109,6 +117,8 @@ def prepare_dft_proposal(action, state, decision_state, config, *, agent_client=
     if error:
         return DFTProposalPreparation(deepcopy(action), state, error)
     if prepared:
+        if environment_error := dft_environment_error(prepared, config):
+            return DFTProposalPreparation(deepcopy(revised_action), state, environment_error)
         parameters = prepared.setdefault("parameters", {})
         preview = parameters.pop("dft_input_preview", None)
         if preview is not None:

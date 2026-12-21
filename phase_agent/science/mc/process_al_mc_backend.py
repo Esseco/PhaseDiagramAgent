@@ -1,4 +1,4 @@
-"""适配 MLIP MC 的 Process_AL_MC 后端。"""
+"""适配 MLIP MC 的 mlip_kit.layered_mc 后端。"""
 
 from phase_agent.science.mlip.run_mace_subprocess import run_mace_with_py_mace
 
@@ -22,7 +22,7 @@ def process_al_mc_backend(
     result["restart_mode"] = "new_segment_from_structure"
     result["strict_chain_resume"] = False
     result["resume_note"] = (
-        "Process_AL_MC restarts from the supplied structure; it does not restore the exact Markov-chain state."
+        "mlip_kit.layered_mc restarts from the supplied structure; it does not restore the exact Markov-chain state."
         if checkpoint
         else None
     )

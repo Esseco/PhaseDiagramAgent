@@ -19,7 +19,7 @@ def test_epoch_action_and_waived_results_are_explicit():
     assert "生成微调训练输入" in text
     assert "下一步" in text and "同意" in text
     assert "仍需回收 0；未回传但不再等待 1" in text
-    assert "12314.7" in text
+    assert "12314.7" not in text
     assert state == before
 
 
@@ -31,7 +31,7 @@ def test_prepared_training_reports_submission_not_another_proposal():
     text = format_progress({"active_model_version": "test", "remote_finetune_jobs": {
         "job": {"original_model_version": "test", "status": "inputs_prepared",
                 "directory": "synthetic-training", "activated": False}}})
-    assert "微调输入已准备" in text
+    assert "微调输入已生成" in text
     assert "在inputs内提交 GPU.sh" in text
     assert "synthetic-training" in text
     assert "由 Agent 检查已有结果" not in text

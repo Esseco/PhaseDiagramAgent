@@ -94,3 +94,90 @@ def test_subgraph_retention_is_bounded_and_protects_old_interrupt(tmp_path):
         )
         assert interrupted.pending_writes[0][2] == "pending-approval"
         assert saver.get_tuple(root) is not None
+
+
+def test_read_only_session_skips_payload_scan_but_write_collects(tmp_path, monkeypatch):
+    from phase_agent.persistence import compact_checkpoints as module
+
+    path = str(tmp_path / "history.sqlite")
+    config = {"configurable": {"thread_id": "project", "checkpoint_ns": ""}}
+    with CompactSqliteSaver.from_conn_string(path) as saver:
+        saved = saver.put(config, checkpoint(1), {"source": "loop"}, {})
+    calls = []
+    original = module.collect_payloads
+
+    def count(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(module, "collect_payloads", count)
+    with CompactSqliteSaver.from_conn_string(path) as saver:
+        assert saver.get_tuple(saved).checkpoint == checkpoint(1)
+    assert calls == []
+    with CompactSqliteSaver.from_conn_string(path) as saver:
+        saver.put(saved, checkpoint(2), {"source": "loop"}, {})
+    assert calls == [1]
+
+
+def test_prune_history_retires_superseded_lifecycle_threads_and_collects_payloads(tmp_path):
+    from phase_agent.persistence.lifecycle_routes import (
+        activate_lifecycle_thread,
+        fresh_lifecycle_thread,
+    )
+
+    path = str(tmp_path / "lifecycle.sqlite")
+    base = "project-scientific-lifecycle-v2"
+    old_fresh = fresh_lifecycle_thread(base, "inv-old")
+    active_fresh = fresh_lifecycle_thread(base, "inv-new")
+    unrelated = "other-project-thread"
+    with CompactSqliteSaver.from_conn_string(path, maintain_history=False) as saver:
+        saver.put(
+            {"configurable": {"thread_id": base, "checkpoint_ns": ""}},
+            {**checkpoint(1), "channel_values": {"state": {"tasks": [{"blob": "a" * 5000}]}}},
+            {"source": "loop"},
+            {},
+        )
+        saver.put(
+            {"configurable": {"thread_id": old_fresh, "checkpoint_ns": ""}},
+            {**checkpoint(2), "channel_values": {"state": {"tasks": [{"blob": "b" * 5000}]}}},
+            {"source": "loop"},
+            {},
+        )
+        saver.put(
+            {"configurable": {"thread_id": active_fresh, "checkpoint_ns": ""}},
+            {**checkpoint(3), "channel_values": {"state": {"tasks": [{"blob": "c" * 5000}]}}},
+            {"source": "loop"},
+            {},
+        )
+        saver.put(
+            {"configurable": {"thread_id": unrelated, "checkpoint_ns": ""}},
+            checkpoint(4),
+            {"source": "loop"},
+            {},
+        )
+        newer_orphan = fresh_lifecycle_thread(base, "inv-crashed-before-route")
+        saver.put(
+            {"configurable": {"thread_id": newer_orphan, "checkpoint_ns": ""}},
+            checkpoint(5),
+            {"source": "loop"},
+            {},
+        )
+        activate_lifecycle_thread(saver.conn, base, active_fresh)
+    with CompactSqliteSaver.from_conn_string(path, history_keep=3) as saver:
+        threads = {
+            row[0] for row in saver.conn.execute("SELECT DISTINCT thread_id FROM checkpoints")
+        }
+        assert threads == {base, old_fresh, active_fresh, unrelated, newer_orphan}
+    with CompactSqliteSaver.from_conn_string(path, maintain_history=False) as saver:
+        threads = {
+            row[0] for row in saver.conn.execute("SELECT DISTINCT thread_id FROM checkpoints")
+        }
+        assert threads == {active_fresh, unrelated, newer_orphan}
+        assert (
+            saver.get_tuple({"configurable": {"thread_id": active_fresh, "checkpoint_ns": ""}})
+            is not None
+        )
+        assert (
+            saver.get_tuple({"configurable": {"thread_id": unrelated, "checkpoint_ns": ""}})
+            is not None
+        )

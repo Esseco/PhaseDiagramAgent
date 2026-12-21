@@ -16,7 +16,14 @@ def test_pending_worker_evidence_survives_without_marking_completed(tmp_path):
     (worker / "pool/unreferenced.vasp").write_text("not referenced")
     (out / "mc_occupations.bin").write_bytes(b"occupation")
     (out / "result.json").write_text(
-        json.dumps({"outputs": {"pool_summary": [{"structure_file": "rank_0.vasp"}]}})
+        json.dumps(
+            {
+                "outputs": {
+                    "structure_path": str(worker / "pool/rank_0.vasp"),
+                    "pool_summary": [{"structure_file": "rank_0.vasp"}],
+                }
+            }
+        )
     )
     (out / "task.finished.json").write_text("{}")
     task = {
@@ -67,13 +74,12 @@ def test_new_package_records_actual_controller_sources_and_rejects_old_runtime(t
     root = Path(result["directory"])
     manifest = json.loads((root / "batch.json").read_text())
     with zipfile.ZipFile(root / "inputs.zip") as z:
-        for name, digest in manifest["runtime_source_checksums"].items():
-            assert (
-                hashlib.sha256(
-                    z.read("runtime/phase_agent/tools/relax_mc_batch/" + name)
-                ).hexdigest()
-                == digest
-            )
+        checksums = manifest["runtime_source_checksums"]
+        assert {"run.py", "dependencies.py", "hpc_policy.py"} <= checksums.keys()
+        for name, digest in checksums.items():
+            package = "slurm" if name == "hpc_policy.py" else "relax_mc_batch"
+            source = z.read(f"runtime/phase_agent/tools/{package}/{name}")
+            assert hashlib.sha256(source).hexdigest() == digest
     # Reuse validation runs before any manager/config or preparation access.
     manifest.pop("runtime_source_checksums")
     (root / "batch.json").write_text(json.dumps(manifest))

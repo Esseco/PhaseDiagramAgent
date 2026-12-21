@@ -1,6 +1,7 @@
 """Reconstruct approved Co/Cr selections privately; never submit or run DFT."""
 
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 import json
@@ -51,7 +52,6 @@ def test_original_selected_tasks_approval_to_current_input_without_new_decision(
             for t in tasks
         },
     }
-    before = deepcopy(state)
     geometries = {}
     with zipfile.ZipFile(handoff["upload_archive"]) as archive:
         for task in source_tasks:
@@ -59,6 +59,11 @@ def test_original_selected_tasks_approval_to_current_input_without_new_decision(
             geometries[task["task_id"]] = archive.read(
                 relative.with_name("initial_structure.vasp").as_posix()
             )
+    for task in tasks:
+        path = tmp_path / (task["task_id"] + ".vasp")
+        path.write_bytes(geometries[task["task_id"]])
+        task["structure_path"] = str(path)
+        task["input_structure_sha256"] = sha256(path.read_bytes()).hexdigest()
     calls = []
 
     def generate(task, **kwargs):
@@ -66,7 +71,7 @@ def test_original_selected_tasks_approval_to_current_input_without_new_decision(
         for name in ("POSCAR", "initial_structure.vasp"):
             (folder / name).write_bytes(geometries[task["task_id"]])
         for name in ("INCAR", "KPOINTS", "POTCAR", "workflow.py"):
-            (folder / name).write_text("fake scientific input; never execute")
+            (folder / name).write_text("# fake scientific input; never execute")
         calls.append(task["task_id"])
         return {"outputs": {"generator": "atomate"}}  # Simulated external adapter response.
 
@@ -95,6 +100,18 @@ def test_original_selected_tasks_approval_to_current_input_without_new_decision(
         "effective_config": config,
         "manager": SimpleNamespace(data={}),
     }
+    # Archived selections predate the exact-frame gate. They cannot authorize DFT.
+    blocked = prepare_dft_upload_batches(
+        action={"target_ids": [t["task_id"] for t in tasks]}, context=context
+    )
+    assert blocked["reason"] == "dft_extrapolation_unknown"
+    assert blocked["detail"] == "exact_frame_monitor_unavailable" and not calls
+    # Simulate the current sampling adapter only for the packaging contract.
+    state["remote_dft_sampling"] = {"synthetic": {
+        "status": "accepted", "model_version": source_tasks[0]["model_version"],
+        "selected": [{"structure_sha256": t["input_structure_sha256"]} for t in tasks],
+    }}
+    before = deepcopy(state)
     result = prepare_dft_upload_batches(
         action={"target_ids": [t["task_id"] for t in tasks]}, context=context
     )
@@ -102,7 +119,7 @@ def test_original_selected_tasks_approval_to_current_input_without_new_decision(
     assert set(calls) == {t["task_id"] for t in source_tasks} and len(calls) == count
     assert len(result["state"]["tasks"]) == count and state == before
     deliveries = result["handoffs"]
-    assert len(deliveries) == 1
+    assert len(deliveries) == 1 and deliveries[0]["requires_dft_confirmation"]
     folder = Path(deliveries[0]["folder"])
     assert folder.name.endswith("_input")
     assert {p.name for p in folder.iterdir()} == {

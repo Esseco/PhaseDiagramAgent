@@ -175,6 +175,10 @@ def test_dft_batch_builds_only_shared_upload_package(tmp_path, monkeypatch, pack
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr("phase_agent.persistence.shared_dft.reusable_results", lambda *a, **k: [])
+    monkeypatch.setattr(
+        "phase_agent.evidence.dft_extrapolation.candidate_extrapolation",
+        lambda *args: {"status": "normal"},
+    )
 
     def inputs(task, **kwargs):
         folder = Path(task["work_directory"])

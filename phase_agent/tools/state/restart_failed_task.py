@@ -2,26 +2,36 @@
 
 from copy import deepcopy
 import hashlib
-from phase_agent.tools.budget.reserve_budget import reserve_budget
+from phase_agent.evidence.task_failure_facts import next_retry, retryable_tasks
+from phase_agent.tools.budget.reserve_budget import reserve_owned_budget
 
 
-def restart_failed_task(state, task_id, *, budget_limits, config_version, max_retries=1):
-    current = deepcopy(state)
-    original = next(
-        (row for row in current.get("tasks") or [] if row.get("task_id") == task_id), None
-    )
+def restart_failed_task(
+    state, task_id, *, budget_limits, config_version, max_retries=1, _batch=None
+):
+    # The handler owns a single private copy and its eligibility index for the entire batch.
+    current = state if _batch is not None else deepcopy(state)
+    eligible = _batch if _batch is not None else retryable_tasks(current)
+    original = eligible.get(task_id)
     if original is None:
-        return {"status": "rejected", "reason": "task_not_found", "state": current}
-    if original.get("status") not in {"failed", "timeout"}:
+        previous = next(
+            (row for row in current.get("tasks") or [] if row.get("task_id") == task_id), None
+        )
+        if previous is None:
+            return {"status": "rejected", "reason": "task_not_found", "state": current}
+        if previous.get("dft_discarded"):
+            return {"status": "rejected", "reason": "retry_limit", "state": current}
+        _, key = next_retry(previous)
+        if key and any(row.get("task_key") == key for row in current["tasks"]):
+            return {"status": "already_prepared", "state": current}
         return {"status": "rejected", "reason": "task_not_retryable", "state": current}
-    retry = int(original.get("retry_index", 0)) + 1
+    retry, key = next_retry(original)
+    if not key:
+        return {"status": "rejected", "reason": "task_not_retryable", "state": current}
     if retry > int(max_retries):
         return {"status": "rejected", "reason": "retry_limit", "state": current}
-    key = f"{original['task_key']}:retry:{retry}"
-    if any(row.get("task_key") == key for row in current.get("tasks") or []):
-        return {"status": "already_prepared", "state": current}
     cost = float(original.get("planned_relative_cost", original.get("budget", 0)) or 0)
-    reservation = reserve_budget(
+    reservation = reserve_owned_budget(
         current,
         task_key=key,
         stage=original["stage"],
@@ -47,6 +57,7 @@ def restart_failed_task(state, task_id, *, budget_limits, config_version, max_re
             "slurm_batch_id",
             "slurm_array_index",
             "input_path",
+            "task_checksum",
             "result_path",
             "outputs",
             "result",

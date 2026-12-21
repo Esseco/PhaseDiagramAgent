@@ -1,5 +1,5 @@
 import json
-from phase_agent.graphs.batch_recovery_graph import recover_batch_stages
+from phase_agent.graphs.recovery.batch_recovery_graph import recover_batch_stages
 from phase_agent.graphs.node_trace import append_node_trace
 
 
@@ -25,7 +25,7 @@ def test_partial_restart_and_failure_reports(tmp_path):
     assert report["dft_single_point"]["waived_ids"] == ["d1"]
     assert report["deep_search"]["status"] == "failures_require_review"
     from phase_agent.persistence.compact_checkpoints import CompactSqliteSaver as SqliteSaver
-    from phase_agent.graphs.batch_recovery_graph import build_batch_recovery_graph
+    from phase_agent.graphs.recovery.batch_recovery_graph import build_batch_recovery_graph
 
     with SqliteSaver.from_conn_string(
         str(tmp_path / "langgraph_batches.sqlite"), maintain_history=False
@@ -61,3 +61,25 @@ def test_batch_child_is_visible():
     assert "agent|scientific_workflow|observe|batch_recovery" in dict(
         build_studio_graph(lambda *_: "unused").get_subgraphs(recurse=True)
     )
+
+
+def test_identical_wait_is_read_only_and_uncertain_submission_is_not_waived(tmp_path):
+    import sqlite3
+    from phase_agent.policies.workflow_policy import active_tasks
+
+    task = {"task_id": "d", "stage": "dft_single_point", "status": "submitted",
+            "recovery_wait_waived": True}
+    state = {"tasks": [task]}
+    path = tmp_path / "state.json"
+    assert recover_batch_stages(state, path)["dft_single_point"]["waived_ids"] == ["d"]
+    assert active_tasks(state) == [task]
+    task["status"] = "submission_unknown"
+    report = recover_batch_stages(state, path)
+    assert report["dft_single_point"]["waiting_ids"] == ["d"]
+    task["status"] = "running"
+    task.pop("recovery_wait_waived")
+    report = recover_batch_stages(state, path)
+    with sqlite3.connect(tmp_path / "langgraph_batches.sqlite") as conn:
+        count = conn.execute("SELECT count(*) FROM checkpoints").fetchone()
+        assert recover_batch_stages(state, path) == report
+        assert conn.execute("SELECT count(*) FROM checkpoints").fetchone() == count

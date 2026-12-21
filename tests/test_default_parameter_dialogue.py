@@ -9,13 +9,13 @@ from phase_agent.configuration.schema.validate_search_config import validate_sea
 def test_reviewed_four_member_committee_defaults_and_main_model():
     config = default_mace_committee_config(foundation_model="mace-mh-1.model")
     assert config["main_model_index"] == 0
-    assert [row["loss"] for row in config["committee"]] == [
-        "huber", "stress", "universal", "l1l2energyforces"
-    ]
-    assert [row["energy_weight"] for row in config["committee"]] == [10, 1, 10, 5]
-    assert [row["forces_weight"] for row in config["committee"]] == [10, 10, 3, 5]
-    assert [row["stress_weight"] for row in config["committee"]] == [1, 1, 1, 0]
-    assert [row["lr"] for row in config["committee"]] == [1e-3, 7.5e-4, 5e-4, 1.25e-3]
+    assert config["training"]["multiheads_finetuning"] is True
+    assert config["training"]["default_dtype"] == "float32"
+    assert [row["loss"] for row in config["committee"]] == ["universal"] * 4
+    assert [row["energy_weight"] for row in config["committee"]] == [10] * 4
+    assert [row["forces_weight"] for row in config["committee"]] == [10] * 4
+    assert [row["stress_weight"] for row in config["committee"]] == [1] * 4
+    assert [row["lr"] for row in config["committee"]] == [1e-4] * 4
     assert [row["seed"] for row in config["committee"]] == [2026, 2027, 2028, 2029]
 
 

@@ -21,7 +21,21 @@ def test_invalid_mode_creates_nothing(tmp_path):
     assert not (tmp_path / "project").exists()
 
 
-@pytest.mark.parametrize("name", ["workflow_state/state.json", "agent_memory/chat.json", "submissions/job.json", "analysis_outputs/result.csv", "state.json", "phase_data.json"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "workflow_state/state.json",
+        "agent_memory/chat.json",
+        "submissions/job.json",
+        "analysis_outputs/result.csv",
+        "state.json",
+        "phase_data.json",
+        ".phase/state.json",
+        ".phase/ledger.json",
+        "runs/job.json",
+        "outputs/epoch1/result.csv",
+    ],
+)
 def test_new_project_rejects_previous_runtime_facts_without_modifying_them(tmp_path, name):
     root = tmp_path / "project"
     prior = root / name
@@ -32,18 +46,23 @@ def test_new_project_rejects_previous_runtime_facts_without_modifying_them(tmp_p
     assert prior.read_text(encoding="utf-8") == "existing scientific record"
     assert not (root / "agent_runtime.json").exists()
     assert not (root / "parameters").exists()
+    assert not (root / "inputs/search_config.json").exists()
+    assert not (root / ".phase/config_session.json").exists()
+    assert not (tmp_path / "registry.json").exists()
 
 
-def test_new_project_accepts_reference_structures_and_stays_unconfirmed(tmp_path):
+@pytest.mark.parametrize("folder", ["structures/reference_structures", "inputs/references"])
+def test_new_project_accepts_reference_structures_and_stays_unconfirmed(tmp_path, folder):
     root = tmp_path / "project"
-    reference = root / "structures/reference_structures/O3.vasp"
+    reference = root / folder / "O3.vasp"
     reference.parent.mkdir(parents=True)
     reference.write_text("user supplied reference", encoding="utf-8")
-    create_project(root, registry=tmp_path / "registry.json")
-    session = json.loads((root / "parameters/config_session.json").read_text(encoding="utf-8"))
+    runtime = create_project(root, registry=tmp_path / "registry.json")
+    settings = json.loads(runtime.read_text(encoding="utf-8"))
+    session = json.loads((root / settings["config_session_path"]).read_text(encoding="utf-8"))
     assert session["status"] == "draft"
     assert not session.get("confirmed_snapshot")
     assert session["config"]["system"]["constraints"]["TM_ratio"] == {}
     assert session["config"]["mlip"]["model_path"] is None
-    assert not (root / "workflow_state/state.json").exists()
+    assert not (root / settings["state_path"]).exists()
     assert reference.read_text(encoding="utf-8") == "user supplied reference"

@@ -54,7 +54,10 @@ def setup_original(tmp_path, project="O3-1ele-NaCrO2"):
     handoff = next(
         b["handoff"]
         for b in saved["slurm_batches"]
-        if b.get("handoff") and Path(b["handoff"]["folder"]).name == "epoch0_DFTSP_Batch01"
+        if b.get("handoff") and (
+            Path(b["handoff"]["folder"]).name == "epoch0_DFTSP_Batch01"
+            or Path(b["handoff"]["folder"]).parts[-4:] == ("epoch0", "delivery", "transfers", "DFTSP_Batch01")
+        )
     )
     selected = [
         b
@@ -76,6 +79,14 @@ def setup_original(tmp_path, project="O3-1ele-NaCrO2"):
     with zipfile.ZipFile(h["upload_archive"]) as z:
         for task in state["tasks"]:
             relative = Path(task["input_path"]).relative_to(Path(h["import_directory"])).as_posix()
+            # Replay the pre-collection layout from the frozen archive. Later
+            # local organization added calculations/ and settled the live tasks.
+            if relative not in z.namelist() and relative.startswith("calculations/"):
+                relative = relative.removeprefix("calculations/")
+                task["input_path"] = str(Path(h["import_directory"]) / relative)
+            frozen_task = json.loads(z.read(relative))
+            assert frozen_task["task_id"] == task["task_id"]
+            task["status"] = "pending"
             target = Path(task["input_path"])
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(z.read(relative))
@@ -212,10 +223,12 @@ def test_original_full_batch_collection_analysis_idempotence(tmp_path, monkeypat
     with zipfile.ZipFile(output / "recovered.results.zip") as z:
         assert sum(n.endswith("/result.json") for n in z.namelist()) == count
         assert not any(n.endswith(("OUTCAR", "POTCAR", ".sh", ".py", ".zip")) for n in z.namelist())
-    shutil.copytree(output, derived["return_directory"], dirs_exist_ok=True)
-    assert has_registered_return(state)
     text = "\n".join(waiting_file_lines(state))
     assert "仅回收" in text and derived["folder"] in text and "独立目录" not in text
+    shutil.copytree(output, derived["return_directory"], dirs_exist_ok=True)
+    assert has_registered_return(state)
+    arrived = "\n".join(waiting_file_lines(state))
+    assert derived["return_directory"] in arrived and "sbatch" not in arrived
     collected = RemoteBatchRunner(
         tmp_path / "unused", worker_command=[]
     ).collect_results_with_report(state)
@@ -380,8 +393,13 @@ def test_shipped_entry_runs_in_isolated_python_without_installed_agent(tmp_path)
         encoding="utf-8",
     )
     assert result.returncode == 2, result.stderr
-    report = json.loads(result.stdout)
-    assert report["science_submissions"] == 0 and len(report["recovered_task_ids"]) == 1
+    summary = json.loads(result.stdout)
+    assert summary["failure_step"] == "return_collection"
+    assert summary["resume_from"] == "verify_result_receipt"
+    with zipfile.ZipFile(remote.with_name(remote.name[:-6] + "_output") / "diagnostics.zip") as z:
+        report = json.loads(z.read("recovery_status.json"))
+    assert report["science_submissions"] == 0
+    assert report["recovered_task_ids"] == [plan["tasks"][0]["expected"]["task_id"]]
     with zipfile.ZipFile(
         remote.with_name(remote.name[:-6] + "_output") / "recovered.results.zip"
     ) as z:

@@ -1,4 +1,4 @@
-"""Bridge the shared Py-Code Fe/Mn diagnostic to portable DFT JSON labels."""
+"""Record mat-core Fe/Mn diagnostics in portable DFT JSON labels."""
 
 from copy import deepcopy
 import hashlib
@@ -17,7 +17,7 @@ def extract_magnetic_diagnostics(directory, parsed):
         return {"status": "unknown", "reason": "final_structure_unavailable"}
     elements = [site.specie.symbol for site in structure]
     try:
-        from Process_Vasp import read_dft_magnetic_data
+        from mat_core.vasp import read_dft_magnetic_data
 
         report = read_dft_magnetic_data(
             directory, structure=structure, parameters=getattr(parsed, "parameters", {}) or {}

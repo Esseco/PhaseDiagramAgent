@@ -1,6 +1,6 @@
 """Render workflow responses without HTTP, runtime assembly or state writes."""
 
-from phase_agent.decisions.agent.dialogue_contract import DIALOGUE_STATUSES
+from phase_agent.agents.common.dialogue_contract import DIALOGUE_STATUSES
 import os
 from pathlib import Path
 
@@ -21,13 +21,10 @@ def _current_completed_mc_recovery_line(state):
         ):
             continue
         members = [
-            row
-            for row in state.get("tasks") or []
-            if row.get("relax_mc_bundle_id") == bundle_id
+            row for row in state.get("tasks") or [] if row.get("relax_mc_bundle_id") == bundle_id
         ]
         if not members or any(
-            row.get("status") in {"pending", "running", "submitted", "unknown"}
-            for row in members
+            row.get("status") in {"pending", "running", "submitted", "unknown"} for row in members
         ):
             continue
         summary = batch.get("result_summary") or {}
@@ -118,7 +115,33 @@ def _is_model_failure_proposal(proposal):
 def format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
     from phase_agent.runtime.response_preferences import detailed_response
 
-    proposal = result.get("agent_proposal") or {}
+    proposal = result.get("agent_proposal") or next(
+        (
+            event["agent_proposal"]
+            for event in reversed(result.get("events") or [])
+            if event.get("agent_proposal")
+        ),
+        {},
+    )
+    if result.get("status") == "awaiting_approval":
+        # Audit events omit large previews. Display the matching authoritative
+        # pending proposal, including its exact targets, cost and approval scope.
+        action = proposal.get("raw_action") or {}
+        task_key = action.get("task_key")
+        matches = [
+            row["agent_proposal"]
+            for row in (
+                (result.get("state") or {}).get("pending_execution_policies") or {}
+            ).values()
+            if task_key
+            and ((row.get("agent_proposal") or {}).get("raw_action") or {}).get("task_key")
+            == task_key
+            and ((row.get("agent_proposal") or {}).get("raw_action") or {}).get("tool")
+            == action.get("tool")
+        ]
+        if len(matches) == 1:
+            proposal = matches[0]
+            result = {**result, "agent_proposal": proposal}
     if result.get("status") == "awaiting_approval" and _is_model_failure_proposal(proposal):
         return "旧建议由模型回复失败产生，不是暂停决策。请说“继续”重新获取有效方案；未执行任务。"
     proposed_tool = proposal.get("recommended_action") or (proposal.get("raw_action") or {}).get(
@@ -270,6 +293,12 @@ def format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
 
 def _with_refresh_completion(result, reply):
     """Keep this turn's verified refresh facts beside its next approval."""
+    proposal = result.get("agent_proposal") or {}
+    if (proposal.get("strategic_review") or {}).get("status") == "awaiting_human_input":
+        reply = (
+            "方向审阅：请给 Strategic 提出建议；本次接受方向不执行计算，之后还需单独批准具体动作。\n"
+            + reply
+        )
     facts = result.get("completed_refresh") or next(
         (
             event["completed_refresh"]
@@ -319,9 +348,7 @@ def _with_refresh_completion(result, reply):
                 lines.append("确认范围：" + review_card(*match)["approval_boundary"])
     if not state.get("pending_execution_policies"):
         if result.get("followup_error") or result.get("followup_note"):
-            lines.append(
-                "方案说明：" + str(result.get("followup_note") or result["followup_error"])
-            )
+            lines.append("原因：" + str(result.get("followup_note") or result["followup_error"]))
             lines.append(
                 "下一步：下一步方案尚未准备成功，当前尚无待批准方案；请处理上述问题后重新请求下一步方案。"
             )
@@ -414,6 +441,7 @@ def _format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
         if current_state:
             from phase_agent.tools.state.execution_receipts import recovery_report
             from phase_agent.tools.state.task_waiting import active_pending_tasks
+            from phase_agent.tools.workflows.recover_saved_results import recovery_candidate
 
             try:
                 current_report = recovery_report(state_path, current_state)
@@ -425,6 +453,13 @@ def _format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
                 and not current_state.get("pending_execution_recoveries")
                 and active_pending_tasks(current_state.get("tasks") or [])
             ):
+                candidate = recovery_candidate(current_state)
+                if candidate.get("pending"):
+                    from phase_agent.graphs.dialogue.saved_control import (
+                        recovery_confirmation_reply,
+                    )
+
+                    return recovery_confirmation_reply(current_state)
                 from phase_agent.graphs.dialogue.saved_control import active_task_wait_reply
 
                 waiting = active_task_wait_reply(current_state)
@@ -507,8 +542,10 @@ def _format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
                 "下一步：查看具体目标后批准、修改或拒绝；本次未创建任务或输入。"
                 "批准仅准备本批输入，不提交计算；首批结果与历史方案保留。"
             )
-        rows = preview["candidates"]
+        reuse = preview.get("reused_results") or {}
+        rows = [r for r in preview["candidates"] if r.get("structure_sha256") not in reuse]
         relax = sum(r["operation"] == "relax" for r in rows)
+        reuse_note = f"另有 {len(reuse)} 条已完成的同帧结果绑定复用。\n" if reuse else ""
         seconds = (preview.get("runtime_budget") or {}).get("serial_seconds")
         timing = (
             f"串行耗时粗估 {seconds / 3600:.1f} 小时（不含排队）"
@@ -518,17 +555,15 @@ def _format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
         return (
             f"当前：{preview['new_model_version']} 已激活，结构刷新待批准。\n"
             f"首批：弛豫 {relax}、单点 {len(rows) - relax}；暂缓 {preview['deferred']}。\n"
-            "标准：<1 meV/atom弛豫，1–10单点，>10按Na×相抽样10%。\n"
-            f"预计相对成本 {preview['initial_cost']:.1f}；最多追加一轮弛豫 "
-            f"{preview['maximum_supplemental_count']} 个、成本上限 {preview['maximum_supplemental_cost']:.1f}。\n"
-            "补充标准：新Ehull<1，或1–10且最大原子力>0.1 eV/Å；已弛豫项不再追加。\n"
+            f"{reuse_note}"
+            "标准：<1 meV/atom弛豫，1–10全部单点且受力>0.1 eV/Å弛豫，>10全部单点且受力>0.2 eV/Å弛豫。\n"
             f"未覆盖的分层 {len(preview['coverage_gaps'])} 个；{timing}，单点成本暂按弛豫上界。\n"
-            "同意仅批准首批输入生成；回收后若需补充，按具体目标另行审批。\n"
+            "同意仅批准首批输入生成；回收后直接展示新模型 branch 生成方案。\n"
             "仅生成超算输入；你提交GPU.sh并回传results。不本机计算。"
         )
     if refresh and refresh.get("status") != "completed":
         if refresh.get("status") == "waiting_results":
-            from phase_agent.analysis.state.workflow_blockers import (
+            from phase_agent.evidence.workflow_blockers import (
                 refresh_result_facts,
             )
 
@@ -560,18 +595,43 @@ def _format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
                 reason = result.get("reason") or next(
                     (e.get("reason") for e in reversed(events) if e.get("reason")), None
                 )
-                return "\n".join([brief_chat_state(state), *([str(reason)] if reason else [])])
+                return "\n".join(
+                    [
+                        brief_chat_state(state),
+                        *(
+                            [
+                                "原因：" + str(reason),
+                                "下一步：补齐上述相图或结果证据后再核对；已有结果保留，不重复生成刷新输入。",
+                            ]
+                            if reason
+                            else []
+                        ),
+                    ]
+                )
             return "\n".join([brief_chat_state(state), *waiting_file_lines(state)])
         reason = result.get("reason") or next(
             (e.get("reason") for e in reversed(events) if e.get("reason")), None
         )
         if reason:
-            return "当前：新模型结构刷新。\n" + str(reason)
+            return (
+                "当前：新模型结构刷新。\n"
+                + ("" if str(reason).startswith(("结果：", "原因：")) else "原因：")
+                + str(reason)
+                + (
+                    ""
+                    if "\n下一步：" in str(reason)
+                    else "\n下一步：按上述原因补齐刷新条件，再恢复原方案；模型切换和已有结果保留。"
+                )
+            )
     text = _workflow_reply_body(result, state_path, verbose=verbose)
     if result.get("followup_error") or result.get("followup_note"):
-        text += "\n下一步方案暂未准备成功；已生成结果保留，未执行后续任务。"
-        if verbose:
-            text += "\n" + str(result.get("followup_error") or result.get("followup_note"))
+        text = "\n".join(
+            line for line in text.splitlines() if not line.startswith(("建议：", "下一步："))
+        )
+        text += "\n原因：下一步方案暂未准备成功：" + str(
+            result.get("followup_error") or result.get("followup_note")
+        )
+        text += "\n下一步：按上述原因补齐具体方案后再审批；已有生成结果保留，无需重做，当前没有待批准的后续方案。"
     if not result.get("post_dft_review") and result.get("status") in {
         "confirmation_required",
         "awaiting_remote_training",
@@ -593,7 +653,15 @@ def _format_workflow_reply(result: dict, state_path, *, verbose=None) -> str:
 
 def _with_post_dft_reply(result, text, *, verbose):
     """Reuse round-scoped analysis at the common presentation boundary."""
+    if result.get("status") == "awaiting_remote_training" or (
+        result.get("status") != "awaiting_approval"
+        and any(row.get("final_action") for row in [result, *(result.get("events") or [])])
+    ):
+        # A delivery/execution receipt supersedes its pre-approval review.
+        # A newly proposed follow-up retains its own scientific assessment.
+        return text
     from phase_agent.runtime.post_dft_presentation import (
+        magnetic_distribution_lines,
         post_dft_lines,
         post_dft_review_lines,
         reply_assessment,
@@ -614,12 +682,14 @@ def _with_post_dft_reply(result, text, *, verbose):
     assessment, summary = "", ""
     if round_assessment:
         assessment = post_dft_lines(state, assessment=round_assessment)
+        summary = magnetic_distribution_lines(state, round_assessment["scope"])
         from phase_agent.analysis.feedback.dft_magnetic_tables import magnetic_chat_summary
 
         if verbose:
-            summary = magnetic_chat_summary(
+            checks = magnetic_chat_summary(
                 state, task_ids=set(round_assessment["recovered_task_ids"]), verbose=True
             )
+            summary = "\n".join(part for part in (summary, checks) if part)
     review = post_dft_review_lines(
         review_action,
         verbose=verbose,
@@ -635,7 +705,7 @@ def _with_post_dft_reply(result, text, *, verbose):
 def _compact_post_dft_reply(assessment, magnetic, review, action_text):
     """Show the round metrics and next action; full reports remain on disk."""
     visible = assessment.splitlines()[:4]
-    return "\n\n".join(part for part in ("\n".join(visible), action_text) if part)
+    return "\n\n".join(part for part in ("\n".join(visible), magnetic, action_text) if part)
 
 
 def _workflow_reply_body(result: dict, state_path, *, verbose=False) -> str:
@@ -661,6 +731,20 @@ def _workflow_reply_body(result: dict, state_path, *, verbose=False) -> str:
             if reason
             else "\n流程未提供具体原因，请查看完整记录中的审批与执行结果。"
         )
+    if isinstance(result, dict) and result.get("status") == "dft_failure_review":
+        lines = []
+        for report in result.get("dft_failure_reviews") or []:
+            batch = report["batch"]
+            lines.append(f"DFT 失败：已回收 {batch['returned_count']} 项中失败 {batch['failed_count']} 项；"
+                         f"本批可计入总数 {batch['eligible_count']}，尚未结束 {batch['pending_count']} 项。"
+                         "失败数已达到或超过 20% 门槛，暂停后续计算并交由 Agent 分析；未回收不算失败，未自动重试。")
+            diagnosis = report.get("diagnosis")
+            if diagnosis:
+                lines.append("Simulation 调查：" + diagnosis["assessment"])
+                lines.append("证据限制：" + diagnosis["limitations"])
+            else:
+                lines.append("Simulation 诊断尚不可用；已保留诊断请求和失败证据，不能推断原因。")
+        return "\n".join(lines)
     if isinstance(result, dict) and result.get("status") == "awaiting_dft_recovery_decision":
         return _dft_recovery_question_reply(result)
     if verbose or not isinstance(result, dict):
@@ -702,9 +786,10 @@ def _workflow_reply_body(result: dict, state_path, *, verbose=False) -> str:
                 )
             params = proposal.get("action_parameters") or {}
             preview = params.get("dft_selection_preview") or params.get("dft_input_preview") or {}
-            if not preview.get("task_count"):
+            replacements = preview.get("history_replacements") or []
+            if not preview.get("task_count") and not replacements:
                 return "DFT 旧方案缺少结构数量与成本预览，暂不可批准。请说“继续”刷新方案。"
-            if not preview.get("selected_structures"):
+            if not preview.get("selected_structures") and not replacements:
                 return "当前是旧 DFT 方案，缺少 Na/相/Ehull 清单及新版采点信息。请说“继续”刷新，未执行任务。"
             text = text.replace(
                 "建议：`select_dft_candidates`",
@@ -715,6 +800,10 @@ def _workflow_reply_body(result: dict, state_path, *, verbose=False) -> str:
                 ),
             )
             selected = preview.get("selected_structures") or []
+            if replacements:
+                text += "\n历史训练替换（原候选 → 历史结构）：\n" + "\n".join(
+                    f"- {row['candidate_id']} → {row['history_record_id']}" for row in replacements
+                )
             if params.get("plan_revision_notice"):
                 text += "\n方案修订：" + params["plan_revision_notice"]
             if selected:
@@ -845,18 +934,26 @@ def _dft_recovery_question_reply(result):
     scope = question.get("scope") or {}
     version = scope.get("model_version") or "未知模型"
     model_round = ((state.get("upload_layout") or {}).get("model_rounds") or {}).get(version)
-    label = f"第 {model_round} 轮（{version}）" if model_round is not None else f"模型 {version}"
+    from phase_agent.evidence.model_epoch import model_epoch_label
+    external_round = ((state.get("upload_layout") or {}).get("extrapolation_rounds") or {}).get(version)
+    label = (model_epoch_label(state, version) if external_round else
+             f"第 {model_round} 轮（{version}）" if model_round is not None else f"模型 {version}")
     recovered = question.get("successful_tasks", question.get("recovered_tasks", 0))
     expected = question.get("expected_tasks", 0)
     ratio = recovered / expected if expected else 0
     lines = [
-        f"{label}：DFT 有效回收 {recovered}/{expected}"
-        f"（{ratio:.1%}）。",
+        f"{label}：DFT 有效回收 {recovered}/{expected}（{ratio:.1%}）。",
         f"成功 {question.get('successful_tasks', 0)}、失败 {question.get('failed_tasks', 0)}；"
         f"未回传 {len(question.get('pending_task_ids') or [])} 个。",
     ]
     if state.get("round_summary_csv_path"):
-        lines.append(f"轮次记录：`{state['round_summary_csv_path']}`")
+        from pathlib import Path
+
+        path = Path(state["round_summary_csv_path"])
+        relocated = path.parent / "latest" / path.name
+        if not path.is_file() and relocated.is_file():
+            path = relocated
+        lines.append(f"轮次记录：`{path}`")
     lines.extend(
         [
             "还要继续回收剩余结果吗？",
@@ -885,7 +982,7 @@ def _format_workflow_reply_verbose(result: dict, state_path, *, verbose=False) -
                 "请拒绝旧建议后重新提出；不会执行空动作。"
             )
         cost = proposal.get("estimated_cost") or {}
-        from phase_agent.tools.policy.training_input_action import (
+        from phase_agent.policies.training_input_action import (
             is_training_input_action,
         )
 
@@ -929,15 +1026,24 @@ def _format_workflow_reply_verbose(result: dict, state_path, *, verbose=False) -
         if training_inputs:
             lines = [
                 "建议：微调模型，生成超算训练提交文件",
-                "目的：按本轮分析准备committee、K折评估和全数据主模型训练输入。",
+            "按组划分训练、验证和测试集。委员共享划分，验证集用于早停，测试集用于评估主模型。",
                 "训练耗时：尚无训练实测，待估算；输入生成成本不代表超算训练成本。",
                 "批准后仅生成输入与GPU.sh，由你上传提交；不本机训练、不自动激活模型。",
             ]
+            raw = proposal.get("raw_action") or {}
+            history = (raw.get("parameters") or {}).get("history_dft_batch")
+            history_scope = raw.get("_history_dft_scope") or {}
+            if history:
+                names = [str(row.get("id")) for row in history.get("selected") or []]
+                lines.append(f"历史 DFT 第 {history.get('offline_round')} 轮使用 {history.get('method')}，本批 {len(names)} 帧，累计 {len(history.get('cumulative_ids') or [])} 帧。")
+                if names:
+                    lines.append("本批历史结构：" + "、".join(names))
+                lines.append("历史最终测试分区保留，训练监测不作为相图收敛证据。")
+            elif history_scope.get("status") == "unavailable":
+                lines.append("本次不使用历史 DFT：" + str(history_scope.get("reason") or "数据不可用"))
         if (
             proposed_tool == "prepare_local_batch_files"
-            and (params := (proposal.get("raw_action") or {}).get("parameters") or {}).get(
-                "mode"
-            )
+            and (params := (proposal.get("raw_action") or {}).get("parameters") or {}).get("mode")
             == "relax_mc_inputs"
         ):
             lines = _relax_mc_approval_context(result.get("state") or {}, proposal) + lines
@@ -1341,6 +1447,33 @@ def _format_workflow_reply_verbose(result: dict, state_path, *, verbose=False) -
             "mc_requires_current_phase_diagram_ehull_per_atom": "MC 派发缺少当前相图的 Ehull/atom 证据",
         }
         reason = reason_labels.get(str(reason), str(reason))
+        recovered = result.get("verified_recovery") or {}
+        recovery_recorded = bool(
+            result.get("recovered_count")
+            or (result.get("state") or {}).get("post_recovery_next_step_pending")
+            or any(counts.get("completed") or counts.get("failed") for counts in recovered.values())
+        )
+        if "llm_failed:" in reason and recovery_recorded:
+            mismatches = [
+                label
+                for code, label in (
+                    ("scientific_decision_point_mismatch", "决策阶段"),
+                    ("dft_selection_purposes_must_match_selected_candidates", "候选用途"),
+                )
+                if code in reason
+            ]
+            cause = (
+                "模型方案的" + "、".join(mismatches) + "与本轮事实不一致，校验未通过。"
+                if mismatches
+                else "模型未返回完整有效的下一步方案，具体原因见交互记录。"
+            )
+            return (
+                "结果：已回收并入账的结果保留；下一步建议未生成，未执行新的科学任务。\n"
+                f"原因：{cause}\n"
+                "下一步：重新分析下一步，仅生成待审建议，获你批准后才执行；"
+                "不重新回收、不重跑整批。若需补全，仅为失败项另提方案。\n"
+                f"模型校验详情：{reason}\n详细记录：`{detail_path}`"
+            )
         if "llm_failed:" in str(reason) and any(
             word in str(reason).lower() for word in ("timeout", "timed out", "超时")
         ):
@@ -1427,7 +1560,7 @@ def _friendly_validation_errors(errors):
         "mc_requires_recovered_relax_and_current_hull": "尚未回收当前模型的弛豫结果并构建有效相图；先准备独立的 Relax 输入方案，提交并回收后再分配 MC",
         "duplicate_effective_decision": "相同任务已有占位或执行记录；需核对原任务与执行回执，本次未重复执行",
         "reserved_total_cost_limit": "预算不足",
-        "retry_target_not_failed_task": "重试目标不是失败的计算任务；历史动作记录不能作为 task_id",
+        "retry_target_not_failed_task": "请用可补跑的失败任务 ID，核对已有补跑回执和次数上限。历史动作记录不能作为 task_id",
         "calculation_stage_requires_one_structure_target": "单项计算动作必须指向一个结构；批量任务应先准备输入文件",
         "debug_mode_requires_remote_preparation": "调试模式只能准备远端计算输入，不在本地执行计算",
     }

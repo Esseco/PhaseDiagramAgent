@@ -44,16 +44,21 @@ class LocalProjectLauncherTests(unittest.TestCase):
             registry = base / "registry.json"
             target = create_project(base / "project_a", registry=registry)
             self.assertEqual(read_project_registry(registry), [str(target)])
-            session = json.loads((target.parent / "parameters/config_session.json").read_text(encoding="utf-8"))
+            settings = json.loads(target.read_text(encoding="utf-8"))
+            session_path = target.parent / settings["config_session_path"]
+            draft_path = target.parent / settings["editable_config_draft_path"]
+            self.assertEqual(session_path, target.parent / ".phase/config_session.json")
+            self.assertEqual(draft_path, target.parent / "inputs/search_config.json")
+            session = json.loads(session_path.read_text(encoding="utf-8"))
             self.assertEqual(session["setup_stage"], "json_ready")
             self.assertEqual(session["status"], "draft")
-            self.assertTrue((target.parent / "parameters/search_config.project.json").is_file())
+            self.assertTrue(draft_path.is_file())
             self.assertIn("项目长期记忆：无", describe_project(target))
             with patch("phase_agent.runtime.deepseek_credentials.load_deepseek_api_key", return_value=None):
                 handler = create_agent_runtime(target)
             self.assertIsInstance(handler, ConfigurationChatHandler)
             self.assertEqual(handler.workflow_kwargs["config_session"]["setup_stage"], "json_ready")
-            self.assertEqual(handler.editable_config_path, target.parent / "parameters/search_config.project.json")
+            self.assertEqual(handler.editable_config_path, draft_path)
             self.assertEqual(register_project(target, registry=registry), [str(target)])
             with self.assertRaises(FileExistsError):
                 create_project(target.parent, registry=registry)
@@ -65,7 +70,8 @@ class LocalProjectLauncherTests(unittest.TestCase):
             first = create_project(root / "a", registry=registry)
             second = root / "b" / "agent_runtime.json"
             second.parent.mkdir()
-            second.write_text(json.dumps({"state_path": str(first.parent / "workflow_state/state.json"),
+            settings = json.loads(first.read_text(encoding="utf-8"))
+            second.write_text(json.dumps({"state_path": str(first.parent / settings["state_path"]),
                                           "ledger_path": "other.json"}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "同一 state"):
                 register_project(second, registry=registry)

@@ -182,6 +182,42 @@ def comparison_metrics(energies, forces, scope):
     return metrics
 
 
+def verified_energy_errors(state, post_dft=None):
+    """Yield absolute same-frame errors for this model and the assessed DFT round."""
+    post = post_dft or {}
+    ids = set(post.get("recovered_task_ids") or [])
+    # The task's retry index is not part of a persisted same-frame product.
+    scope = {k: v for k, v in (post.get("scope") or {}).items() if k != "retry_index"}
+    active = state.get("active_model_version") or scope.get("model_version")
+    comparisons = {}
+    for row in state.get("dft_mlip_comparisons") or []:
+        tid = row.get("task_id")
+        if tid:
+            comparisons[tid] = row if tid not in comparisons else None
+
+    for record in state.get("dft_dataset_records") or []:
+        tid = record.get("task_id")
+        pair = comparisons.get(tid)
+        version = record.get("model_version")
+        if not pair or (active and version != active) or (ids and tid not in ids):
+            continue
+        record_scope = record.get("round_scope")
+        if not record_scope or record_scope != pair.get("round_scope"):
+            continue
+        if record_scope.get("model_version") != version or (scope and scope != record_scope):
+            continue
+        prediction, _ = _verified_prediction(record, pair)
+        if not prediction or pair.get("model_version") != version:
+            continue
+        digest = prediction.get("model_sha256")
+        binding = (state.get("model_registry") or {}).get(version) or {}
+        known = binding.get("comparison_model_sha256")
+        if digest != pair.get("model_sha256") or (known and known != digest):
+            continue
+        error = float(prediction["energy"]) - float(record["energy"])
+        yield record, abs(error) / int(record["atom_count"])
+
+
 def _verified_prediction(record, comparison):
     from phase_agent.science.dft.spin_acceptance import spin_standard_passed
 

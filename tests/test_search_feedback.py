@@ -25,6 +25,8 @@ class SearchFeedbackTest(unittest.TestCase):
              "composition": {"Na": 2, "O": 1}, "energy": -3.0,
              "energy_unit": "eV", "source_version": "m1"},
         ]
+        for row in records:
+            row["phase"] = row["record_id"]
         with tempfile.TemporaryDirectory() as directory:
             result = update_phase_diagram(records, output_directory=directory)
             snapshot = result["diagrams"]["mlip"]
@@ -69,7 +71,9 @@ class SearchFeedbackTest(unittest.TestCase):
                     },
                 ]
             )
-        diagrams = update_phase_diagram(records)
+        for row in records:
+            row["phase"] = row["record_id"].split("-")[-1]
+        diagrams = update_phase_diagram(records, include_dft=True)
         self.assertEqual(diagrams["diagrams"]["mlip"]["status"], "completed")
         self.assertEqual(diagrams["diagrams"]["dft"]["status"], "completed")
         before = diagrams["diagrams"]["dft"]
@@ -87,7 +91,7 @@ class SearchFeedbackTest(unittest.TestCase):
         )
         self.assertEqual(duplicate["status"], "already_accounted")
 
-    def test_budget_exhaustion_is_not_convergence(self):
+    def test_legacy_cost_exhaustion_is_not_convergence(self):
         result = check_global_convergence(
             {
                 "tasks": [],
@@ -100,7 +104,7 @@ class SearchFeedbackTest(unittest.TestCase):
             }, rules={"hull_change_tolerance": .003, "stable_model_update_epochs": 2,
                       "final_energy_mae_tolerance": .003, "minimum_recent_dft_checks": 1}
         )
-        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertEqual(result["status"], "insufficient_evidence")
         self.assertFalse(result["converged"])
 
 

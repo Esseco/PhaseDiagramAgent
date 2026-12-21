@@ -4,10 +4,11 @@ import json
 import re
 from pathlib import Path
 
+from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+
 
 def project_root(state_path):
-    path = Path(state_path).absolute()
-    return (path.parent.parent if path.parent.name == "workflow_state" else path.parent).resolve()
+    return workspace_root_from_state(state_path).resolve()
 
 
 def display_name(root):

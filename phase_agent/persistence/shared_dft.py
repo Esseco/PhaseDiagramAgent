@@ -354,6 +354,7 @@ def reusable_results(state, manager, config, *, task_ids=None):
         for task in state.get("tasks", []):
             if (
                 task.get("stage") not in DFT_STAGES
+                or task.get("mp_reference_id")
                 or task.get("status") != "pending"
                 or task.get("slurm_batch_id")
                 or (task_ids is not None and task.get("task_id") not in task_ids)

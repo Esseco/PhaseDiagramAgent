@@ -13,6 +13,7 @@ def summarize_manual_upload_wait(state, *, recovered_count=0):
         row
         for row in (state or {}).get("tasks", [])
         if row.get("stage") in {"relax_and_feature", "deep_search", "dft_single_point", "dft_relax"}
+        and not row.get("mp_reference_id")
         and row.get("batch_id")
         and row.get("input_path")
     ]
@@ -79,6 +80,6 @@ def summarize_manual_upload_wait(state, *, recovered_count=0):
 
 
 def _dft_recovery_rounds(state):
-    from phase_agent.analysis.state.dft_round_status import dft_recovery_rounds
+    from phase_agent.evidence.dft_round_status import dft_recovery_rounds
 
     return dft_recovery_rounds(state)

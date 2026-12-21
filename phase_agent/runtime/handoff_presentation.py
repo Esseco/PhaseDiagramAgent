@@ -24,6 +24,8 @@ def handoff_lines(handoffs, *, collection=None, submission=True):
                 f"压缩包：`{row['upload_archive']}`；作业数：{row.get('job_count', '未登记')}。"
             )
         if submission and folder and row.get("submit_script"):
+            if row.get("requires_dft_confirmation"):
+                lines.append(f"本包含 DFT，共 {row.get('job_count', '未登记')} 个作业。每次提交前请先向用户确认本批范围与预算。")
             script = row["submit_script"]
             command = row.get("command") or f"sbatch {Path(script).name}"
             lines.append(f"提交脚本：`{script}`；提交命令：`{command}`。")
@@ -98,11 +100,10 @@ def planned_handoff_lines(proposal, state, state_path, *, config=None):
     )
     rounds = (state.get("upload_layout") or {}).get("model_rounds") or {}
     try:
-        epoch_number = (
-            int(rounds[version]) - 1
-            if version in rounds
-            else max((int(value) for value in rounds.values()), default=0)
-        )
+        from phase_agent.evidence.model_epoch import model_epoch
+
+        label = model_epoch(state, version) if version in rounds else None
+        epoch_number = int(label[5:]) if label else max((int(value) for value in rounds.values()), default=0)
     except (TypeError, ValueError):
         return []
     if epoch_number < 0:
@@ -126,6 +127,8 @@ def planned_handoff_lines(proposal, state, state_path, *, config=None):
         f"预计回收路径：`{returned}`（超算端回传配对 `_output` 文件夹）。",
         "本次只准备本地输入，不提交超算；后续提交由你手动执行。",
     ]
+    if kind == "DFT":
+        lines[1] = f"预计提交脚本：`{upload / 'submit_all.sh'}`。准备完成后，逐批确认范围和预算再提交。"
     if "<" in name:
         lines.insert(3, "以上为目录命名规则；具体批次文件夹在输入准备完成后登记并给出。")
     return lines
