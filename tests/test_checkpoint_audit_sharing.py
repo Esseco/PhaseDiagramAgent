@@ -213,3 +213,46 @@ def test_new_format_rejects_reassigned_invocation_keys_and_reads_v1():
         encoding, tampered = codec.delegate.dumps_typed(header)
         with pytest.raises(ValueError, match="mapping checksum"):
             codec.loads_typed(("phase-cas-v3:" + encoding, tampered))
+
+
+def test_repeated_sealed_audits_check_chunks_in_one_query():
+    from phase_agent.graphs.business_checkpoint import checkpoint_frame
+
+    rows = [{"id": i, "label": "note" * 25} for i in range(2000)]
+    value = checkpoint_frame({"loaded_state": {"decisions": rows}}, seal_lists=True)
+    with sqlite3.connect(":memory:") as db:
+        codec = make(db)
+        initial = codec.dumps_typed(value)
+        db.commit()
+        assert db.execute("SELECT COUNT(*) FROM checkpoint_payloads").fetchone()[0] > 1
+        queries = []
+        db.set_trace_callback(lambda sql: queries.append(sql) if sql.startswith("SELECT") else None)
+        repeated = codec.dumps_typed(value)
+        assert db.in_transaction
+        assert len(queries) == 1
+        assert repeated == initial
+        assert codec.loads_typed(repeated)["loaded_state"]["decisions"] == rows
+
+
+@pytest.mark.parametrize("remove_chunks", ["rollback", "one_chunk_deleted"])
+def test_sealed_audits_rebuild_missing_chunks(remove_chunks):
+    from phase_agent.graphs.business_checkpoint import checkpoint_frame
+
+    rows = [{"id": i, "label": "note" * 25} for i in range(2000)]
+    value = checkpoint_frame({"loaded_state": {"decisions": rows}}, seal_lists=True)
+    with sqlite3.connect(":memory:") as db:
+        codec = make(db)
+        codec._table()
+        db.execute("BEGIN")
+        encoded = codec.dumps_typed(value)
+        if remove_chunks == "rollback":
+            db.rollback()
+        else:
+            identity, = db.execute("SELECT id FROM checkpoint_payloads LIMIT 1").fetchone()
+            db.execute("DELETE FROM checkpoint_payloads WHERE id = ?", (identity,))
+            db.commit()
+        with pytest.raises(ValueError, match="payload missing"):
+            codec.loads_typed(encoded)
+        retry = codec.dumps_typed(value)
+        assert retry == encoded
+        assert codec.loads_typed(retry)["loaded_state"]["decisions"] == rows

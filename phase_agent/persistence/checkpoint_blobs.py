@@ -53,7 +53,7 @@ class SealedCheckpointList:
     def mutable_copy(self):
         return deepcopy(self.__rows)
 
-    def _audit_reference(self, serde):
+    def _store_audit(self, serde):
         return serde._audit_reference(self.__rows)
 
     def _stream(self, serde):
@@ -66,6 +66,7 @@ class CheckpointBlobSerde:
         self.raw_delegate = getattr(delegate, "delegate", delegate)
         self.threshold = threshold
         self._sealed_lists = {}
+        self._sealed_audits = {}
         self._routing_only = ContextVar("checkpoint_routing_only", default=False)
         self._wait_checkpoint_id = ContextVar("wait_checkpoint_id", default=None)
 
@@ -151,14 +152,14 @@ class CheckpointBlobSerde:
         for name, item in value.items():
             audit_list = name in {"decisions", "event_history", "action_records"}
             mapping = name == "invocations" and type(item) is dict
-            field_key = ("field", id(item), mapping)
+            field_key = ("field", id(item), mapping, audit_list)
             prior = memo.get(field_key)
             if prior is not None and prior[0] is item:
                 fields[name] = prior[1]
                 continue
             if mapping or (audit_list and isinstance(item, (list, SealedCheckpointList))):
                 fields[name] = (
-                    item._audit_reference(self)
+                    self._sealed_audit_reference(item)
                     if isinstance(item, SealedCheckpointList)
                     else self._audit_reference(item)
                 )
@@ -196,6 +197,44 @@ class CheckpointBlobSerde:
         }
         memo[("state", id(value))] = (value, result)
         return result
+
+    def _sealed_audit_reference(self, item):
+        key = id(item)
+        with self.lock:
+            prior = self._sealed_audits.get(key)
+            if prior is not None and prior[0]() is item:
+                reference = prior[1]
+                ids = tuple(dict.fromkeys(reference["chunks"]))
+                # Check the referenced rows inside the writer transaction.
+                # A rollback or collection may remove previously seen chunks.
+                started = not self.connection.in_transaction
+                if started:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                try:
+                    for start in range(0, len(ids), 500):
+                        batch = ids[start:start + 500]
+                        placeholders = ",".join("?" for _ in batch)
+                        found, = self.connection.execute(
+                            f"SELECT COUNT(*) FROM checkpoint_payloads WHERE id IN ({placeholders})",
+                            batch,
+                        ).fetchone()
+                        if found != len(batch):
+                            break
+                    else:
+                        return reference
+                except BaseException:
+                    if started:
+                        self.connection.rollback()
+                    raise
+                if started:
+                    self.connection.rollback()
+        reference = item._store_audit(self)
+        if "chunks" in reference:
+            with self.lock:
+                if key not in self._sealed_audits and len(self._sealed_audits) >= 16:
+                    self._sealed_audits.pop(next(iter(self._sealed_audits)))
+                self._sealed_audits[key] = (ref(item), reference)
+        return reference
 
     def _sealed_list_reference(self, item):
         key = id(item)
