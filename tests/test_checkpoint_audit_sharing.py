@@ -126,7 +126,7 @@ def test_zero_execution_event_remains_readable_without_business_blobs():
         event = {"status": "rejected", "proposal_rejection": {"reason": "x" * 80000}}
         response = {"status": "rejected", "submitted": False, "events": [event]}
         kind, data = codec.dumps_typed({"channel_values": {"completed_response": response}})
-        header = codec.delegate.loads_typed((kind.removeprefix("phase-cas-v1:"), data))
+        header = codec.delegate.loads_typed((kind.removeprefix("phase-cas-v3:"), data))
         assert header["channel_values"]["completed_response"] == response
 
 
@@ -194,3 +194,22 @@ def test_mixed_size_audit_rows_keep_mapping_order_and_payloads():
         assert restored == source
         state = restored["channel_values"]["business_frame"]["loaded_state"]
         assert list(state["invocations"]) == [row["id"] for row in rows]
+
+
+def test_new_format_rejects_reassigned_invocation_keys_and_reads_v1():
+    from phase_agent.persistence.checkpoint_blobs import STATE_FIELDS
+
+    with sqlite3.connect(":memory:") as db:
+        codec = make(db)
+        legacy = {"state": {STATE_FIELDS: {"tasks": {"inline": ["old"]}}}}
+        kind, data = codec.delegate.dumps_typed(legacy)
+        assert codec.loads_typed(("phase-cas-v1:" + kind, data)) == {"state": {"tasks": ["old"]}}
+        kind, data = codec.dumps_typed({"state": {"invocations": {"a": {"text": "x" * 90000}}}})
+        assert kind.startswith("phase-cas-v3:")
+        with pytest.raises((ValueError, NotImplementedError)):
+            codec.delegate.loads_typed((kind, data))
+        header = codec.delegate.loads_typed((kind.removeprefix("phase-cas-v3:"), data))
+        header["state"][STATE_FIELDS]["invocations"]["mapping_keys"][0] = "b"
+        encoding, tampered = codec.delegate.dumps_typed(header)
+        with pytest.raises(ValueError, match="mapping checksum"):
+            codec.loads_typed(("phase-cas-v3:" + encoding, tampered))

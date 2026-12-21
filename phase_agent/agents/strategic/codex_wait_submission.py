@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from phase_agent.persistence.checkpoint_blobs import checkpoint_payload_kind
 from phase_agent.persistence.compact_checkpoints import CompressedSerde
 from phase_agent.persistence.sqlite_paths import readonly_uri
 from phase_agent.tools.step_runner.file_protocol import read_json
@@ -41,7 +42,7 @@ def waiting_checkpoint(state_path, session, *, checkpoint_id, request_id, checkp
     if not row or row[1] != checkpoint_id or hashlib.sha256(row[3]).hexdigest() != checkpoint_sha256:
         raise ValueError("manual_wait_checkpoint_changed")
     payload = CompressedSerde(JsonPlusSerializer()).loads_typed(
-        (row[2].removeprefix("phase-cas-v1:"), row[3])
+        (checkpoint_payload_kind(row[2]), row[3])
     )
     values = payload.get("channel_values") or {}
     response = values.get("completed_response") or {}

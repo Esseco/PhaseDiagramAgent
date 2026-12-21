@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from phase_agent.persistence.checkpoint_blobs import checkpoint_payload_kind
 from phase_agent.persistence.compact_checkpoints import CompressedSerde
 from phase_agent.persistence.sqlite_paths import readonly_uri
 
@@ -161,7 +162,7 @@ def _stale_dft_selection_checkpoint(
 
         def decode(item):
             return (
-                decoder.loads_typed((item[3].removeprefix("phase-cas-v1:"), item[4])).get(
+                decoder.loads_typed((checkpoint_payload_kind(item[3]), item[4])).get(
                     "channel_values"
                 )
                 or {}
@@ -264,7 +265,7 @@ def _reconciled_pre_dispatch_checkpoint(
     ):
         raise ValueError("submission_checkpoint_changed")
     payload = CompressedSerde(JsonPlusSerializer()).loads_typed(
-        (row[2].removeprefix("phase-cas-v1:"), row[3])
+        (checkpoint_payload_kind(row[2]), row[3])
     )
     values = payload.get("channel_values") or {}
     if values.get("request_id") != request_id:
@@ -335,7 +336,7 @@ def stale_submission_checkpoint(
     ):
         raise ValueError("submission_checkpoint_changed")
     payload = CompressedSerde(JsonPlusSerializer()).loads_typed(
-        (row[2].removeprefix("phase-cas-v1:"), row[3])
+        (checkpoint_payload_kind(row[2]), row[3])
     )
     values = payload.get("channel_values") or {}
     frame = values.get("business_frame") or {}
@@ -566,7 +567,7 @@ def blocked_energy_submission_checkpoint(
         ):
             raise ValueError("submission_checkpoint_changed")
         payload = CompressedSerde(JsonPlusSerializer()).loads_typed(
-            (row[2].removeprefix("phase-cas-v1:"), row[3])
+            (checkpoint_payload_kind(row[2]), row[3])
         )
         values = payload.get("channel_values") or {}
         frame = values.get("business_frame") or {}

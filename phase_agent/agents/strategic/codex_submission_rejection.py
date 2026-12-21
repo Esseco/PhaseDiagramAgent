@@ -8,6 +8,7 @@ import sqlite3
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from phase_agent.configuration.session.resolve_workspace_paths import workspace_root_from_state
+from phase_agent.persistence.checkpoint_blobs import checkpoint_payload_kind
 from phase_agent.persistence.compact_checkpoints import CompressedSerde
 from phase_agent.persistence.sqlite_paths import readonly_uri
 
@@ -413,7 +414,7 @@ def rejection_checkpoint(
         ):
             raise ValueError("submission_checkpoint_changed")
         payload = CompressedSerde(JsonPlusSerializer()).loads_typed(
-            (row[2].removeprefix("phase-cas-v1:"), row[3])
+            (checkpoint_payload_kind(row[2]), row[3])
         )
     values = payload.get("channel_values") or {}
     response = values.get("completed_response") or {}

@@ -112,7 +112,7 @@ def collect_payloads(conn, serde):
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "checkpoint_payloads" not in tables:
         return 0
-    from phase_agent.persistence.checkpoint_blobs import STATE_FIELDS, STATE_FIELDS_V2
+    from phase_agent.persistence.checkpoint_blobs import STATE_FIELDS, STATE_FIELDS_V2, checkpoint_payload_kind
 
     reachable = set()
 
@@ -139,12 +139,7 @@ def collect_payloads(conn, serde):
         "SELECT type,value FROM writes WHERE type LIKE 'phase-cas-v%:%'",
     ):
         for kind, data in conn.execute(query):
-            prefix = next(
-                (p for p in ("phase-cas-v1:", "phase-cas-v2:") if kind.startswith(p)), None
-            )
-            if prefix is None:
-                raise ValueError("Unknown checkpoint format; storage collection blocked")
-            visit(serde.loads_typed((kind[len(prefix) :], data)))
+            visit(serde.loads_typed((checkpoint_payload_kind(kind), data)))
     with conn:
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS reachable_payloads (id TEXT PRIMARY KEY)")
         conn.execute("DELETE FROM reachable_payloads")

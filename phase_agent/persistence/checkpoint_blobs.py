@@ -11,6 +11,26 @@ STATE_FIELDS = "__phase_state_fields_v1__"
 STATE_FIELDS_V2 = "__phase_state_fields_v2__"
 
 
+CAS_PREFIX = "phase-cas-v3:"
+CAS_PREFIXES = (CAS_PREFIX, "phase-cas-v1:", "phase-cas-v2:")
+
+
+def checkpoint_payload_kind(kind):
+    """Unwrap known CAS envelopes for routing-only readers, never unknown versions."""
+    for prefix in CAS_PREFIXES:
+        if kind.startswith(prefix):
+            return kind[len(prefix):]
+    if kind.startswith("phase-cas-"):
+        raise ValueError("Unknown checkpoint format; storage collection blocked")
+    return kind
+
+
+def _mapping_digest(keys, chunks):
+    import json
+
+    return sha256(json.dumps([keys, chunks], separators=(",", ":")).encode()).hexdigest()
+
+
 class SealedCheckpointList:
     """Own a detached checkpoint list with no mutable access from graph nodes."""
 
@@ -115,7 +135,9 @@ class CheckpointBlobSerde:
         if pending:
             chunks.append(self._store(*self.raw_delegate.dumps_typed(pending)))
         if mapping:
-            return {"chunks": chunks, "mapping_keys": list(item)}
+            keys = list(item)
+            return {"chunks": chunks, "mapping_keys": keys,
+                    "mapping_digest": _mapping_digest(keys, chunks)}
         return {"chunks": chunks, "length": len(rows)}
 
     def _state(self, value, memo=None):
@@ -385,6 +407,8 @@ class CheckpointBlobSerde:
                         if (name != "invocations" or not isinstance(keys, list)
                                 or len(keys) != len(parts) or len(set(keys)) != len(keys)):
                             raise ValueError("Invalid checkpoint invocation keys")
+                        if reference.get("mapping_digest") != _mapping_digest(keys, chunks):
+                            raise ValueError("Checkpoint invocation mapping checksum mismatch")
                         result[name] = dict(zip(keys, parts, strict=True))
                         continue
                     if (
@@ -480,11 +504,11 @@ class CheckpointBlobSerde:
         memo = {}
         for value in values:
             kind, data = self.delegate.dumps_typed(self._value(value, memo=memo))
-            yield "phase-cas-v1:" + kind, data
+            yield CAS_PREFIX + kind, data
 
     def loads_typed(self, value):
         kind, data = value
-        prefix = next((p for p in ("phase-cas-v1:", "phase-cas-v2:") if kind.startswith(p)), None)
-        if prefix is None:
+        encoding = checkpoint_payload_kind(kind)
+        if encoding == kind:
             return self.delegate.loads_typed(value)
-        return self._value(self.delegate.loads_typed((kind[len(prefix) :], data)), restore=True)
+        return self._value(self.delegate.loads_typed((encoding, data)), restore=True)
