@@ -135,10 +135,11 @@ def _partition_records(
     return archived, kept
 
 
-def _require_settled_lifecycle(database):
+def _require_settled_lifecycle(database, source):
     """An unfinished request still relies on the exact pre-compaction state."""
     if not database.exists():
         return
+    import re
     from contextlib import closing
     import sqlite3
     from threading import RLock
@@ -148,20 +149,32 @@ def _require_settled_lifecycle(database):
     from phase_agent.persistence.checkpoint_blobs import CheckpointBlobSerde
     from phase_agent.persistence.compact_checkpoints import CompressedSerde
     from phase_agent.persistence.sqlite_paths import readonly_uri
+    from phase_agent.tools.state.workflow_control import current_revision
 
     with closing(sqlite3.connect(readonly_uri(database), uri=True)) as conn:
         codec = CheckpointBlobSerde(CompressedSerde(JsonPlusSerializer()), conn, RLock())
-        # Check every thread, including an orphan left before route activation.
+        revision = current_revision(source)
+        # Ignore a superseded control revision only when its replacement
+        # exists. Unknown threads and current fresh orphans still count.
+        threads = {r[0] for r in conn.execute(
+            "SELECT DISTINCT thread_id FROM checkpoints WHERE checkpoint_ns=''"
+        )}
+        bases = {re.sub(r":fresh:[0-9a-f]{16}$", "", thread) for thread in threads}
         roots = conn.execute("""
-            SELECT c.type, c.checkpoint FROM checkpoints c
+            SELECT c.thread_id, c.type, c.checkpoint FROM checkpoints c
             JOIN (SELECT thread_id, max(checkpoint_id) AS latest FROM checkpoints
                   WHERE checkpoint_ns='' GROUP BY thread_id) heads
             ON c.thread_id=heads.thread_id AND c.checkpoint_id=heads.latest
             WHERE c.checkpoint_ns=''
         """)
         with codec.routing_only():
-            for row in roots:
-                values = codec.loads_typed(row).get("channel_values") or {}
+            for thread, kind, payload in roots:
+                base = re.sub(r":fresh:[0-9a-f]{16}$", "", thread)
+                project = base.rsplit(":control:", 1)[0]
+                current = f"{project}:control:{revision}"
+                if revision and base != current and current in bases:
+                    continue
+                values = codec.loads_typed((kind, payload)).get("channel_values") or {}
                 response = values.get("completed_response") or values.get("response")
                 if (
                     not response
@@ -196,7 +209,7 @@ def _compact_activations(source, state, identity, destination, dry_run):
 
     database = source.resolve().parent / "langgraph_lifecycle.sqlite"
     with FileLock(str(database) + ".lock", timeout=10):
-        _require_settled_lifecycle(database)
+        _require_settled_lifecycle(database, source)
         return _save_activations(source, state, identity, destination, report)
 
 

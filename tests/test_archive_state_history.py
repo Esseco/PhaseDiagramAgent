@@ -177,7 +177,15 @@ def test_activation_compaction_checks_each_latest_root_before_backup(tmp_path):
         with pytest.raises(ValueError, match="activation_compaction_pending_checkpoint"):
             archive_state_history(path, activations_only=True)
         assert path.read_bytes() == original and not (tmp_path / "history").exists()
-        save("pending", 3, "finalized")
+        from phase_agent.tools.state.workflow_control import control_path
+        write_json(path, dict(read_json(path), workflow_control_revision="rev"))
+        write_json(control_path(path), {"state_path": str(path.resolve()), "revision": "rev"})
+        save("pending:control:rev", 3, "finalized")
+        orphan = "pending:control:rev:fresh:0123456789abcdef"
+        save(orphan, 4, "initialized")
+        with pytest.raises(ValueError, match="activation_compaction_pending_checkpoint"):
+            archive_state_history(path, activations_only=True)
+        save(orphan, 5, "finalized")
         assert archive_state_history(path, activations_only=True)["status"] == "compacted"
 
 
