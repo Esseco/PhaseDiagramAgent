@@ -16,6 +16,9 @@ def layered_spin_scope(outputs, manager=None):
     # An attempted but inconclusive final classification is not a non-layered result.
     if evidence.get("status") == "unknown":
         return None
+    # A verified single-point input may require the gate, never exempt it.
+    if outputs.get("verified_layered_single_point") is True:
+        return True
     system = (manager.data.get("system_config") or {}) if manager is not None else {}
     explicit = system.get("is_layered_oxide")
     if isinstance(explicit, bool):

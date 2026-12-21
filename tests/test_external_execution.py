@@ -20,7 +20,12 @@ def test_monitor_increase_preserves_jumps():
         reassess_monitor_events(monitor, 50, 40)
 
 
-@pytest.mark.parametrize("test_cell", [6, 7, 8], ids=["train-overlap", "valid-overlap", "disjoint"])
+@pytest.mark.parametrize("test_cell", [
+    6, 7, 8, 9, 10, 11, 12, 13, 14,
+], ids=[
+    "train-overlap", "valid-overlap", "disjoint", "changed-poscar", "low-mn",
+    "holdout-mixed-precision", "legacy-upgrade", "legacy-rejected", "precision-overlap",
+])
 def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, monkeypatch, test_cell):
     from ase import Atoms
     from ase.io import write
@@ -38,20 +43,31 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
     for i, role in enumerate(("ft_train", "ft_valid", "ft_test")):
         key = f"sample-{i}"
         roles[key] = role
-        cell = test_cell if role == "ft_test" else 6 + i
-        atoms = Atoms("NaO", positions=[[0, 0, 0], [1, 1, 1]], cell=[cell] * 3, pbc=True)
+        cell = min(test_cell, 8) if role == "ft_test" else 6 + i
+        if role == "ft_test" and test_cell == 14:
+            cell = 6
+        atoms = Atoms("NaMnO", positions=[[0, 0, 0], [1, 1, 1], [2, 2, 2]], cell=[cell] * 3, pbc=True)
         atoms.info.update(candidate_id=key, REF_energy=-8.0)
-        atoms.arrays["REF_forces"] = np.zeros((2, 3))
-        labels[key] = dict(electronic_converged=True, moments=[0, 0], energy=-8.0,
+        atoms.arrays["REF_forces"] = np.zeros((3, 3))
+        labels[key] = dict(electronic_converged=True, moments=[0, 3.5, 0], energy=-8.0,
                            forces=atoms.arrays["REF_forces"].tolist(),
                            poscar=str(Poscar(AseAtomsAdaptor.get_structure(atoms))))
+        if role == "ft_test" and test_cell in {11, 12, 14}:
+            # Pass the geometry comparison, but differ in the split ID bin.
+            atoms.positions[0, 0] += cell * 6e-8
         file = training / f"{role}.xyz"
         write(file, atoms, format="extxyz")
         ready[role] = ex.checksum(file)
     (training / "roles.json").write_text(json.dumps(roles))
     (training / "ready.json").write_text(json.dumps(ready))
     manifest = tmp_path / "dft/manifest.csv"
-    manifest.write_text("candidate_id\n" + "\n".join(roles))
+    manifest.write_text("candidate_id,phase,POSCAR\n" + "\n".join(
+        f"{key},O3,{ex.digest(labels[key]['poscar'].encode())}" for key in roles
+    ))
+    if test_cell in {10, 13}:
+        labels["sample-0"]["moments"][1] = 0.0
+    if test_cell == 9:
+        labels["sample-0"]["poscar"] = labels["sample-1"]["poscar"]
     checked = tmp_path / "dft_checks.json"
     checked.write_text(json.dumps(labels))
     archive, checks = tmp_path / "archive.zip", tmp_path / "checks.zip"
@@ -73,13 +89,75 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
     args = SimpleNamespace(state_path=path), "b", archive, checks, ex.checksum(archive), ex.checksum(checks)
     original = path.read_bytes()
     assert ex.review(*args, accept_external=True) == receipt
-    if test_cell != 8:
+    if test_cell == 9:
+        with pytest.raises(ValueError, match="poscar_binding"):
+            ex.review(*args, inherit_ft_train=True, accept_external=True)
+        assert path.read_bytes() == original
+        return
+    if test_cell in {12, 13}:
+        from phase_agent.science.dft.spin_acceptance import spin_standard_passed
+        from phase_agent.science.training.cumulative_training_records import reserved_holdouts
+
+        manager = SimpleNamespace(data={"system_config": {"is_layered_oxide": False}})
+        args[0].chat_handler = SimpleNamespace(workflow_kwargs={"manager": manager})
+        # Create the exact receipt and rows the old importer would have written.
+        with ZipFile(archive) as z, ZipFile(checks) as c:
+            _, _, _, _, rows, held = ex._verified_ft(z, c, batches, manager, inherit=True, legacy=True)
+        legacy = dict(operation="inherit_external_ft_train", bundle_id="b",
+                      archive_sha256=receipt["archive_sha256"], checks_sha256=receipt["checks_sha256"],
+                      data_ids=[rows[0]["data_id"]], holdout_geometry_ids=sorted(held), submitted=False)
+        rows[0].update(model_version="m1", external_bundle_id="b", source_sha256=receipt["checks_sha256"])
+        assert rows[0]["spin_state_check"]["status"] == "not_applicable"
+        assert not spin_standard_passed(rows[0])
+        state = json.loads(original)
+        state["confirmed_config_version"] = "later-budget"
+        state["dft_training_records"] = rows
+        state["relax_mc_batches"]["b"]["external_execution"]["training_import"] = legacy
+        path.write_text(json.dumps(state))
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match="holdouts require revalidation"):
+            reserved_holdouts(state)
+        if test_cell == 13:
+            with pytest.raises(ValueError, match="ft_unaccepted_label"):
+                ex.review(*args, inherit_ft_train=True, accept_external=True)
+            assert path.read_bytes() == before
+            return
+        preview = ex.review(*args, inherit_ft_train=True)
+        assert preview["preview_only"] and preview["holdout_geometry_version"] == 2
+        path.write_text(json.dumps(dict(state, pending_tasks=[{"task_id": "pending"}])))
+        with pytest.raises(ValueError, match="training_scope"):
+            ex.review(*args, inherit_ft_train=True, accept_external=True)
+        path.write_bytes(before)
+        assert set(preview["holdout_geometry_ids"]) > set(held)
+        assert path.read_bytes() == before
+        state["dft_training_records"][0]["energy"] += 1
+        path.write_text(json.dumps(state))
+        with pytest.raises(ValueError, match="training_import_changed"):
+            ex.review(*args, inherit_ft_train=True, accept_external=True)
+        path.write_bytes(before)
+        upgraded = ex.review(*args, inherit_ft_train=True, accept_external=True)
+        saved = json.loads(path.read_bytes())
+        current = saved["relax_mc_batches"]["b"]["external_execution"]
+        assert current["legacy_training_import"] == legacy
+        assert current["legacy_ft_spin_evidence"][rows[0]["data_id"]]["spin_state_check"]["status"] == "not_applicable"
+        assert cumulative_training_records(saved)[0]["spin_state_check"]["status"] == "passed"
+        assert ex.review(*args, inherit_ft_train=True, accept_external=True) == upgraded
+        return
+    if test_cell == 10:
+        manager = SimpleNamespace(data={"system_config": {"is_layered_oxide": False}})
+        args[0].chat_handler = SimpleNamespace(workflow_kwargs={"manager": manager})
+        with pytest.raises(ValueError, match="ft_unaccepted_label"):
+            ex.review(*args, inherit_ft_train=True, accept_external=True)
+        assert path.read_bytes() == original
+        return
+    if test_cell in {6, 7, 14}:
         with ZipFile(archive) as z, ZipFile(checks) as c, pytest.raises(ValueError, match="ft_holdout_overlap"):
             ex.heldout(z, c, batches, "foundation")
         with pytest.raises(ValueError, match="ft_holdout_overlap"):
             ex.review(*args, inherit_ft_train=True, accept_external=True)
         assert path.read_bytes() == original
         return
+    assert ex.review(*args, inherit_ft_train=True)["preview_only"]
     system = {"is_layered_oxide": False, "dft_magnetic_abs_ranges": {"Na": [1, 2]}}
     manager = SimpleNamespace(data={"system_config": system})
     args[0].chat_handler = SimpleNamespace(workflow_kwargs={"manager": manager})
@@ -87,9 +165,13 @@ def test_training_import_binds_checked_split_and_never_counts_as_new(tmp_path, m
         ex.review(*args, inherit_ft_train=True, accept_external=True)
     assert path.read_bytes() == original
     system["dft_magnetic_abs_ranges"]["Na"] = [0, 0.1]
+    path.write_text(json.dumps(dict(json.loads(original), confirmed_config_version="other")))
+    with pytest.raises(ValueError, match="training_scope"):
+        ex.review(*args, inherit_ft_train=True, accept_external=True)
+    path.write_bytes(original)
     preview = ex.review(*args, inherit_ft_train=True)
     assert preview["preview_only"] and len(preview["data_ids"]) == 1
-    assert len(preview["holdout_geometry_ids"]) == 2
+    assert len(preview["holdout_geometry_ids"]) == (3 if test_cell == 11 else 2)
     assert path.read_bytes() == original
     imported = ex.review(*args, inherit_ft_train=True, accept_external=True)
     after = path.read_bytes()

@@ -88,11 +88,13 @@ def collect(state, bundle, batches, z):
     )
 
 
-def _verified_ft(z, checks, batches, manager, *, inherit=False):
+def _verified_ft(z, checks, batches, manager, *, inherit=False, legacy=False):
     from ase.io import read
+    from pymatgen.io.ase import AseAtomsAdaptor
     import numpy as np
     from pymatgen.io.vasp import Poscar
-    from phase_agent.science.dft.spin_acceptance import apply_dft_spin_standard
+    from phase_agent.science.dft.layered_spin_scope import LAYERED_PHASES
+    from phase_agent.science.dft.spin_acceptance import EXTERNAL_FT_SPIN_VERSION, apply_dft_spin_standard
     from phase_agent.science.training.prepare_pt_replay import split_geometry_id
 
     require(json.loads(checks.read("transfer_manifest.json"))["batch_binding"]["manifest_sha256"]
@@ -103,12 +105,20 @@ def _verified_ft(z, checks, batches, manager, *, inherit=False):
     manifest = table(z, "dft/manifest.csv")
     require(len(labels) == len(manifest) == batches[2]["count"]
             and set(labels) == {m["candidate_id"] for m in manifest}, "label_scope")
+    by_id = {m["candidate_id"]: m for m in manifest}
     accepted = {}
     for key, row in labels.items():
         require(row["electronic_converged"] is True, "electronic")
         s = Poscar.from_str(row["poscar"]).structure
         out = dict(structure=s.as_dict(), magnetic_moments=dict(
             moments=row["moments"], elements=[site.specie.symbol for site in s]))
+        # Single points preserve the input geometry. A hash-bound layered source
+        # can require the moment gate, never waive it or assign a final phase.
+        source = by_id[key]
+        if not legacy and source.get("POSCAR"):
+            require(digest(row["poscar"].encode()) == source["POSCAR"], "poscar_binding")
+            if source.get("phase") in LAYERED_PHASES:
+                out["verified_layered_single_point"] = True
         spin = apply_dft_spin_standard(dict(stage="dft_single_point", status="completed",
                                            outputs=out, checks_passed=True), manager)
         if spin["checks_passed"]:
@@ -139,8 +149,11 @@ def _verified_ft(z, checks, batches, manager, *, inherit=False):
                     and np.max(abs(delta - np.rint(delta))) < 1e-7
                     and abs(energy - row["energy"]) < 1e-5
                     and np.max(abs(f - row["forces"])) < 1e-6, "label_mismatch")
-            geometry = split_geometry_id(atoms)
-            require(geometry_roles.setdefault(geometry, role) == role, "ft_holdout_overlap")
+            geometries = {split_geometry_id(atoms)}
+            if not legacy:
+                geometries.add(split_geometry_id(AseAtomsAdaptor.get_atoms(s)))
+            for geometry in geometries:
+                require(geometry_roles.setdefault(geometry, role) == role, "ft_holdout_overlap")
             if inherit and role == "ft_train":
                 identity = f"external:{batches[2]['sha256']}:{key}"
                 record = dict(
@@ -160,6 +173,9 @@ def _verified_ft(z, checks, batches, manager, *, inherit=False):
                                             rtol=0, atol=1e-6), "stress_mismatch")
                     record.update(stress=stress.tolist(), stress_unit=row["stress_unit"],
                                   stress_convention=row["stress_convention"])
+                if not legacy:
+                    record.update(external_ft_spin_version=EXTERNAL_FT_SPIN_VERSION,
+                                  external_ft_geometry_ids=sorted(geometries))
                 train.append(record)
             if role == "ft_test":
                 energies.append(energy / len(s))
@@ -225,45 +241,84 @@ def refresh(z, batch, model):
 
 
 def _inherit_ft_train(path, state, state_hash, batches, prior, archive, checks, manager, *, apply):
-    """Bind already accepted FT labels without converting them into new DFT or hull evidence."""
+    """Bind checked labels without converting them into new DFT or hull evidence."""
+    from phase_agent.science.dft.spin_acceptance import EXTERNAL_FT_SPIN_VERSION
+    from phase_agent.science.training.cumulative_training_records import (
+        HOLDOUT_GEOMETRY_VERSION, reserved_holdouts, reserved_record,
+    )
+
     bundle_id = batches[0]["bundle_id"]
     archive_sha256, checks_sha256 = prior["archive_sha256"], prior["checks_sha256"]
     batch = state["relax_mc_batches"][bundle_id]
-    with ZipFile(archive) as z, ZipFile(checks) as c:
-        ready, dft, _, _, train, held_out = _verified_ft(z, c, batches, manager, inherit=True)
-    require(train and ready == prior["split_sha256"] and dft == prior["dft"], "training_receipt")
-    for row in train:
-        row.update(model_version=batch["model_version"], external_bundle_id=bundle_id,
-                   source_sha256=checks_sha256)
-    result = dict(operation="inherit_external_ft_train", bundle_id=bundle_id,
-                  archive_sha256=archive_sha256, checks_sha256=checks_sha256,
-                  data_ids=sorted(r["data_id"] for r in train),
-                  holdout_geometry_ids=sorted(held_out), submitted=False)
-    selected = set(result["data_ids"])
-    existing = [r for r in state.get("dft_training_records", []) if r.get("data_id") in selected]
-    if prior.get("training_import"):
-        # Pymatgen's lattice pbc tuple is stored as a JSON array in the ledger.
-        by_id = {r["data_id"]: r for r in existing}
-        require(prior["training_import"] == result and len(existing) == len(train)
-                and all(by_id.get(r["data_id"]) == json.loads(json.dumps(r)) for r in train),
-                "training_import_changed")
-        return result
-    require(not state.get("pending_execution_policies") and not state.get("pending_tasks")
-            and batch["config_version"] == state["confirmed_config_version"], "training_scope")
-    require(not existing and not any(r.get("data_id") in selected for r in state.get("new_dft_records", [])),
-            "training_id_conflict")
-    from phase_agent.science.training.cumulative_training_records import reserved_holdouts, reserved_record
+    previous_import = prior.get("training_import")
+    legacy = previous_import is not None and not (
+        "external_ft_spin_version" in previous_import or "holdout_geometry_version" in previous_import
+    )
 
-    previous = reserved_holdouts(state)
+    def checked_import(z, c, *, legacy=False):
+        ready, dft, _, _, train, held_out = _verified_ft(z, c, batches, manager, inherit=True, legacy=legacy)
+        require(train and ready == prior["split_sha256"] and dft == prior["dft"], "training_receipt")
+        for row in train:
+            row.update(model_version=batch["model_version"], external_bundle_id=bundle_id,
+                       source_sha256=checks_sha256)
+        result = dict(operation="inherit_external_ft_train", bundle_id=bundle_id,
+                      archive_sha256=archive_sha256, checks_sha256=checks_sha256,
+                      data_ids=sorted(row["data_id"] for row in train),
+                      holdout_geometry_ids=sorted(held_out), submitted=False)
+        if not legacy:
+            result.update(external_ft_spin_version=EXTERNAL_FT_SPIN_VERSION,
+                          holdout_geometry_version=HOLDOUT_GEOMETRY_VERSION)
+        return result, train, held_out
+
+    with ZipFile(archive) as z, ZipFile(checks) as c:
+        result, train, held_out = checked_import(z, c)
+        expected, expected_rows = result, train
+        if legacy:
+            # Reproduce the old evidence only for exact comparison with the stored
+            # receipt and records. The current verification above controls acceptance.
+            expected, expected_rows, _ = checked_import(z, c, legacy=True)
+
+    selected = set(result["data_ids"])
+    ledger = state.get("dft_training_records", [])
+    existing = [row for row in ledger if row.get("data_id") in selected]
+    if previous_import is not None:
+        # Pymatgen's lattice pbc tuple is stored as a JSON array in the ledger.
+        by_id = {row["data_id"]: row for row in existing}
+        require(previous_import == expected and len(existing) == len(expected_rows)
+                and all(by_id.get(row["data_id"]) == json.loads(json.dumps(row)) for row in expected_rows),
+                "training_import_changed")
+        if not legacy:
+            return result
+
+    # A later budget or generation edit can advance the config version. Only
+    # revalidate previously bound rows across that change, with the current
+    # manager and both the exact old evidence and current checks above.
+    same_config = batch["config_version"] == state["confirmed_config_version"]
+    require(not state.get("pending_execution_policies") and not state.get("pending_tasks")
+            and (same_config or (legacy and manager is not None)), "training_scope")
+    require((legacy or not existing)
+            and not any(row.get("data_id") in selected for row in state.get("new_dft_records", [])),
+            "training_id_conflict")
+
+    previous = reserved_holdouts(state, allow_legacy=legacy)
     require(not any(reserved_record(row, previous) for row in train)
             and not any(reserved_record(row, (set(), held_out))
-                        for row in state.get("dft_training_records", [])
-                        if row.get("dft_data_role") == "external_ft_train"), "ft_holdout_overlap")
+                        for row in ledger if row.get("data_id") not in selected
+                        and row.get("dft_data_role") == "external_ft_train"), "ft_holdout_overlap")
     if not apply:
         return dict(result, preview_only=True)
     require(checksum(Path(archive)) == archive_sha256 and checksum(Path(checks)) == checks_sha256,
             "changed")
-    state.setdefault("dft_training_records", []).extend(train)
+    if legacy:
+        prior["legacy_training_import"] = previous_import
+        prior["legacy_ft_spin_evidence"] = {
+            row["data_id"]: {key: row[key] for key in ("spin_state_check", "magnetic_check", "magnetic_moments")}
+            for row in existing
+        }
+        replacements = {row["data_id"]: row for row in train}
+        state["dft_training_records"] = [replacements.get(row.get("data_id"), row) for row in ledger]
+    else:
+        state.setdefault("dft_training_records", []).extend(train)
     prior["training_import"] = result
     commit_result_recovery(path, state, {}, expected_hashes={str(path): state_hash}, evidence=result)
     return result

@@ -85,10 +85,18 @@ def apply_dft_spin_standard(result, manager=None):
     return current
 
 
+EXTERNAL_FT_SPIN_VERSION = 1
+
+
 def spin_standard_passed(row):
     """Pure consumer guard for saved records, with legacy non-target compatibility."""
     report = row.get("spin_state_check") or (row.get("outputs") or {}).get("spin_state_check") or {}
     source = {**row, **(row.get("outputs") or {})}
+    if source.get("dft_data_role") == "external_ft_train" and (
+        source.get("external_ft_spin_version") != EXTERNAL_FT_SPIN_VERSION
+        or report.get("status") not in {"passed", "not_applicable"}
+    ):
+        return False  # Revalidate the original archive against the layered-label gate.
     check = source.get("magnetic_check") or {}
     raw = source.get("magnetic_moments") or check
     explicit = set(check.get("explicit_elements") or report.get("explicit_elements") or [])
