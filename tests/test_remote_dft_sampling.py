@@ -231,14 +231,48 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
     assert direct["selected"][0]["structure_sha256"] == gs_sha
     assert verify_remote_dft_sampling(root, state, snapshot=snapshot)["status"] == "accepted"
     calibrated = {"min_count": 3, "force_std_max_mev_a": 150, "model_version": "mace-test"}
-    config = {"direct": {"adaptive_ft": calibrated}, "mlip": {"model_paths": ["a", "b"]}}
+    members = [{"model_path": path, "sha256": path * 64} for path in ("a", "b")]
+    config = {
+        "direct": {"adaptive_ft": calibrated},
+        "mlip": {"model_paths": ["a", "b"], "members": members},
+    }
+    committee = {"model_version": "mace-test", "member_sha256": ["a" * 64, "b" * 64]}
+    with pytest.raises(ValueError, match="no frames with QBC"):
+        run_remote_dft_sampling(root, state, {**manifest, "config": config}, target=6)
+    from phase_agent.science.qbc.committee_identity import stamp_force_qbc
+
+    for frame in [*init_traj, *mc_traj]:
+        frame["energy_per_model_per_atom"] = [-0.52, -0.49]
+        frame["force_uncertainty_max"] = frame["f_std_max"]
+        stamp_force_qbc(frame, committee)
+    # A stale frame with a larger score cannot qualify via the manifest's member count.
+    mc_traj[-2]["force_qbc_committee"] = {**committee, "member_sha256": ["c" * 64, "d" * 64]}
+    mc_traj[-2]["force_uncertainty_max"] = 1.0
+    (task_dir / "initial_relax_traj.json").write_text(json.dumps(init_traj), encoding="utf-8")
+    with gzip.open(pool_dir / "step_0_traj.json.gz", "wt", encoding="utf-8") as stream:
+        json.dump(mc_traj, stream)
     features.clear()
     adaptive = run_remote_dft_sampling(
         root, state, {**manifest, "config": config}, target=6, seed=7,
         feature_extractor=fake_extractor,
     )
     assert adaptive["kmeans_count"] == 1  # one locked + one GS + one trajectory
-    frozen = {"adaptive_ft": calibrated, "dft_sample_target": 6}
+    frozen = {"adaptive_ft": calibrated, "dft_sample_target": 6, "force_qbc_committee": committee}
+    assert adaptive["candidate_sources"] == {"mc_trajectory": 6}
+    assert adaptive["selected"][-1]["force_qbc_committee"] == committee
+    for altered in (
+        {},
+        {**committee, "model_version": "old"},
+        {**committee, "member_sha256": ["a" * 64, "c" * 64]},
+    ):
+        mutated = {**adaptive, "selected": [
+            *adaptive["selected"][:-1],
+            {**adaptive["selected"][-1], "force_qbc_committee": altered},
+        ]}
+        (root / "dft_sampling_result.json").write_text(json.dumps(mutated), encoding="utf8")
+        with pytest.raises(ValueError, match="invalid_committee"):
+            verify_remote_dft_sampling(root, state, snapshot=snapshot, frozen_batch=frozen)
+    (root / "dft_sampling_result.json").write_text(json.dumps(adaptive), encoding="utf8")
     assert verify_remote_dft_sampling(root, state, snapshot=snapshot, frozen_batch=frozen)["adaptive_ft"] == calibrated
     for changed in ({"dft_sample_target": 8}, {"adaptive_ft": None}):
         with pytest.raises(ValueError, match="adaptive_policy_mismatch"):
@@ -251,11 +285,14 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
         feature_extractor=fake_extractor,
     )
     assert extended["kmeans_count"] > 0
-    assert verify_remote_dft_sampling(root, state, snapshot=snapshot)["status"] == "accepted"
+    frozen = {**frozen, "adaptive_ft": config["direct"]["adaptive_ft"]}
+    assert verify_remote_dft_sampling(
+        root, state, snapshot=snapshot, frozen_batch=frozen,
+    )["status"] == "accepted"
     extended["selected"][-1]["f_std_max"] = .125
     (root / "dft_sampling_result.json").write_text(json.dumps(extended), encoding="utf8")
     with pytest.raises(ValueError, match="below_threshold"):
-        verify_remote_dft_sampling(root, state, snapshot=snapshot)
+        verify_remote_dft_sampling(root, state, snapshot=snapshot, frozen_batch=frozen)
     config["mlip"]["model_paths"] = ["a"]
     with pytest.raises(ValueError, match="committee"):
         run_remote_dft_sampling(root, state, {**manifest, "config": config}, target=6, seed=7)

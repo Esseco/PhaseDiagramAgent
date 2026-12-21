@@ -332,6 +332,7 @@ def collect_trajectory_frames(
     existing_hashes: set[str],
     trajectory_sources: set[str] | None = None,
     seen_geometries: set[str] | None = None,
+    expected_committee: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Collect all unique relax-mc trajectory frames with E_std, F_std, and Ehull."""
     frames: list[dict[str, Any]] = []
@@ -408,6 +409,11 @@ def collect_trajectory_frames(
         for idx, frame in enumerate(raw_frames):
             if not isinstance(frame, dict):
                 continue
+            if expected_committee is not None:
+                score = frame.get("force_uncertainty_max")
+                if (frame.get("force_qbc_committee") != expected_committee
+                        or type(score) not in (int, float) or not math.isfinite(score) or score < 0):
+                    continue
             digest = frame.get("structure_sha256")
             if not digest and isinstance(frame.get("structure"), dict):
                 digest = _sha256_bytes(
@@ -445,6 +451,9 @@ def collect_trajectory_frames(
                 if key:
                     seen_geometries.add(key)
             e_std, f_std = _extract_frame_qbc(frame)
+            if expected_committee is not None:
+                # Use the score actually associated with the producer's committee.
+                f_std = frame["force_uncertainty_max"]
             missing_force_qbc = f_std is None
             e_std, f_std = e_std or 0.0, f_std or 0.0
             ehull = frame.get("ehull")
@@ -476,6 +485,7 @@ def collect_trajectory_frames(
                     "frame_source": kind,
                     "energy_per_atom_std": e_std,
                     "missing_force_qbc": missing_force_qbc,
+                    "force_qbc_committee": frame.get("force_qbc_committee"),
                     "f_std_max": f_std,
                     "ehull": float(ehull),
                     **weight_info,
@@ -553,7 +563,7 @@ def select_weighted_kmeans_pp(
     if not np.any(weights):
         weights = np.ones(n_cand, dtype=np.float64)
 
-    from mlip_kit.al.samplers.base import nearest_distances, update_nearest
+    from mlip_kit.al.samplers.base import distance_selection_scores, nearest_distances, update_nearest
 
     rng = np.random.default_rng(seed)
     feats = np.asarray(candidate_features, dtype=np.float64)
@@ -564,11 +574,11 @@ def select_weighted_kmeans_pp(
     available = np.ones(n_cand, dtype=bool)
     while len(selected) < n_select:
         remaining = np.flatnonzero(available)
-        distances = nearest[remaining] ** power if len(refs) or selected else np.ones(n_cand)
-        scores = weights[remaining] * distances
+        distances = nearest[remaining] if len(refs) or selected else np.ones(n_cand)
+        scores = distance_selection_scores(weights[remaining], distances, power)
         # Zero QBC must still spread samples in feature space.
         if not np.any(scores):
-            scores = distances
+            scores = distance_selection_scores(np.ones_like(distances), distances, power)
         if fps:
             nxt = int(remaining[np.argmax(scores)])
         else:
@@ -632,11 +642,16 @@ def run_remote_dft_sampling(
     if sampler is not None and policy in {TRAJECTORY_SAMPLING_POLICY, INITIAL_DIRECT_POLICY}:
         raise ValueError("remote_dft_sampling_fps_policy_requires_builtin_sampler")
     adaptive = direct_cfg.get("adaptive_ft") if policy == TRAJECTORY_SAMPLING_POLICY else None
+    expected_committee = None
     if adaptive is not None:
+        from phase_agent.science.qbc.committee_identity import committee_identity
+
         model = manifest["config"].get("mlip") or {}
-        if (len(set(model.get("model_paths") or [])) < 2 or not manifest.get("model_version")
-                or adaptive.get("model_version") != manifest["model_version"]):
-            raise ValueError("Adaptive FT requires calibration for this committee")
+        expected_committee = committee_identity(
+            manifest.get("model_version"), model.get("model_paths"), model.get("members"),
+        )
+        if expected_committee is None or adaptive.get("model_version") != manifest["model_version"]:
+            raise ValueError("Adaptive FT requires calibration and model hashes for this committee")
     strict = policy in TRAJECTORY_SAMPLING_POLICIES
     dft_refs = manifest.get("dft_references") or []
     locked_hashes = {row["sha256"] for row in dft_refs if row.get("preselected") is True}
@@ -674,6 +689,7 @@ def run_remote_dft_sampling(
         existing_hashes=seen_hashes,
         trajectory_sources=trajectory_sources,
         seen_geometries=seen_geometries,
+        expected_committee=expected_committee,
     )
     if joint is not None:
         from phase_agent.science.training import joint_sampling
@@ -682,6 +698,8 @@ def run_remote_dft_sampling(
         if not traj_frames:
             raise ValueError("No disjoint Relax-MC candidates for joint sampling")
     remaining_quota = max(0, available - len(gs_selected))
+    if adaptive is not None and remaining_quota and not traj_frames:
+        raise ValueError("Adaptive FT found no frames with QBC from the calibrated committee")
     if strict and remaining_quota and not trajectory_sources:
         raise RuntimeError("remote_dft_sampling_missing_saved_relax_trajectory")
     has_completed_mc = any(
@@ -830,10 +848,9 @@ def run_remote_dft_sampling(
                 "frame_source": row.get("frame_source", "ground_state"),
                 "energy_per_atom_std": row.get("energy_per_atom_std"),
                 "f_std_max": row.get("f_std_max"),
-                "force_qbc_members": (
-                    len(set(((manifest.get("config") or {}).get("mlip") or {}).get("model_paths") or []))
-                    if not row.get("missing_force_qbc", True) else 0
-                ),
+                "force_qbc_committee": row.get("force_qbc_committee"),
+                "force_qbc_members": len((row.get("force_qbc_committee") or {}).get("member_sha256", []))
+                if adaptive is not None else 0,
                 "ehull": row.get("ehull"),
                 "f_E": row.get("f_E"),
                 "f_F": row.get("f_F"),
@@ -844,7 +861,8 @@ def run_remote_dft_sampling(
 
     payload = {
         "schema": SAMPLING_SCHEMA,
-        **({"adaptive_ft": adaptive} if adaptive is not None else {}),
+        **({"adaptive_ft": adaptive, "force_qbc_committee": expected_committee}
+           if adaptive is not None else {}),
         "bundle_id": manifest.get("bundle_id"),
         "model_version": manifest.get("model_version"),
         "target": target,
@@ -976,6 +994,13 @@ def verify_remote_dft_sampling(
     if adaptive is not None:
         if policy != TRAJECTORY_SAMPLING_POLICY or adaptive.get("model_version") != data.get("model_version"):
             raise ValueError("remote_dft_sampling_adaptive_model_mismatch")
+        expected_committee = data.get("force_qbc_committee")
+        if frozen_batch is None or expected_committee != frozen_batch.get("force_qbc_committee"):
+            raise ValueError("remote_dft_sampling_committee_mismatch")
+        if (not isinstance(expected_committee, dict)
+                or expected_committee.get("model_version") != data.get("model_version")
+                or len(expected_committee.get("member_sha256") or []) < 2):
+            raise ValueError("remote_dft_sampling_invalid_committee")
         fixed = len(locked) + data["gs_count"]
         minimum = min(target, adaptive.get("min_count", 100))
         base = max(0, minimum - fixed)
@@ -983,7 +1008,9 @@ def verify_remote_dft_sampling(
             raise ValueError("remote_dft_sampling_missing_base")
         for row in selected[data["gs_count"]:]:
             score = row.get("f_std_max")
-            if (row.get("force_qbc_members", 0) < 2 or type(score) not in (int, float)
+            if (row.get("force_qbc_committee") != expected_committee
+                    or row.get("force_qbc_members") != len(expected_committee["member_sha256"])
+                    or type(score) not in (int, float)
                     or not math.isfinite(score) or score < 0):
                 raise ValueError("remote_dft_sampling_invalid_committee")
         if any(r["f_std_max"] * 1000 <= adaptive["force_std_max_mev_a"]

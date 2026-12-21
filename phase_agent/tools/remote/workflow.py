@@ -3,7 +3,10 @@
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 
+from phase_agent.evidence.dft_round_status import is_dft_batch
+from phase_agent.tools.remote.dft_package import upload_digest
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
+from phase_agent.tools.step_runner.submit_prepared_jobs import dft_batch_members, dft_submission_check
 
 
 def _batch_locations(batch, local_batch_root, remote_batch_root):
@@ -61,9 +64,17 @@ def sync_tasks(state_path, *, local_batch_root, remote_batch_root, transport):
         if batch.get("status") not in {"prepared", "synced"}:
             continue
         local, remote = _batch_locations(batch, local_batch_root, remote_batch_root)
+        dft = is_dft_batch(batch, dft_batch_members(state, batch))
+        package_digest = upload_digest(local) if dft else None
         outcome = transport.upload_tree(local, str(remote))
         if outcome.get("status") not in {"synced", "already_synced"}:
             raise RuntimeError(f"batch sync failed: {batch['batch_id']}: {outcome}")
+        if dft:
+            if upload_digest(local) != package_digest:
+                raise RuntimeError("DFT package changed during transfer")
+            if package_digest != batch.get("remote_package_digest"):
+                batch.pop("dft_confirmation", None)
+            batch.update(remote_package_digest=package_digest, synced_local_path=str(local))
         batch.update({"status": "synced", "remote_path": str(remote)})
         synced.append(batch["batch_id"])
     write_json(state_path, state)
@@ -92,23 +103,42 @@ def submit_remote(state_path, *, scheduler, confirm_dft=None):
                 continue
         if batch.get("status") != "synced" or batch.get("job_id"):
             continue
-        from phase_agent.tools.step_runner.submit_prepared_jobs import dft_submission_check
+        dft = is_dft_batch(batch, dft_batch_members(state, batch))
+        package_digest = batch.get("remote_package_digest") if dft else None
+        if dft:
+            submit = getattr(scheduler, "submit_verified", None)
+            if not callable(submit):
+                return _block_dft(state_path, state, batch, submitted, "verified_scheduler_required")
+            if not package_digest or not batch.get("synced_local_path"):
+                return _block_dft(state_path, state, batch, submitted, "resync_required")
+            try:
+                matches = upload_digest(Path(batch["synced_local_path"])) == package_digest
+            except (ValueError, OSError):
+                matches = False
+            if not matches:
+                return _block_dft(state_path, state, batch, submitted, "local_package_changed")
+        else:
+            submit = scheduler.submit
 
-        check = dft_submission_check(state, batch, confirm_dft)
+        check = dft_submission_check(state, batch, confirm_dft, package_digest=package_digest)
         if check:
             write_json(state_path, state)
             return {**check, "state": state, "submitted": submitted}
         batch["status"] = "submitting"
         write_json(state_path, state)
         try:
-            result = scheduler.submit(
+            result = submit(
                 script_path=str(PurePosixPath(batch["remote_path"]) / "submit.sbatch"),
                 submission_token=token,
+                **({"expected_digest": package_digest} if dft else {}),
             )
         except Exception:
             batch["status"] = "submission_uncertain"
             write_json(state_path, state)
             raise
+        if dft and result.get("status") == "dft_package_mismatch" and not result.get("job_id"):
+            batch["status"] = "synced"
+            return _block_dft(state_path, state, batch, submitted, "remote_package_changed")
         if not result.get("job_id"):
             batch["status"] = "submission_uncertain"
             write_json(state_path, state)
@@ -118,6 +148,18 @@ def submit_remote(state_path, *, scheduler, confirm_dft=None):
         write_json(state_path, state)
     return {
         "status": "submitted" if submitted else "nothing_to_submit",
+        "state": state,
+        "submitted": submitted,
+    }
+
+
+def _block_dft(state_path, state, batch, submitted, reason):
+    batch.pop("dft_confirmation", None)
+    write_json(state_path, state)
+    return {
+        "status": "dft_remote_verification_required",
+        "reason": reason,
+        "batch_id": batch["batch_id"],
         "state": state,
         "submitted": submitted,
     }

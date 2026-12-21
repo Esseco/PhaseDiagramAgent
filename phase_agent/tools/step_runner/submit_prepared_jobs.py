@@ -6,7 +6,13 @@ from phase_agent.tools.step_runner.check_node_role import check_node_role
 from phase_agent.tools.step_runner.file_protocol import read_json, write_json
 
 
-def dft_submission_check(state, batch, confirmation):
+def dft_batch_members(state, batch):
+    ids = set(batch.get("task_ids") or [])
+    return [t for t in state.get("tasks") or [] if t.get("task_id") in ids
+            or t.get("slurm_batch_id") == batch["batch_id"]]
+
+
+def dft_submission_check(state, batch, confirmation, *, package_digest=None):
     """Require a fresh, content-bound acknowledgement at the scheduler boundary."""
     import hashlib
     import json
@@ -15,12 +21,13 @@ def dft_submission_check(state, batch, confirmation):
     from phase_agent.evidence.dft_round_status import is_dft_batch
 
     ids = set(batch.get("task_ids") or [])
-    members = [t for t in state.get("tasks") or [] if t.get("task_id") in ids
-               or t.get("slurm_batch_id") == batch["batch_id"]]
+    members = dft_batch_members(state, batch)
     if not is_dft_batch(batch, members):
         return None
     scope = {k: batch.get(k) for k in ("batch_id", "checksum", "remote_path", "script_path",
                                        "task_ids", "planned_cost", "manifest_path")}
+    if package_digest is not None:
+        scope["package_digest"] = package_digest
     scope["tasks"] = [
         {k: t.get(k) for k in ("task_id", "task_checksum", "stage", "model_version",
                               "structure_id", "input_structure_sha256", "parameters", "resource_profile")}

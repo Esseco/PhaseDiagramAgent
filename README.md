@@ -67,6 +67,20 @@ python -m phase_agent.runtime.studio_service --runtime-config 'E:\0-PhaseDiagram
 
 依赖见 [requirements.txt](requirements.txt)；本地安装不改变超算科学环境。各项目使用独立数据目录；同时运行多个服务还需要各自独立端口，当前控制服务默认端口为 8765。
 
+### Joey 科学计算依赖
+
+层状 MC、占位历史与远程加权采样需要配套的 `mat-core` 和 `mlip-kit[layered-mc]`。本次基线使用 [Joey_repo a62a34b](https://github.com/Esseco/Joey_repo/commit/a62a34bd5a30d16e37676232fb41d6bef990221d)。旧版 d40c813 缺少层状 MC，be83c22 尚无稳定评分接口。先在目标科学环境安装配套版本，再更新相图 Agent。只更新本地控制服务不能更新计算节点。
+
+在对应解释器中可用 `python -m pytest -q tests/test_joey_compatibility.py` 检查实际导入和选点行为。没有 pytest 的运行环境可先执行以下导入检查。
+
+```python
+from mlip_kit.al.samplers.base import distance_selection_scores, validate_distance_power
+from mlip_kit.layered_mc import LayeredOxide_MCOrderingClass
+from mlip_kit.layered_mc.occupation_history import encode_snapshot, decode_snapshot
+```
+
+自适应 FT 只接受能核对模型版本和各成员权重摘要的轨迹帧。旧帧只有力分歧标量时，需要用已核实的委员会重新获得逐帧证据。旧远端 DFT 批次若缺少上传包摘要，需重新同步并按批确认。远端核验使用登录节点的 Python 3，在调用提交包装脚本之前检查文件内容。
+
 ## 配置与日常对话
 
 | 文件 | 用途 |

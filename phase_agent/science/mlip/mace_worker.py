@@ -597,6 +597,19 @@ def run_mace_worker(job: dict) -> dict:
             pass
 
         runner_type = RelaxedNaRunner
+    from phase_agent.science.qbc.committee_identity import committee_identity, stamp_force_qbc
+
+    committee = committee_identity(
+        job.get("model_version"), model_paths, job.get("model_file_evidence"), verify_files=True,
+    )
+    if committee is not None:
+        class CommitteeTrajectoryRunner(runner_type):
+            def _make_traj_frame_json(self, step, structure, eval_data):
+                row = super()._make_traj_frame_json(step, structure, eval_data)
+                stamp_force_qbc(row, committee)
+                return row
+
+        runner_type = CommitteeTrajectoryRunner
     runner = runner_type(**constructor)
     from mlip_kit.layered_mc.engine import InitialExtrapolationFailure
 
@@ -618,6 +631,8 @@ def run_mace_worker(job: dict) -> dict:
     summary = _read_json(output / "pool" / "pool_summary.json", []) or []
     member_count = len(model_paths) if model_paths else 1
     for row in summary:
+        if committee is not None:
+            stamp_force_qbc(row, committee)
         energies = _pool_member_energies(runner, row, member_count, output)
         row.pop("energy_per_model_per_atom", None)
         if energies:

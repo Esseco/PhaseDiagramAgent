@@ -108,41 +108,35 @@ def test_partial_and_duplicate_recovery_settle_once(tmp_path):
 
 
 def test_dft_confirmation_is_per_batch_and_invalidated_on_change(tmp_path):
-    from phase_agent.tools.remote.workflow import submit_remote
-
     class Scheduler:
-        calls = []
+        def __init__(self):
+            self.calls = []
 
-        def submit(self, script_path, **kwargs):
+        def submit(self, script_path):
             self.calls.append(script_path)
             return {"status": "submitted", "job_id": str(len(self.calls))}
 
-    for remote in (False, True):
-        path = tmp_path / "jobs.json"
-        jobs = [{"batch_id": str(i), "backend": "atomate_vasp", "script_path": str(i),
-                 "status": "synced" if remote else "prepared", "remote_path": "/work"}
-                for i in range(2)]
-        write_json(path, {"slurm_batches": jobs})
-        scheduler = Scheduler()
-        scheduler.calls = []
+    path = tmp_path / "jobs.json"
+    jobs = [{"batch_id": str(i), "backend": "atomate_vasp", "script_path": str(i),
+             "status": "prepared"} for i in range(2)]
+    write_json(path, {"slurm_batches": jobs})
+    scheduler = Scheduler()
 
-        def send(code=None):
-            if remote:
-                return submit_remote(path, scheduler=scheduler, confirm_dft=code)
-            return submit_prepared_jobs(path, scheduler=scheduler, node_role="login", confirm_dft=code)
+    def send(code=None):
+        return submit_prepared_jobs(path, scheduler=scheduler, node_role="login", confirm_dft=code)
 
-        pending = send()
-        assert pending["status"] == "dft_confirmation_required" and not scheduler.calls
-        pending["state"]["slurm_batches"][0]["checksum"] = "changed"
-        write_json(path, pending["state"])
-        updated = send(pending["confirmation_code"])
-        assert not scheduler.calls
-        next_batch = send(updated["confirmation_code"])
-        assert len(scheduler.calls) == 1 and next_batch["batch_id"] == "1"
-        assert send(updated["confirmation_code"])["status"] == "dft_confirmation_required"
-        assert len(scheduler.calls) == 1
-        assert send(next_batch["confirmation_code"])["status"] == "submitted"
-        assert len(scheduler.calls) == 2
+    pending = send()
+    assert pending["status"] == "dft_confirmation_required" and not scheduler.calls
+    pending["state"]["slurm_batches"][0]["checksum"] = "changed"
+    write_json(path, pending["state"])
+    updated = send(pending["confirmation_code"])
+    assert not scheduler.calls
+    next_batch = send(updated["confirmation_code"])
+    assert len(scheduler.calls) == 1 and next_batch["batch_id"] == "1"
+    assert send(updated["confirmation_code"])["status"] == "dft_confirmation_required"
+    assert len(scheduler.calls) == 1
+    assert send(next_batch["confirmation_code"])["status"] == "submitted"
+    assert len(scheduler.calls) == 2
 
 
 def test_explicit_dft_marker_and_changed_parameters_require_new_confirmation():

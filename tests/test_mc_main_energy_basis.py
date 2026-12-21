@@ -20,6 +20,9 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
     mean = sum(values) / len(values)
 
     class Runner:
+        def _make_traj_frame_json(self, step, structure, eval_data):
+            return dict(eval_data)
+
         MC_ENERGY_BASIS = "main_model"
 
         def __init__(self, **kwargs):
@@ -52,6 +55,12 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
                 ),
                 encoding="utf8",
             )
+            (tmp_path / "initial_relax_traj.json").write_text(
+                json.dumps([self._make_traj_frame_json(
+                    0, atoms, {"energy_per_model_per_atom": values, "force_uncertainty_max": 0.7},
+                )]),
+                encoding="utf8",
+            )
             (tmp_path / "status.json").write_text(
                 json.dumps({"stop_reason": "patience"}), encoding="utf8"
             )
@@ -70,6 +79,18 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
         },
         "model_paths": ["/m1"] if case == "single" else ["/m1", "/m2", "/m3", "/m4"],
     }
+    if case in {"four", "four_index1"}:
+        from phase_agent.tools.remote.integrity import file_checksum
+        paths = [tmp_path / f"model_{i}" for i in range(4)]
+        for i, path in enumerate(paths):
+            path.write_text(str(i), encoding="utf8")
+        job["model_paths"] = list(map(str, paths))
+        job["model_file_evidence"] = [
+            {"model_path": str(path), "sha256": file_checksum(path)} for path in paths
+        ]
+        if case == "four_index1":
+            # Same version and path, but changed file bytes cannot yield eligible frames.
+            paths[0].write_text("changed", encoding="utf8")
     if case in {"missing", "bad_mean", "bad_index"}:
         with pytest.raises(ValueError, match="mc_selected_frame_member_energy_unavailable"):
             mace_worker.run_mace_worker(job)
@@ -83,6 +104,14 @@ def test_mc_returns_main_energy_for_selected_committee_rank(tmp_path, monkeypatc
         assert result["feature_difference_threshold"] == (3.0 if case == "four" else 1.0)
         assert result["qbc"]["member_count"] == len(values)
         if case in {"four", "four_index1"}:
+            frame = json.loads((tmp_path / "initial_relax_traj.json").read_text(encoding="utf8"))[0]
+            if case == "four":
+                assert frame["force_qbc_committee"] == {
+                    "model_version": "m",
+                    "member_sha256": sorted(row["sha256"] for row in job["model_file_evidence"]),
+                }
+            else:
+                assert "force_qbc_committee" not in frame
             assert result["pool_summary"][0]["energy_per_model_per_atom"] == values
             assert result["qbc"]["force_rms_disagreement"] == 0.2
             assert result["qbc"]["f_std_max"] == 0.7

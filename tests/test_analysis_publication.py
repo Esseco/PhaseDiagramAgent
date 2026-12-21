@@ -406,6 +406,30 @@ def test_failed_dft_is_excluded_from_published_epoch_without_erasing_records(tmp
     assert {r["task_id"] for r in state["dft_dataset_records"]} == {"T1", "T2"}
 
 
+def test_new_exclusion_refreshes_dft_report_without_new_comparison(tmp_path):
+    state = {"active_model_version": "m1", "upload_layout": {"model_rounds": {"m1": 1}}}
+    add_dft(state, "T1", "round1")
+    publish_analysis_products(state, tmp_path)
+    first = Path(state["analysis_publications"]["dft_error"]["directory"])
+
+    # A failed frame was registered but never evaluated against the model.
+    state["dft_dataset_records"].append(dict(state["dft_dataset_records"][0], task_id="T2"))
+    state["tasks"].extend([
+        dict(task_id="T2", stage="dft_single_point", model_version="m1", input_structure_sha256="bad"),
+        dict(task_id="source", model_version="m1", outputs={
+            "structure_checksum": "bad", "extrapolation_monitor": {"extrapolation_failure": True},
+        }),
+    ])
+    publish_analysis_products(state, tmp_path)
+    current = Path(state["analysis_publications"]["dft_error"]["directory"])
+    assert current != first
+    assert load(first / "dataset_manifest.json")["excluded_extrapolation_failed_task_ids"] == []
+    assert load(current / "dataset_manifest.json")["excluded_extrapolation_failed_task_ids"] == ["T2"]
+    assert "excluded confirmed extrapolation failures: 1." in (current / "report.md").read_text("utf-8")
+    publish_analysis_products(state, tmp_path)
+    assert Path(state["analysis_publications"]["dft_error"]["directory"]) == current
+
+
 def test_failed_only_dataset_archives_old_latest_instead_of_showing_failed_frame(tmp_path):
     state = {"active_model_version": "m1", "upload_layout": {"model_rounds": {"m1": 1}}}
     add_dft(state, "T1", "round1")

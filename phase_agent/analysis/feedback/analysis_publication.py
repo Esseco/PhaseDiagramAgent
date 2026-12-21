@@ -317,7 +317,7 @@ def _dft(state, root):
 
             pairs = paired_errors(state, model, forces)
             identity = {
-                "input_digest": digest([records, comparisons, pairs]),
+                "input_digest": digest([records, comparisons, pairs, excluded_ids]),
                 "plot_rule": PLOT_VERSION,
                 "model_sha256": frozen_digest or next(iter(fingerprints), None),
                 "evaluation_type": "original_round_model_same_frame",

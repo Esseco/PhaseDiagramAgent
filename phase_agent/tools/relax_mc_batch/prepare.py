@@ -252,6 +252,21 @@ def prepare_batch(*, action, context):
     from phase_agent.graphs.cancellation import check_cancelled
 
     check_cancelled()
+    from phase_agent.science.qbc.committee_identity import committee_identity
+    from phase_agent.science.qbc.remote_dft_sampling import TRAJECTORY_SAMPLING_POLICY
+
+    adaptive = (
+        (config.get("direct") or {}).get("adaptive_ft")
+        if plan["dft_sampling_policy"] == TRAJECTORY_SAMPLING_POLICY else None
+    )
+    committee = None
+    if adaptive is not None:
+        model = plan["model_references"]
+        committee = committee_identity(
+            plan["model_version"], model["model_paths"], model["model_file_evidence"],
+        )
+        if committee is None or adaptive.get("model_version") != plan["model_version"]:
+            raise ValueError("Adaptive FT requires calibration and model hashes for this committee")
     preparation_progress("effects_started", {"directory": str(root)})
     root.mkdir(parents=True)
     mapping = _copy_frozen_inputs(plan["inputs"], root)
@@ -558,7 +573,8 @@ def prepare_batch(*, action, context):
         "plan_checksum": plan["checksum"],
         "dft_sampling_policy": plan["dft_sampling_policy"],
         "dft_sample_target": plan["dft_sample_target"],
-        "adaptive_ft": deepcopy(direct.get("adaptive_ft")) if plan["dft_sampling_policy"] != INITIAL_DIRECT_POLICY else None,
+        "adaptive_ft": deepcopy(adaptive),
+        **({"force_qbc_committee": committee} if committee is not None else {}),
         "preselected_dft_sha256": sorted({row["sha256"] for row in plan["preselected_dft"]}),
         "config_version": plan["config_version"],
         "model_version": plan["model_version"],
