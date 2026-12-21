@@ -418,6 +418,15 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
     assert state["active_dft_sampling"]["bundle_id"] == "bundle-1"
     from phase_agent.tools.workflows.post_mc_dft_policy import register_sampling
 
+    from phase_agent.tools.workflows.post_mc_dft_policy import pending_sampled_frames
+
+    replay_state = {**state, "qbc_candidates": [], "remote_finetune_jobs": held_state["remote_finetune_jobs"]}
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        _import_supplemental_dft_sampling(source, destination, replay_state, "bundle-1", "mace-test")
+    assert not replay_state["qbc_candidates"]
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        pending_sampled_frames(replay_state, state["remote_dft_sampling"]["bundle-1"])
+
     later = {**_sample("f"), "model_version": "mace-test"}
     register_sampling(state, later)
     assert not _import_supplemental_dft_sampling(source, destination, state, "bundle-1", "mace-test")

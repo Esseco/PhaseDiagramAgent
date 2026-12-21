@@ -17,6 +17,7 @@ from phase_agent.tools.relax_mc_batch.handoff import result_archive, output_dire
 from phase_agent.tools.relax_mc_batch.failure_diagnostics import read_return_diagnostics
 from phase_agent.tools.state.reconcile_task_results import reconcile_task_results
 from phase_agent.tools.workflows.post_mc_dft_policy import (
+    check_saved_holdouts,
     current_sampling,
     merge_sampled_candidates,
     register_sampling,
@@ -77,6 +78,7 @@ def _import_supplemental_dft_sampling(archive, destination, current, bundle_id, 
         restored = merge_sampled_candidates(candidates, existing)
         if restored == candidates:
             return False
+        check_saved_holdouts(current, existing.get("selected"))
         current["qbc_candidates"] = restored
         return True
     rerun_dest = (

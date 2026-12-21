@@ -167,6 +167,28 @@ def merge_sampled_candidates(candidates, sampling):
     return list(by_id.values())
 
 
+def check_saved_holdouts(state, rows):
+    """Recheck archived selections against reservations made after import."""
+    from pathlib import Path
+    from phase_agent.science.training.cumulative_training_records import reserved_holdouts
+
+    if not rows:
+        return
+    held = reserved_holdouts(state)[1]
+    if not held:
+        return
+    from ase.io import read
+    from phase_agent.science.training.prepare_pt_replay import split_geometry_id
+    from phase_agent.tools.remote.transfer_bundle import checksum
+
+    for row in rows:
+        path = Path(row.get("structure_path") or "")
+        if not path.is_file() or checksum(path) != row.get("structure_sha256"):
+            raise SamplingConflict("saved_sampling_structure_not_verified")
+        if split_geometry_id(read(path, format="vasp")) in held:
+            raise SamplingConflict("remote_dft_sampling_holdout_overlap")
+
+
 def pending_sampled_frames(state, sampling):
     if not accepted_sampling_method(sampling):
         return []
@@ -184,11 +206,13 @@ def pending_sampled_frames(state, sampling):
         and row.get("sampling_bundle_id") == sampling.get("bundle_id")
         and row.get("model_version") == sampling.get("model_version")
     }
-    return [
+    pending = [
         row for row in sampling.get("selected") or []
         if row["structure_sha256"] not in covered
         and (row["candidate_id"], row["structure_sha256"]) not in reused
     ]
+    check_saved_holdouts(state, pending)
+    return pending
 
 
 def sampling_candidate_scope(state):
