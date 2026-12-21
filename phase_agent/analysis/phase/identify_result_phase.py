@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 from phase_agent.science.structures.identify_layered_phase_fast import (
+    STACKING_ADAPTER_SHA256,
     STACKING_REGISTRY_SHA256,
     STACKING_VERSION,
     identify_layered_phase_fast,
@@ -274,6 +275,7 @@ def _classification_scope(manager, phase_references, *, configured_phase=None):
     payload = {
         "stacking": STACKING_VERSION,
         "stacking_registry_sha256": STACKING_REGISTRY_SHA256,
+        "stacking_adapter_sha256": STACKING_ADAPTER_SHA256,
         "boundary": getattr(manager, "boundary", None),
         "mobile": (
             ((manager.data.get("system_config") or {}).get("species") or {}).get("mobile") or ["Na"]

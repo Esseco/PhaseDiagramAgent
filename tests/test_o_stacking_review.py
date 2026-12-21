@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 from pymatgen.core import Structure
@@ -122,13 +124,18 @@ def test_review_publication_uses_each_hull_endpoints(tmp_path, monkeypatch, inde
     if independent:
         assert result["active"] == ("v2", ["A", "C"])
         assert result["combined"] == ("v1", ["A", "B"])
-        assert (tmp_path / "epoch0" / "phase_diagram"
-                / f"stacking_v1_{review.STACKING_VERSION}" / "mixed" / "assignments.csv").is_file()
+        assert (Path(result["directory"]) / "mixed" / "assignments.csv").is_file()
     else:
         assert result["active"] == ("v1", ["A"])
         assert "combined" not in result
     with pytest.raises(FileExistsError):
         review.publish(control, "v1")
+    if independent:
+        data["phase_diagrams_by_model"]["m"]["version"] = "v3"
+        revised = review.publish(control, "v1")
+        assert revised["directory"] != result["directory"]
+        monkeypatch.setattr(review, "STACKING_REGISTRY_SHA256", "changed")
+        assert review.publish(control, "v1")["directory"] != revised["directory"]
 
 
 def test_alternating_op2_matches_the_structure_and_configured_branch():

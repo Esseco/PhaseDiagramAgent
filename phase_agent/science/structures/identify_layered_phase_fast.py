@@ -9,6 +9,7 @@ else:
     from mat_core.struct.layered import phase as registry
 
 STACKING_VERSION = registry.STACKING_VERSION
+STACKING_ADAPTER_SHA256 = sha256(Path(__file__).read_bytes()).hexdigest()
 STACKING_REGISTRY_SHA256 = sha256(Path(registry.__file__).read_bytes()).hexdigest()
 
 

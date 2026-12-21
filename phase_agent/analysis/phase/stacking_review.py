@@ -2,6 +2,7 @@
 
 from collections import Counter
 import csv
+import json
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from phase_agent.analysis.phase.phase_boundary import outside_phase_boundary, ph
 from phase_agent.analysis.phase.update_phase_diagram import _build_snapshot
 from phase_agent.evidence.model_epoch import model_epoch
 from phase_agent.science.structures.identify_layered_phase_fast import (
+    STACKING_ADAPTER_SHA256,
     STACKING_REGISTRY_SHA256,
     STACKING_VERSION,
     identify_layered_phase_fast,
@@ -171,7 +173,12 @@ def publish(control, expected):
     if not rule:
         rule = state["confirmed_config"]["system"]["boundary"]["P"]
     root = Path(state["analysis_output_directory"]) / epoch / "phase_diagram"
-    target = root / f"stacking_{snapshot['version']}_{STACKING_VERSION}"
+    identity = json.dumps(
+        [model, active["version"], rule, STACKING_REGISTRY_SHA256, STACKING_ADAPTER_SHA256],
+        sort_keys=True, allow_nan=False,
+    )
+    key = sha256(identity.encode()).hexdigest()[:16]
+    target = root / f"stacking_{snapshot['version']}_{STACKING_VERSION}_{key}"
     if target.exists():
         raise FileExistsError(target)
     kept, audit, times = reclassify(active, rule)
@@ -180,6 +187,7 @@ def publish(control, expected):
         active_parent=active["version"],
         rule=STACKING_VERSION,
         stacking_registry_sha256=STACKING_REGISTRY_SHA256,
+        stacking_adapter_sha256=STACKING_ADAPTER_SHA256,
         model=model,
         submitted=False,
         total=len(audit),
