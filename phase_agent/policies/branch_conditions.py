@@ -33,9 +33,18 @@ def first_mlip_search_completed(state):
     return task_failure_facts(state, attempts=tasks)["resolved_failure_attempts"] == incomplete
 
 
+def later_model_round(state):
+    from phase_agent.evidence.model_epoch import model_epoch
+
+    return model_epoch(state, state.get("active_model_version")) not in (None, "epoch0")
+
+
 def first_mlip_search_pending(state):
     return bool(
         state.get("confirmed_config_version")
+        and not later_model_round(state)
+        and not state.get("dft_training_records")
+        and not state.get("new_dft_records")
         and not state.get("initial_direct_sampling")
         and not state.get("parent_first_recovery_batches")
         and not state.get("remote_finetune_jobs")

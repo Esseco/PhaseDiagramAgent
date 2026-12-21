@@ -65,7 +65,31 @@ def test_weighted_kmeans_pp_preserves_reference_dft_centers():
     assert set(chosen) == {1, 2}
 
 
-def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Path):
+def test_later_model_and_inherited_training():
+    from phase_agent.policies.branch_conditions import first_mlip_search_pending
+    from phase_agent.science.training.cumulative_training_records import sampling_references
+
+    state = dict(confirmed_config_version="c", active_model_version="new")
+    assert first_mlip_search_pending(state)
+    state["upload_layout"] = {"model_rounds": {"new": 2}}
+    assert not first_mlip_search_pending(state)
+    state.pop("upload_layout")
+    rec = dict(status="completed", checks_passed=True, converged=True, training_ready=True,
+               structure=AseAtomsAdaptor.get_structure(_make_atoms(1)).as_dict(),
+               dft_data_role="external_ft_train", source_sha256="verified", external_ft_spin_version=1,
+               spin_state_check={"applies": False, "status": "not_applicable"})
+    state["dft_training_records"] = [rec, rec, dict(rec, checks_passed=False)]
+    assert not first_mlip_search_pending(state)
+    assert len(list(sampling_references(state))) == 1
+    legacy = dict(rec, final_frame_valid=True)
+    del legacy["external_ft_spin_version"]
+    failed = dict(rec, spin_state_check={"applies": True, "status": "failed"})
+    for source in ("dft_dataset_records", "dft_training_records"):
+        assert not list(sampling_references({source: [legacy, failed]}))
+
+
+@pytest.mark.parametrize("exported", [True, False])
+def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Path, exported):
     root = tmp_path / "batch"
     task_dir = root / "jobs" / "task_001"
     pool_dir = task_dir / "pool"
@@ -144,7 +168,8 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
                 "stage": "deep_search",
                 "status": "completed",
                 "branch_id": "B1",
-                "result_path": str(task_dir / "result.json"),
+                "input_path": "jobs/task_001/input.json" if exported else None,
+                "result_path": "export/best.vasp" if exported else str(task_dir / "result.json"),
                 "outputs": {},
             }
         ],
@@ -189,6 +214,27 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
         seed=7,
         feature_extractor=fake_extractor,
     )
+    from ase.io import read
+    from phase_agent.science.training.prepare_pt_replay import split_geometry_id
+
+    held = split_geometry_id(read(root / result["selected"][-1]["structure_path"], format="vasp"))
+    held_state = {**state, "remote_finetune_jobs": {"job": {
+        "activated": True, "report": {"independent_holdout": {"geometry_ids": [held]}},
+    }}}
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        verify_remote_dft_sampling(root, held_state, snapshot=None)
+
+    # A validated extxyz row and its POSCAR can straddle a rounding boundary.
+    other = read(root / result["selected"][-1]["structure_path"], format="vasp")
+    frac = other.get_scaled_positions()
+    frac[0, 0] += 6e-8
+    other.set_scaled_positions(frac)
+    alias = split_geometry_id(other)
+    assert alias != held
+    receipt = {"holdout_geometry_version": 2, "holdout_geometry_ids": [alias, held]}
+    prior = {"external_execution": {"training_import": receipt}}
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        verify_remote_dft_sampling(root, {**state, "relax_mc_batches": {"prior": prior}}, snapshot=None)
     assert result["gs_count"] == 1
     assert result["kmeans_count"] == 4
     assert result["sampling_method"] == "weighted_kmeans_pp_fps"
@@ -371,6 +417,15 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
     assert state["remote_dft_sampling"]["bundle-1"]["sampling_method"] == "weighted_kmeans_pp_fps"
     assert state["active_dft_sampling"]["bundle_id"] == "bundle-1"
     from phase_agent.tools.workflows.post_mc_dft_policy import register_sampling
+
+    from phase_agent.tools.workflows.post_mc_dft_policy import pending_sampled_frames
+
+    replay_state = {**state, "qbc_candidates": [], "remote_finetune_jobs": held_state["remote_finetune_jobs"]}
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        _import_supplemental_dft_sampling(source, destination, replay_state, "bundle-1", "mace-test")
+    assert not replay_state["qbc_candidates"]
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        pending_sampled_frames(replay_state, state["remote_dft_sampling"]["bundle-1"])
 
     later = {**_sample("f"), "model_version": "mace-test"}
     register_sampling(state, later)

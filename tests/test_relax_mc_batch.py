@@ -356,6 +356,31 @@ def test_model_missing_and_input_corruption_submit_no_children(tmp_path, monkeyp
     assert calls == []
 
 
+def test_later_round_legacy_direct_imports_only_calculations(tmp_path, monkeypatch):
+    _, _, _, context, _, result = package(tmp_path, count=3)
+    execute, _ = fake_executor(monkeypatch)
+    outcome = run_batch(result["directory"], submit=True, batch_executor=execute)
+    returned = Path(result["expected_results_archive"])
+    returned.parent.mkdir(exist_ok=True)
+    shutil.copy2(outcome["archive"], returned)
+    state = result["state"]
+    state["upload_layout"]["scientific_epochs"] = {"m1": 1}
+    monkeypatch.setattr(
+        "phase_agent.science.qbc.remote_dft_sampling.verify_remote_dft_sampling",
+        lambda *args, **kwargs: pytest.fail("obsolete DIRECT picks must not be consumed"),
+    )
+    batch_id = result["bundle_id"]
+    imported = import_results(
+        action={"parameters": {"bundle_id": batch_id}},
+        context={**context, "event_state": state},
+    )["state"]
+    record = imported["relax_mc_batches"][batch_id]
+    assert record["formal_recovery_status"] == "accepted"
+    assert record["remote_dft_sampling"]["status"] == "requires_resampling"
+    assert not imported.get("active_dft_sampling")
+    assert not imported.get("qbc_candidates")
+
+
 def test_return_import_rebases_results_preserves_ledger_and_is_idempotent(tmp_path, monkeypatch):
     manager, state, config, context, action, result = package(tmp_path)
     config["phase_diagram_directory"] = str(tmp_path / "analysis")
