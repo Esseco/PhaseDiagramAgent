@@ -11,6 +11,26 @@ STATE_FIELDS = "__phase_state_fields_v1__"
 STATE_FIELDS_V2 = "__phase_state_fields_v2__"
 
 
+CAS_PREFIX = "phase-cas-v3:"
+CAS_PREFIXES = (CAS_PREFIX, "phase-cas-v1:", "phase-cas-v2:")
+
+
+def checkpoint_payload_kind(kind):
+    """Unwrap known CAS envelopes for routing-only readers, never unknown versions."""
+    for prefix in CAS_PREFIXES:
+        if kind.startswith(prefix):
+            return kind[len(prefix):]
+    if kind.startswith("phase-cas-"):
+        raise ValueError("Unknown checkpoint format; storage collection blocked")
+    return kind
+
+
+def _mapping_digest(keys, chunks):
+    import json
+
+    return sha256(json.dumps([keys, chunks], separators=(",", ":")).encode()).hexdigest()
+
+
 class SealedCheckpointList:
     """Own a detached checkpoint list with no mutable access from graph nodes."""
 
@@ -33,11 +53,11 @@ class SealedCheckpointList:
     def mutable_copy(self):
         return deepcopy(self.__rows)
 
+    def _store_audit(self, serde):
+        return serde._audit_reference(self.__rows)
+
     def _stream(self, serde):
         return serde._stream_list(self.__rows)
-
-    def _inline_for_serialization(self):
-        return self.__rows
 
 
 class CheckpointBlobSerde:
@@ -46,6 +66,7 @@ class CheckpointBlobSerde:
         self.raw_delegate = getattr(delegate, "delegate", delegate)
         self.threshold = threshold
         self._sealed_lists = {}
+        self._sealed_audits = {}
         self._routing_only = ContextVar("checkpoint_routing_only", default=False)
         self._wait_checkpoint_id = ContextVar("wait_checkpoint_id", default=None)
 
@@ -72,6 +93,54 @@ class CheckpointBlobSerde:
             "CREATE TABLE IF NOT EXISTS checkpoint_payloads (id TEXT PRIMARY KEY, kind TEXT NOT NULL, data BLOB NOT NULL)"
         )
 
+    def _store(self, kind, data):
+        identity = sha256(kind.encode() + b"\0" + data).hexdigest()
+        with self.lock:
+            self._table()
+            # A previously seen payload may have disappeared after a transaction rollback.
+            existing = self.connection.execute(
+                "SELECT 1 FROM checkpoint_payloads WHERE id=?", (identity,)
+            ).fetchone()
+            if existing is None:
+                compressed = zlib.compress(data, 1)
+                stored_kind, stored_data = (
+                    ("zlib:" + kind, compressed)
+                    if len(compressed) < len(data)
+                    else (kind, data)
+                )
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO checkpoint_payloads VALUES (?,?,?)",
+                    (identity, stored_kind, stored_data),
+                )
+        return identity
+
+    def _audit_reference(self, item):
+        """Share completed rows across snapshots, preserving order and invocation IDs."""
+        mapping = type(item) is dict
+        rows = list(item.values()) if mapping else item
+        # Batch small rows, but isolate large receipts so appending even one
+        # small event never rewrites a previous multi-MB decision.
+        chunks, pending, size = [], [], 0
+        for row in rows:
+            kind, data = self.raw_delegate.dumps_typed([row])
+            if pending and size + len(data) > self.threshold:
+                chunks.append(self._store(*self.raw_delegate.dumps_typed(pending)))
+                pending, size = [], 0
+            if len(data) >= self.threshold:
+                chunks.append(self._store(kind, data))
+            else:
+                pending.append(row)
+                size += len(data)
+        if not chunks:
+            return {"inline": item}
+        if pending:
+            chunks.append(self._store(*self.raw_delegate.dumps_typed(pending)))
+        if mapping:
+            keys = list(item)
+            return {"chunks": chunks, "mapping_keys": keys,
+                    "mapping_digest": _mapping_digest(keys, chunks)}
+        return {"chunks": chunks, "length": len(rows)}
+
     def _state(self, value, memo=None):
         if not isinstance(value, dict):
             return value
@@ -81,47 +150,41 @@ class CheckpointBlobSerde:
             return cached[1]
         fields = {}
         for name, item in value.items():
-            prior = memo.get(("field", id(item)))
+            audit_list = name in {"decisions", "event_history", "action_records"}
+            mapping = name == "invocations" and type(item) is dict
+            field_key = ("field", id(item), mapping, audit_list)
+            prior = memo.get(field_key)
             if prior is not None and prior[0] is item:
                 fields[name] = prior[1]
+                continue
+            if mapping or (audit_list and isinstance(item, (list, SealedCheckpointList))):
+                fields[name] = (
+                    self._sealed_audit_reference(item)
+                    if isinstance(item, SealedCheckpointList)
+                    else self._audit_reference(item)
+                )
+                memo[field_key] = (item, fields[name])
                 continue
             if isinstance(item, SealedCheckpointList):
                 identity = self._sealed_list_reference(item)
                 if identity is not None:
                     fields[name] = {"blob": identity}
-                    memo[("field", id(item))] = (item, fields[name])
+                    memo[field_key] = (item, fields[name])
                     continue
                 item = item.mutable_copy()
             elif type(item) is list and len(item) >= 1024:
                 identity = self._stream_list(item)
                 if identity is not None:
                     fields[name] = {"blob": identity}
-                    memo[("field", id(item))] = (item, fields[name])
+                    memo[field_key] = (item, fields[name])
                     continue
             kind, data = self.raw_delegate.dumps_typed(item)
             if len(data) < self.threshold:
                 fields[name] = {"inline": item}
                 continue
-            identity = sha256(kind.encode() + b"\0" + data).hexdigest()
-            with self.lock:
-                self._table()
-                # A previously seen payload may have disappeared after a transaction rollback.
-                existing = self.connection.execute(
-                    "SELECT 1 FROM checkpoint_payloads WHERE id=?", (identity,)
-                ).fetchone()
-                if existing is None:
-                    compressed = zlib.compress(data, 1)
-                    stored_kind, stored_data = (
-                        ("zlib:" + kind, compressed)
-                        if len(compressed) < len(data)
-                        else (kind, data)
-                    )
-                    self.connection.execute(
-                        "INSERT OR IGNORE INTO checkpoint_payloads VALUES (?,?,?)",
-                        (identity, stored_kind, stored_data),
-                    )
+            identity = self._store(kind, data)
             fields[name] = {"blob": identity}
-            memo[("field", id(item))] = (item, fields[name])
+            memo[field_key] = (item, fields[name])
         instance = memo.get("next_state_instance", 0)
         memo["next_state_instance"] = instance + 1
         # Optional metadata: older readers ignore it. Preserve only actual
@@ -134,6 +197,44 @@ class CheckpointBlobSerde:
         }
         memo[("state", id(value))] = (value, result)
         return result
+
+    def _sealed_audit_reference(self, item):
+        key = id(item)
+        with self.lock:
+            prior = self._sealed_audits.get(key)
+            if prior is not None and prior[0]() is item:
+                reference = prior[1]
+                ids = tuple(dict.fromkeys(reference["chunks"]))
+                # Check the referenced rows inside the writer transaction.
+                # A rollback or collection may remove previously seen chunks.
+                started = not self.connection.in_transaction
+                if started:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                try:
+                    for start in range(0, len(ids), 500):
+                        batch = ids[start:start + 500]
+                        placeholders = ",".join("?" for _ in batch)
+                        found, = self.connection.execute(
+                            f"SELECT COUNT(*) FROM checkpoint_payloads WHERE id IN ({placeholders})",
+                            batch,
+                        ).fetchone()
+                        if found != len(batch):
+                            break
+                    else:
+                        return reference
+                except BaseException:
+                    if started:
+                        self.connection.rollback()
+                    raise
+                if started:
+                    self.connection.rollback()
+        reference = item._store_audit(self)
+        if "chunks" in reference:
+            with self.lock:
+                if key not in self._sealed_audits and len(self._sealed_audits) >= 16:
+                    self._sealed_audits.pop(next(iter(self._sealed_audits)))
+                self._sealed_audits[key] = (ref(item), reference)
+        return reference
 
     def _sealed_list_reference(self, item):
         key = id(item)
@@ -340,6 +441,15 @@ class CheckpointBlobSerde:
                             memo[blob_key] = item
                         result[name] = item
                 if chunks is not None:
+                    if "mapping_keys" in reference:
+                        keys = reference["mapping_keys"]
+                        if (name != "invocations" or not isinstance(keys, list)
+                                or len(keys) != len(parts) or len(set(keys)) != len(keys)):
+                            raise ValueError("Invalid checkpoint invocation keys")
+                        if reference.get("mapping_digest") != _mapping_digest(keys, chunks):
+                            raise ValueError("Checkpoint invocation mapping checksum mismatch")
+                        result[name] = dict(zip(keys, parts, strict=True))
+                        continue
                     if (
                         type(reference.get("length")) is not int
                         or len(parts) != reference["length"]
@@ -350,30 +460,43 @@ class CheckpointBlobSerde:
             memo[key] = (fields, result)
         return result
 
-    def _frame(self, value, restore=False, memo=None, *, inline=False):
-        if not isinstance(value, dict):
-            return value
-        if inline:
-
-            def state(item):
-                return {
-                    key: field._inline_for_serialization()
-                    if isinstance(field, SealedCheckpointList)
-                    else field
-                    for key, field in item.items()
-                }
-        else:
-            state = (
-                (lambda item: self._restore_state(item, memo))
-                if restore
-                else lambda item: self._state(item, memo)
-            )
+    def _node_fields(self, value, restore, memo):
+        """Keep routing/status inline. Share heavy node outputs across channels and writes."""
         result = dict(value)
+        for key in ("events", "execution", "execution_result", "automatic_results", "combined_results"):
+            item = value.get(key)
+            if restore:
+                if isinstance(item, dict) and set(item) == {STATE_FIELDS_V2}:
+                    if self._routing_only.get():
+                        continue
+                    result[key] = self._restore_state(item, memo)[key]
+            elif key == "events" and type(item) is list:
+                # Zero-execution reconciliation inspects this single event
+                # directly from the envelope without loading business blobs.
+                if (value.get("submitted") is False and len(item) == 1
+                        and isinstance(item[0], dict) and not item[0].get("execution")
+                        and not item[0].get("execution_result")):
+                    continue
+                ref = self._audit_reference(item)
+                if "chunks" in ref:
+                    result[key] = {STATE_FIELDS_V2: {key: ref}}
+            elif isinstance(item, (list, dict)) and item:
+                kind, data = self.raw_delegate.dumps_typed(item)
+                if len(data) >= self.threshold:
+                    result[key] = {STATE_FIELDS_V2: {key: {"blob": self._store(kind, data)}}}
+        return result
+
+    def _frame(self, value, restore=False, memo=None):
+        state = self._restore_state if restore else self._state
+        result = self._node_fields(value, restore, memo)
         if isinstance(result.get("loaded_state"), dict):
-            result["loaded_state"] = state(result["loaded_state"])
+            result["loaded_state"] = state(result["loaded_state"], memo)
         for name in ("pre_reconciled", "feedback", "result"):
-            if isinstance(result.get(name), dict) and isinstance(result[name].get("state"), dict):
-                result[name] = {**result[name], "state": state(result[name]["state"])}
+            if isinstance(result.get(name), dict):
+                child = self._node_fields(result[name], restore, memo)
+                if isinstance(child.get("state"), dict):
+                    child["state"] = state(child["state"], memo)
+                result[name] = child
         return result
 
     def _value(self, value, restore=False, memo=None):
@@ -381,23 +504,18 @@ class CheckpointBlobSerde:
             return value
         memo = memo if memo is not None else {}
         result = dict(value)
-        if not restore and isinstance(value.get("business_frame"), dict):
-            result["business_frame"] = self._frame(value["business_frame"], inline=True)
+        if isinstance(value.get("business_frame"), dict):
+            result["business_frame"] = self._frame(value["business_frame"], restore, memo)
         if isinstance(value.get("channel_values"), dict):
             if restore and value.get("id") and value["id"] == self._wait_checkpoint_id.get():
                 memo["share_wait_history"] = True
             channels = dict(value["channel_values"])
-            # LangGraph also persists the child's input on __start__. Preserve
-            # the historical inline representation on this internal channel.
+            # The child input also carries the business frame at graph entry.
             start = channels.get("__start__")
-            if (
-                not restore
-                and isinstance(start, dict)
-                and isinstance(start.get("business_frame"), dict)
-            ):
+            if isinstance(start, dict) and isinstance(start.get("business_frame"), dict):
                 channels["__start__"] = {
                     **start,
-                    "business_frame": self._frame(start["business_frame"], inline=True),
+                    "business_frame": self._frame(start["business_frame"], restore, memo),
                 }
             if isinstance(channels.get("business_frame"), dict):
                 channels["business_frame"] = self._frame(channels["business_frame"], restore, memo)
@@ -410,13 +528,11 @@ class CheckpointBlobSerde:
             name in value for name in ("loaded_state", "pre_reconciled", "_workflow_prepared")
         ):
             result = self._frame(value, restore, memo)
-        elif isinstance(value.get("state"), dict):
-            state = (
-                (lambda item: self._restore_state(item, memo))
-                if restore
-                else lambda item: self._state(item, memo)
-            )
-            result["state"] = state(value["state"])
+        else:
+            result = self._node_fields(result, restore, memo)
+            if isinstance(value.get("state"), dict):
+                state = self._restore_state if restore else self._state
+                result["state"] = state(value["state"], memo)
         return result
 
     def dumps_typed(self, value):
@@ -427,11 +543,11 @@ class CheckpointBlobSerde:
         memo = {}
         for value in values:
             kind, data = self.delegate.dumps_typed(self._value(value, memo=memo))
-            yield "phase-cas-v1:" + kind, data
+            yield CAS_PREFIX + kind, data
 
     def loads_typed(self, value):
         kind, data = value
-        prefix = next((p for p in ("phase-cas-v1:", "phase-cas-v2:") if kind.startswith(p)), None)
-        if prefix is None:
+        encoding = checkpoint_payload_kind(kind)
+        if encoding == kind:
             return self.delegate.loads_typed(value)
-        return self._value(self.delegate.loads_typed((kind[len(prefix) :], data)), restore=True)
+        return self._value(self.delegate.loads_typed((encoding, data)), restore=True)
