@@ -357,6 +357,16 @@ def collect_trajectory_frames(
             result_path = root / result_path
         task_dir = result_path if result_path.is_dir() else result_path.parent
 
+        # MC exports its best structure separately from the worker trajectories.
+        if task["stage"] == "deep_search" and task.get("input_path"):
+            worker = (root / task["input_path"]).resolve().parent
+            if worker.is_relative_to(root.resolve()) and (
+                (worker / "pool").is_dir()
+                or (worker / "initial_relax_traj.json").is_file()
+                or (worker / "initial_relax_traj.json.gz").is_file()
+            ):
+                task_dir = worker
+
         traj_sources = []
         init_traj = _read_json_maybe_gz(task_dir / "initial_relax_traj.json")
         if isinstance(init_traj, list):
@@ -667,7 +677,15 @@ def run_remote_dft_sampling(
         if strict
         else None
     )
+    held = set(manifest.get("holdout_geometry_ids") or [])
     gs_frames = collect_final_gs_frames(snapshot, existing_dft_hashes, seen_geometries)
+    if held:
+        from ase.io import read
+        from phase_agent.science.training.prepare_pt_replay import split_geometry_id
+
+        gs_frames = [r for r in gs_frames if split_geometry_id(
+            read(r["structure_path"], format="vasp")
+        ) not in held]
     joint = manifest.get("joint_sampling")
     if joint is not None:
         if policy != INITIAL_DIRECT_POLICY or dft_refs or not direct_cfg.get("fixed_features"):
@@ -691,6 +709,8 @@ def run_remote_dft_sampling(
         seen_geometries=seen_geometries,
         expected_committee=expected_committee if adaptive is not None else None,
     )
+    if held:
+        traj_frames = [r for r in traj_frames if split_geometry_id(r["atoms"]) not in held]
     if joint is not None:
         from phase_agent.science.training import joint_sampling
 
@@ -1099,17 +1119,24 @@ def verify_remote_dft_sampling(
                 if not math.isclose(float(row[k]), expected[k], rel_tol=1e-7, abs_tol=1e-9):
                     raise ValueError(f"remote_dft_sampling_weight_mismatch:{k}")
 
+    from phase_agent.science.training.cumulative_training_records import reserved_holdouts
+
+    held = reserved_holdouts(state)[1]
+    if held:
+        from ase.io import read
+        from phase_agent.science.training.prepare_pt_replay import split_geometry_id
+
+        if any(split_geometry_id(read(destination / r["structure_path"], format="vasp"))
+               in held for r in selected):
+            raise ValueError("remote_dft_sampling_holdout_overlap")
+
     if snapshot is not None:
         cleaned_snapshot, _ = _cleaned_hull_snapshot(state, snapshot)
         previous_geometries = set()
         if strict:
-            previous_geometries.update(
-                key
-                for row in state.get("dft_dataset_records") or []
-                if row.get("status") == "completed"
-                and row.get("training_ready") is True
-                and (key := geometry_key(row))
-            )
+            from phase_agent.science.training.cumulative_training_records import sampling_references
+
+            previous_geometries.update(geometry_key(row) for row in sampling_references(state))
             previous_geometries.update(
                 key
                 for row in state.get("tasks") or []
@@ -1123,6 +1150,9 @@ def verify_remote_dft_sampling(
             if e.get("is_stable")
             and e.get("structure_sha256")
             and e.get("structure_sha256") not in existing_dft_hashes
+            and not (held and e.get("structure_path") and split_geometry_id(
+                read(e["structure_path"], format="vasp")
+            ) in held)
             and (
                 not strict
                 or not e.get("structure_path")

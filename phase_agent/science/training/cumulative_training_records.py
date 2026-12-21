@@ -58,3 +58,29 @@ def cumulative_training_records(state):
         if identity:
             seen.add(identity)
     return rows
+
+
+def sampling_references(state):
+    """Verified DFT geometries shared by remote FPS and local GS verification."""
+    from phase_agent.analysis.convergence.independent_evidence import geometry_key
+
+    held = reserved_holdouts(state)
+    seen = set()
+    for row in [*(state.get("dft_dataset_records") or []), *cumulative_training_records(state)]:
+        if not (
+            row.get("status") == "completed"
+            and row.get("checks_passed") is True
+            and row.get("converged") is True
+            and (row.get("final_frame_valid") is True or (
+                row.get("dft_data_role") == "external_ft_train" and row.get("source_sha256")
+                and "final_frame_valid" not in row
+            ))
+            and row.get("training_ready") is True
+            and isinstance(row.get("structure"), dict)
+            and not reserved_record(row, held)
+        ):
+            continue
+        key = geometry_key(row)
+        if key and key not in seen:
+            seen.add(key)
+            yield row

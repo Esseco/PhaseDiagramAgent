@@ -65,7 +65,25 @@ def test_weighted_kmeans_pp_preserves_reference_dft_centers():
     assert set(chosen) == {1, 2}
 
 
-def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Path):
+def test_later_model_and_inherited_training():
+    from phase_agent.policies.branch_conditions import first_mlip_search_pending
+    from phase_agent.science.training.cumulative_training_records import sampling_references
+
+    state = dict(confirmed_config_version="c", active_model_version="new")
+    assert first_mlip_search_pending(state)
+    state["upload_layout"] = {"model_rounds": {"new": 2}}
+    assert not first_mlip_search_pending(state)
+    state.pop("upload_layout")
+    rec = dict(status="completed", checks_passed=True, converged=True, training_ready=True,
+               structure=AseAtomsAdaptor.get_structure(_make_atoms(1)).as_dict(),
+               dft_data_role="external_ft_train", source_sha256="verified")
+    state["dft_training_records"] = [rec, rec, dict(rec, checks_passed=False)]
+    assert not first_mlip_search_pending(state)
+    assert len(list(sampling_references(state))) == 1
+
+
+@pytest.mark.parametrize("exported", [True, False])
+def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Path, exported):
     root = tmp_path / "batch"
     task_dir = root / "jobs" / "task_001"
     pool_dir = task_dir / "pool"
@@ -144,7 +162,8 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
                 "stage": "deep_search",
                 "status": "completed",
                 "branch_id": "B1",
-                "result_path": str(task_dir / "result.json"),
+                "input_path": "jobs/task_001/input.json" if exported else None,
+                "result_path": "export/best.vasp" if exported else str(task_dir / "result.json"),
                 "outputs": {},
             }
         ],
@@ -189,6 +208,15 @@ def test_remote_sampling_gs_first_traj_kmeans_and_local_acceptance(tmp_path: Pat
         seed=7,
         feature_extractor=fake_extractor,
     )
+    from ase.io import read
+    from phase_agent.science.training.prepare_pt_replay import split_geometry_id
+
+    held = split_geometry_id(read(root / result["selected"][-1]["structure_path"], format="vasp"))
+    held_state = {**state, "remote_finetune_jobs": {"job": {
+        "activated": True, "report": {"independent_holdout": {"geometry_ids": [held]}},
+    }}}
+    with pytest.raises(ValueError, match="holdout_overlap"):
+        verify_remote_dft_sampling(root, held_state, snapshot=None)
     assert result["gs_count"] == 1
     assert result["kmeans_count"] == 4
     assert result["sampling_method"] == "weighted_kmeans_pp_fps"

@@ -312,17 +312,12 @@ def prepare_batch(*, action, context):
         path.parent.mkdir(exist_ok=True)
         load_structure(reference).to(filename=path, fmt="poscar")
         references[name] = str(path)
+    from phase_agent.science.training.cumulative_training_records import (
+        reserved_holdouts, sampling_references,
+    )
+
     dft_references = []
-    for index, rec in enumerate(state.get("dft_dataset_records") or []):
-        if not (
-            rec.get("status") == "completed"
-            and rec.get("checks_passed") is True
-            and rec.get("converged") is True
-            and rec.get("final_frame_valid") is True
-            and rec.get("training_ready") is True
-            and isinstance(rec.get("structure"), dict)
-        ):
-            continue
+    for index, rec in enumerate(sampling_references(state)):
         from pymatgen.core import Structure
 
         ref_path = root / "references" / "dft_refs" / f"dft_{index:04d}.vasp"
@@ -455,6 +450,7 @@ def prepare_batch(*, action, context):
         "manager": data,
         "phase_references": references,
         "dft_references": dft_references,
+        "holdout_geometry_ids": sorted(reserved_holdouts(state)[1]),
         "dft_sampling_policy": plan["dft_sampling_policy"],
         "dft_sample_target": plan["dft_sample_target"],
         "bootstrap_first_mc": plan["bootstrap_first_mc"],

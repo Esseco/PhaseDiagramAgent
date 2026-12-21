@@ -384,16 +384,27 @@ def import_results(*, action, context, _owned=False):
     candidates = list(by_id.values())
     from phase_agent.science.qbc.remote_dft_sampling import verify_remote_dft_sampling
 
-    sampling_acceptance = verify_remote_dft_sampling(
-        destination,
-        state,
-        expected_power=(config.get("direct") or {}).get("distance_power"),
-        frozen_batch=record,
-        snapshot=(state.get("phase_diagrams") or {}).get("mlip"),
-    )
+    from phase_agent.policies.branch_conditions import later_model_round
+    from phase_agent.science.qbc.remote_dft_sampling import INITIAL_DIRECT_POLICY
+
     expected_sampling_policy = record.get("dft_sampling_policy")
+    # A frozen later-round DIRECT package can return science separately. Never
+    # register its obsolete picks, or expose the branch pool as selected DFT.
+    obsolete = expected_sampling_policy == INITIAL_DIRECT_POLICY and later_model_round(state)
+    if obsolete:
+        sampling_acceptance = {"status": "requires_resampling", "reason": "later_round_direct"}
+        candidates = state.get("qbc_candidates") or []
+    else:
+        sampling_acceptance = verify_remote_dft_sampling(
+            destination,
+            state,
+            expected_power=(config.get("direct") or {}).get("distance_power"),
+            frozen_batch=record,
+            snapshot=(state.get("phase_diagrams") or {}).get("mlip"),
+        )
     if (
         expected_sampling_policy
+        and not obsolete
         and summary["status"] in {"completed", "partial"}
         and (state.get("phase_diagrams") or {}).get("mlip", {}).get("status") == "completed"
         and (
