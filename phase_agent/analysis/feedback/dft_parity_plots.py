@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-PLOT_VERSION = 7
+PLOT_VERSION = 8
 # Display half-ranges (meV/atom and meV/angstrom), not acceptance thresholds.
 _MIN_RESIDUAL_RANGE = {"energy": 5.0, "force": 50.0}
 
@@ -146,6 +146,7 @@ def _export_parity_plots(energies, forces, directory, model_label):
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib import rc_context
+        from matplotlib.ticker import MaxNLocator
     except ImportError as error:
         return {
             "status": "unavailable",
@@ -158,8 +159,8 @@ def _export_parity_plots(energies, forces, directory, model_label):
     with rc_context(
         {
             "font.family": "sans-serif",
-            "font.size": 15,
-            "axes.labelsize": 18,
+            "font.size": 18,
+            "axes.labelsize": 21,
             "pdf.fonttype": 42,
             "svg.fonttype": "none",
         }
@@ -198,11 +199,11 @@ def _export_parity_plots(energies, forces, directory, model_label):
                 xlabel=rf"${symbol}_{{\mathrm{{DFT}}}}$ ({axis_unit})",
                 ylabel=rf"$\Delta {symbol}$ ({unit})",
             )
-            lower.locator_params(axis="x", nbins=5)
-            ax.locator_params(axis="y", nbins=5)
-            lower.locator_params(axis="y", nbins=4, symmetric=True)
+            for axis in (lower.xaxis, ax.yaxis):
+                axis.set_major_locator(MaxNLocator(nbins=6, min_n_ticks=5))
+            lower.yaxis.set_major_locator(MaxNLocator(nbins=5, symmetric=True, min_n_ticks=5))
             fig.align_ylabels()
-            ax.set_title(f"{title}\n{model_label}", loc="left", fontsize=16, pad=14)
+            ax.set_title(f"{title}\n{model_label}", loc="left", fontsize=18, pad=14)
             m = metrics[name]
             ax.text(
                 0.04,
@@ -211,7 +212,7 @@ def _export_parity_plots(energies, forces, directory, model_label):
                 transform=ax.transAxes,
                 va="top",
                 ha="left",
-                fontsize=14,
+                fontsize=17,
             )
             for extension in ("png",):
                 path = directory / f"{name}_parity.{extension}"

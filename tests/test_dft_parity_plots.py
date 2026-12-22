@@ -127,6 +127,10 @@ def test_signed_residual_panels_and_symmetric_limits(tmp_path, monkeypatch, scal
         top, bottom = self.axes
         floor, delta = [(5, -2), (50, 20)][len(checked)]
         assert top.get_shared_x_axes().joined(top, bottom)
+        np.testing.assert_allclose(top.get_yticks(), bottom.get_xticks())
+        for axis in (top.yaxis, bottom.xaxis, bottom.yaxis):
+            lo, hi = axis.get_view_interval()
+            assert sum(lo <= tick <= hi for tick in axis.get_majorticklocs()) >= 5
         assert top.bbox.width == pytest.approx(bottom.bbox.width)
         assert top.bbox.height == pytest.approx(3 * bottom.bbox.height)
         assert len(bottom.collections) == len(bottom.lines) == 1
