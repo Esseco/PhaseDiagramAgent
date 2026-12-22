@@ -128,7 +128,7 @@ def test_signed_residual_panels_and_symmetric_limits(tmp_path, monkeypatch, scal
         floor, delta = [(5, -2), (50, 20)][len(checked)]
         assert top.get_shared_x_axes().joined(top, bottom)
         np.testing.assert_allclose(top.get_yticks(), bottom.get_xticks())
-        for axis in (top.yaxis, bottom.xaxis, bottom.yaxis):
+        for axis in (top.yaxis, bottom.xaxis):
             lo, hi = axis.get_view_interval()
             assert sum(lo <= tick <= hi for tick in axis.get_majorticklocs()) >= 5
         assert top.bbox.width == pytest.approx(bottom.bbox.width)
@@ -140,6 +140,9 @@ def test_signed_residual_panels_and_symmetric_limits(tmp_path, monkeypatch, scal
         np.testing.assert_allclose(residual, delta * scale)
         bound = max(floor, 1.1 * abs(delta * scale))
         assert bottom.get_ylim() == pytest.approx((-bound, bound))
+        ticks = [tick for tick in bottom.get_yticks() if -bound <= tick <= bound]
+        assert len(ticks) == 3
+        assert ticks == pytest.approx([-ticks[-1], 0, ticks[-1]])
         checked.append(floor)
         destination.write(b"preview")
 

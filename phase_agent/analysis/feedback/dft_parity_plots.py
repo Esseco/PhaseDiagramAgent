@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-PLOT_VERSION = 8
+PLOT_VERSION = 9
 # Display half-ranges (meV/atom and meV/angstrom), not acceptance thresholds.
 _MIN_RESIDUAL_RANGE = {"energy": 5.0, "force": 50.0}
 
@@ -201,7 +201,7 @@ def _export_parity_plots(energies, forces, directory, model_label):
             )
             for axis in (lower.xaxis, ax.yaxis):
                 axis.set_major_locator(MaxNLocator(nbins=6, min_n_ticks=5))
-            lower.yaxis.set_major_locator(MaxNLocator(nbins=5, symmetric=True, min_n_ticks=5))
+            lower.yaxis.set_major_locator(MaxNLocator(nbins=2, symmetric=True, min_n_ticks=3))
             fig.align_ylabels()
             ax.set_title(f"{title}\n{model_label}", loc="left", fontsize=18, pad=14)
             m = metrics[name]
