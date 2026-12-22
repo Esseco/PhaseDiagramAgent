@@ -109,3 +109,36 @@ def test_new_parity_plots_only_publish_png(tmp_path):
     assert set(report["files"]) == {"energy_png", "force_png"}
     assert not list(tmp_path.glob("*.pdf"))
     assert not list(tmp_path.glob("*.svg"))
+
+
+@pytest.mark.parametrize("scale", [1, 100])
+def test_signed_residual_panels_and_symmetric_limits(tmp_path, monkeypatch, scale):
+    import numpy as np
+    from matplotlib.figure import Figure
+
+    energy, force = tables()
+    energy[0]["mlip_energy_eV_per_atom"] = energy[0]["dft_energy_eV_per_atom"] - 0.002 * scale
+    for row in force:
+        row["mlip_force_eV_per_A"] = row["dft_force_eV_per_A"] + 0.02 * scale
+    checked = []
+
+    def inspect(self, destination, **kwargs):
+        self.canvas.draw()
+        top, bottom = self.axes
+        floor, delta = [(5, -2), (50, 20)][len(checked)]
+        assert top.get_shared_x_axes().joined(top, bottom)
+        assert top.bbox.width == pytest.approx(bottom.bbox.width)
+        assert top.bbox.height == pytest.approx(3 * bottom.bbox.height)
+        assert len(bottom.collections) == len(bottom.lines) == 1
+        np.testing.assert_allclose(bottom.lines[0].get_ydata(), 0)
+        x, residual = bottom.collections[0].get_offsets().T
+        np.testing.assert_allclose(x, top.collections[0].get_offsets()[:, 0])
+        np.testing.assert_allclose(residual, delta * scale)
+        bound = max(floor, 1.1 * abs(delta * scale))
+        assert bottom.get_ylim() == pytest.approx((-bound, bound))
+        checked.append(floor)
+        destination.write(b"preview")
+
+    monkeypatch.setattr(Figure, "savefig", inspect)
+    export_parity_plots(energy, force, tmp_path, "epoch0")
+    assert checked == [5, 50]

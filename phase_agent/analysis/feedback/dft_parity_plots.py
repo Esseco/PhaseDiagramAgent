@@ -7,7 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
-PLOT_VERSION = 6
+PLOT_VERSION = 7
+# Display half-ranges (meV/atom and meV/angstrom), not acceptance thresholds.
+_MIN_RESIDUAL_RANGE = {"energy": 5.0, "force": 50.0}
 
 
 def archive_filtered_parity(root, directory, energies, forces, model_label):
@@ -126,8 +128,8 @@ def _export_parity_plots(energies, forces, directory, model_label):
             "structures": len({r["task_id"] for r in paired}),
             "excluded_rows": len(rows) - len(paired),
         }
-        data[name] = x, y
-    x, y = data["force"]
+        data[name] = x, y, error
+    x, y, _ = data["force"]
     dft_rms = float(np.sqrt(np.mean(x * x)))
     mlip_rms = float(np.sqrt(np.mean(y * y)))
     ratio = mlip_rms / dft_rms if dft_rms > 0 else None
@@ -154,54 +156,67 @@ def _export_parity_plots(energies, forces, directory, model_label):
     directory.mkdir(parents=True, exist_ok=True)
     files = {}
     with rc_context(
-        {"font.family": "sans-serif", "font.size": 10, "pdf.fonttype": 42, "svg.fonttype": "none"}
+        {
+            "font.family": "sans-serif",
+            "font.size": 15,
+            "axes.labelsize": 18,
+            "pdf.fonttype": 42,
+            "svg.fonttype": "none",
+        }
     ):
         for name, _, _, _, unit, title in groups:
-            x, y = data[name]
-            fig = Figure(figsize=(4.8, 5.4))
+            x, y, residual = data[name]
+            fig = Figure(figsize=(8, 10))
             FigureCanvasAgg(fig)
-            ax = fig.add_subplot(111)
-            fig.subplots_adjust(left=0.20, right=0.96, bottom=0.14, top=0.78)
+            ax, lower = fig.subplots(2, 1, sharex=True, height_ratios=(3, 1))
+            # Six-inch square parity panel and a two-inch residual panel.
+            fig.subplots_adjust(left=0.19, right=0.94, bottom=0.08, top=0.90, hspace=0.05)
             lo, hi = min(x.min(), y.min()), max(x.max(), y.max())
             pad = max(float(hi - lo) * 0.06, 0.01)
-            ax.scatter(
-                x,
-                y,
-                s=22 if name == "energy" else 5,
-                alpha=0.8 if name == "energy" else 0.28,
-                color="#3679A2",
-                linewidths=0,
-                rasterized=True,
-            )
-            ax.plot([lo - pad, hi + pad], [lo - pad, hi + pad], "--", color="#666666", linewidth=1)
+            limits = (lo - pad, hi + pad)
+            for panel, values in ((ax, y), (lower, residual)):
+                panel.scatter(
+                    x,
+                    values,
+                    s=28 if name == "energy" else 7,
+                    alpha=0.8 if name == "energy" else 0.28,
+                    color="#3679A2",
+                    linewidths=0,
+                    rasterized=True,
+                )
+            ax.plot(limits, limits, "--", color="#666666", linewidth=1.2)
             axis_unit = unit.replace("meV", "eV")
             symbol = "E" if name == "energy" else "F"
             ax.set(
-                xlim=(lo - pad, hi + pad),
-                ylim=(lo - pad, hi + pad),
-                xlabel=rf"${symbol}_{{\mathrm{{DFT}}}}$ ({axis_unit})",
-                ylabel=rf"${symbol}_{{\mathrm{{MLIP}}}}$ ({axis_unit})",
+                xlim=limits, ylim=limits, ylabel=rf"${symbol}_{{\mathrm{{MLIP}}}}$ ({axis_unit})"
             )
             ax.set_aspect("equal", adjustable="box")
-            for spine in ax.spines.values():
-                spine.set_visible(True)
+            lower.axhline(0, ls="--", color="#444444", linewidth=1.2)
+            bound = max(_MIN_RESIDUAL_RANGE[name], 1.10 * float(np.max(np.abs(residual))))
+            lower.set(
+                ylim=(-bound, bound),
+                xlabel=rf"${symbol}_{{\mathrm{{DFT}}}}$ ({axis_unit})",
+                ylabel=rf"$\Delta {symbol}$ ({unit})",
+            )
+            lower.locator_params(axis="x", nbins=5)
+            ax.locator_params(axis="y", nbins=5)
+            lower.locator_params(axis="y", nbins=4, symmetric=True)
+            fig.align_ylabels()
+            ax.set_title(f"{title}\n{model_label}", loc="left", fontsize=16, pad=14)
             m = metrics[name]
-            fig.text(0.20, 0.95, title, size=13, weight="bold")
-            fig.text(0.20, 0.91, model_label, size=10)
             ax.text(
                 0.04,
                 0.96,
-                f"MAE = {m['mae']:.1f} {unit}\nRMSE = {m['rmse']:.1f} {unit}",
+                f"MAE = {m['mae']:.1f} {unit}\nRMSE = {m['rmse']:.1f} {unit}\nn = {m['points']:,}",
                 transform=ax.transAxes,
                 va="top",
                 ha="left",
-                fontsize=10,
+                fontsize=14,
             )
-            fig.text(0.20, 0.82, f"n = {m['points']:,}", size=10)
             for extension in ("png",):
                 path = directory / f"{name}_parity.{extension}"
                 buffer = io.BytesIO()
-                fig.savefig(buffer, format=extension, dpi=600)
+                fig.savefig(buffer, format=extension, dpi=600, bbox_inches="tight", pad_inches=0.18)
                 from phase_agent.analysis.feedback.export_dft_products import _publish_bytes
 
                 _publish_bytes(path, buffer.getvalue())
