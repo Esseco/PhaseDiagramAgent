@@ -26,6 +26,7 @@ def _runtime_source_checksums():
         name: file_checksum(Path(__file__).with_name(name))
         for name in ("run.py", "dependencies.py", "analysis.py", "return_payload.py", "prepare.py")
     }
+    checksums["job_arrays.py"] = file_checksum(Path(__file__).parents[1] / "slurm/job_arrays.py")
     checksums["hpc_policy.py"] = file_checksum(Path(__file__).parents[1] / "slurm/hpc_policy.py")
     from phase_agent.science.structures.identify_layered_phase_fast import registry
 

@@ -127,8 +127,12 @@ def test_fake_sbatch_dispatch_retries_do_not_duplicate(tmp_path, monkeypatch):
     namespace["preflight_environment"] = lambda *args, **kwargs: {"status": "passed"}
     namespace["run"](remote)
     namespace["run"](remote)
-    assert len(calls) == 3
-    assert all(cmd == ["sbatch", "--parsable", "GPU.sh"] for cmd, _ in calls)
+    assert len(calls) == 1
+    command, cwd = calls[0]
+    assert command[:2] == ["sbatch", "--parsable"]
+    assert "#SBATCH --array=1-3" in (cwd / command[-1]).read_text()
+    rows = json.loads((remote / ".submitted_jobs.json").read_text())["jobs"]
+    assert {r["array_task_id"] for r in rows.values()} == {"101_1", "101_2", "101_3"}
 
 
 def test_parallel_publish_and_corruption_rejected(tmp_path):

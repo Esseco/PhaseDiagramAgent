@@ -96,7 +96,7 @@ class SlurmIO:
                 )
                 return None
 
-        queued = query(["squeue", "--noheader", "--jobs", ",".join(ids), "--format=%A"])
+        queued = query(["squeue", "--array", "--noheader", "--jobs", ",".join(ids), "--format=%i"])
         if queued is not None and queued.returncode == 0:
             return set(queued.stdout.split())
         accounting = query(
@@ -132,7 +132,7 @@ class SlurmIO:
             "--parsable2",
             "--jobs",
             ",".join(ids),
-            "--format=JobIDRaw,State,ExitCode,Reason,ElapsedRaw,NodeList",
+            "--format=JobID%64,State,ExitCode,Reason,ElapsedRaw,NodeList",
         ]
         rows = {job: {"state": "UNKNOWN", "exit_code": None} for job in ids}
         try:
@@ -175,7 +175,7 @@ def check_submission_receipt(record, label="submission"):
         raise RuntimeError(f"{label}_receipt_uncertain; inspect Slurm before retry")
 
 
-def submit_once(root, state, manager, io, record, script, *, dependency=None):
+def submit_once(root, state, manager, io, record, script, *, dependency=None, exclude_nodes=()):
     """Record intent before calling Slurm. Only a verified recovery may clear a lost receipt."""
     check_submission_receipt(record)
     if record.get("job_id"):
@@ -183,12 +183,44 @@ def submit_once(root, state, manager, io, record, script, *, dependency=None):
     inspect_job(Path(script).read_bytes())
     record["submission_state"] = "submitting"
     checkpoint(root, state, manager)
-    job_id = io.submit(script) if dependency is None else io.submit(script, dependency=dependency)
+    kwargs = {"dependency": dependency} if dependency else {}
+    if exclude_nodes:
+        kwargs["exclude_nodes"] = exclude_nodes
+    job_id = io.submit(script, **kwargs)
     if not str(job_id).isdigit():
         raise ValueError("invalid_sbatch_receipt; inspect scheduler before retry")
     record.update(job_id=str(job_id), submission_state="submitted")
     checkpoint(root, state, manager)
     return record["job_id"]
+
+
+def submit_batches(root, state, manager, io, batches, manifest, *, scripts=None, exclude_nodes=()):
+    from phase_agent.tools.slurm.job_arrays import array_groups, array_script
+
+    for batch in batches:
+        check_submission_receipt(batch)
+    pending = [b for b in batches if not b.get("job_id")]
+    paths = [scripts[b["batch_id"]] if scripts else b["script_path"] for b in pending]
+    groups = array_groups((i, path, pending[i].get("stage")) for i, path in enumerate(paths))
+    phase = state["relax_mc_remote"]["phase"]
+    label = f"{manifest['bundle_id']}-wave{phase}"
+    for indices in groups:
+        if len(indices) == 1:
+            i = indices[0]
+            submit_once(root, state, manager, io, pending[i], paths[i], exclude_nodes=exclude_nodes)
+            continue
+        entry = array_script(root, [paths[i] for i in indices], label)
+        for index, i in enumerate(indices, 1):
+            pending[i].update(array_index=index, array_name=entry.stem, submission_state="submitting")
+        checkpoint(root, state, manager)
+        parent = str(io.submit(entry, exclude_nodes=exclude_nodes) if exclude_nodes else io.submit(entry))
+        if not parent.isdigit():
+            raise ValueError("invalid_sbatch_receipt; inspect scheduler before retry")
+        for i in indices:
+            batch = pending[i]
+            batch.update(array_job_id=parent, job_id=f"{parent}_{batch['array_index']}",
+                         submission_state="submitted")
+        checkpoint(root, state, manager)
 
 
 def _balanced_batch_sizes(state, profiles, sizes):
@@ -340,6 +372,8 @@ def wave(
         for batch in pending:
             check_submission_receipt(batch)
         active_ids = io.active([row["job_id"] for row in pending if row.get("job_id")])
+        available = max(0, concurrency - len(active_ids))
+        ready = [b for b in pending if not b.get("job_id")][:available]
         for batch in pending:
             if batch.get("job_id") and batch["job_id"] not in active_ids:
                 collected.update({r["task_id"]: r for r in runner.collect_results(state)})
@@ -366,8 +400,8 @@ def wave(
                         "remote_results_unverified; see return_diagnostics.json; no resubmission"
                     )
                 batch["relax_mc_wave_done"] = True
-            elif not batch.get("job_id") and len(active_ids) < concurrency:
-                active_ids.add(submit_once(root, state, manager, io, batch, batch["script_path"]))
+        if ready:
+            submit_batches(root, state, manager, io, ready, manifest)
         pending = [row for row in pending if not row.get("relax_mc_wave_done")]
         if pending:
             if time.monotonic() > deadline:

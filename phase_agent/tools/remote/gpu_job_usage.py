@@ -120,7 +120,9 @@ def collect(directory):
         def walk(row):
             if isinstance(row, dict):
                 for key, item in row.items():
-                    if key in {"job_id", "slurm_job_id"} and re.fullmatch(
+                    if key == "job_id" and row.get("array_task_id"):
+                        continue
+                    if key in {"job_id", "slurm_job_id", "array_task_id"} and re.fullmatch(
                         r"\d+(?:_\d+)?", str(item)
                     ):
                         ids.add(str(item))
@@ -141,18 +143,20 @@ def collect(directory):
             "-X",
             "-j",
             ",".join(sorted(ids)),
-            "--format=JobIDRaw,ElapsedRaw,AllocTRES,State,Cluster",
+            "--format=JobIDRaw,ElapsedRaw,AllocTRES,State,Cluster,JobID%64",
         ],
         check=True,
         capture_output=True,
         text=True,
     )
     count = 0
+    seen = set()
     for line in result.stdout.splitlines():
         cells = line.split("|")
         if (
             len(cells) < 5
-            or cells[0] not in ids
+            or (cells[0] not in ids and (len(cells) < 6 or cells[5] not in ids))
+            or cells[0] in seen
             or cells[3] in {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING"}
         ):
             continue
@@ -178,6 +182,7 @@ def collect(directory):
             "stage": "scheduler_recovered",
             "job_state": cells[3],
         }
+        seen.add(cells[0])
         save(result_root(directory), row)
         count += 1
     return count

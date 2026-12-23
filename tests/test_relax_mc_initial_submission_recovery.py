@@ -115,9 +115,12 @@ def test_recovers_only_unsubmitted_shards(interrupted_wave):
     retained = root / "remote-1" / "result.json"
     retained_hash = file_checksum(retained)
     outcome = recover(interrupted_wave, expected_plan=preview["plan_id"], io=io)
-    assert outcome["gpu_job_ids"] == ["101", "102", "103", "104"]
-    assert io.calls[-1][1] == "afterany:101:102:103:104"
-    assert [p.parent.name for p, _ in io.calls[:-1]] == ["remote-2", "remote-3", "remote-4"]
+    assert outcome["gpu_job_ids"] == ["101", "102_1", "102_2", "102_3"]
+    assert io.calls[-1][1] == "afterany:101:102"
+    assert len(io.calls) == 2
+    script = io.calls[0][0].read_text()
+    assert "--array=1-3" in script and "remote-1" not in script
+    assert all(f"remote-{i}" in script for i in range(2, 5))
     assert all("--partition=v100m3" in p.read_text() for p, _ in io.calls[:-1])
     assert "--partition=v100g32" in (root / "remote-2" / "submit.sh").read_text()
     assert all("--mem=30G" in p.read_text() for p, _ in io.calls[:-1])
@@ -222,5 +225,6 @@ def test_hold_requires_bound_preview_and_never_starts_mc(interrupted_wave):
         recover(interrupted_wave, expected_plan=preview["plan_id"], io=io)
     result = recover(interrupted_wave, hold_after_relax=True, expected_plan=preview["plan_id"], io=io)
     assert result["status"] == "awaiting_relax_review"
-    assert len(io.calls) == 3 and all(dep is None for _, dep in io.calls)
+    assert len(io.calls) == 1 and io.calls[0][1] is None
+    assert "--array=1-3" in io.calls[0][0].read_text()
     assert read(interrupted_wave[0] / "workflow_state.json")["relax_mc_remote"]["status"] == "paused"

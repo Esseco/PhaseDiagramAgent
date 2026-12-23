@@ -12,6 +12,8 @@ from phase_agent.tools.remote.write_unix_shell_script import write_unix_shell_sc
 DRIVER = (
     Path(__file__).parents[1].joinpath("slurm/hpc_policy.py").read_text(encoding="utf-8")
     + "\n"
+    + Path(__file__).parents[1].joinpath("slurm/job_arrays.py").read_text(encoding="utf-8")
+    + "\n"
     + Path(__file__).with_name("environment_preflight.py").read_text(encoding="utf-8")
     + "\n"
     + Path(__file__).with_name("submission_dispatcher.py").read_text(encoding="utf-8")
