@@ -259,7 +259,22 @@ def _wave_gpu_profile(profiles, stage, existing_batches):
     return profile
 
 
+def _share_wave_time(workers):
+    """Give freshly rendered shards the longest estimate in their stage and partition."""
+    from phase_agent.tools.remote.slurm_walltime import apply_slurm_time
+
+    for shards in workers.values():
+        longest = max(
+            (time for _, time in shards), key=lambda t: tuple(map(int, t.split(":")))
+        )
+        for path, estimate in shards:
+            if estimate != longest:
+                text = apply_slurm_time(path.read_text(encoding="utf8"), longest, overwrite=True)
+                path.write_text(text, encoding="utf8", newline="\n")
+
+
 def prepare_wave(root, state, manager, manifest):
+    workers = {}
     check_profiles(manifest["stage_profiles"])
     config = manifest["config"]
     runner = ManualUploadBatchRunner(
@@ -297,7 +312,13 @@ def prepare_wave(root, state, manager, manifest):
         if gpu_profile(manifest["stage_profiles"], stage).get("partition_pool") is not None:
             batch["gpu_partition"] = profile["slurm_options"]["partition"]
             batch["stage"] = stage
+        options = profile["slurm_options"]
+        if batch.get("estimated_walltime") and not options.get("time"):
+            workers.setdefault((stage, options.get("partition")), []).append(
+                (Path(batch["script_path"]), batch["estimated_walltime"])
+            )
         checkpoint(root, state, manager)
+    _share_wave_time(workers)
     # Validate every unsubmitted child before the first intent, including resumed runs.
     for row in state.get("slurm_batches") or []:
         if not row.get("relax_mc_wave_done") and not row.get("job_id"):

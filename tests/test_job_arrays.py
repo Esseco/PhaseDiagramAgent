@@ -106,3 +106,29 @@ def test_accounting_uses_element_ids_and_deduplicates_raw_ids(tmp_path, monkeypa
     monkeypatch.setattr(usage.subprocess, "run", accounting)
     assert usage.collect(tmp_path) == 2
     assert saved == ["124", "125"]
+
+
+def test_wave_tail_shares_parent_and_only_pending_worker_retries(tmp_path, monkeypatch):
+    from phase_agent.tools.relax_mc_batch import run
+
+    monkeypatch.setattr(run, "checkpoint", lambda *args: None)
+    paths = workers(tmp_path, 3)
+    times = ["02:00:00", "02:00:00", "00:30:00"]
+    for path, time in zip(paths, times):
+        path.write_bytes(path.read_bytes().replace(b"#SBATCH -p", f"#SBATCH --time={time}\n#SBATCH -p".encode()))
+    run._share_wave_time({("deep_search", "v100m3"): list(zip(paths, times))})
+    batches = [dict(stage="deep_search", script_path=p, batch_id=str(i)) for i, p in enumerate(paths)]
+    calls = []
+    io = SimpleNamespace(submit=lambda p: calls.append(p) or str(123 + len(calls)))
+    args = (tmp_path, {"relax_mc_remote": {"phase": 1}}, None, io, batches, {"bundle_id": "MC"})
+    run.submit_batches(*args)
+    assert len(calls) == 1
+    assert "#SBATCH --time=02:00:00" in calls[0].read_text()
+    assert {b["array_name"] for b in batches} == {calls[0].stem}
+    assert [b["job_id"] for b in batches] == ["124_1", "124_2", "124_3"]
+    run.submit_batches(*args)
+    assert len(calls) == 1
+    batches[-1] = dict(stage="deep_search", script_path=paths[-1], batch_id="retry")
+    run.submit_batches(*args)
+    assert calls[1:] == [paths[-1]]
+    assert [b["job_id"] for b in batches] == ["124_1", "124_2", "125"]

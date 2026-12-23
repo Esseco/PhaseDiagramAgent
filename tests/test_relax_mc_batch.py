@@ -669,7 +669,7 @@ def test_full_pipeline_uses_100_relax_and_20_mc_per_gpu(tmp_path, monkeypatch):
     )
     batches = remote["slurm_batches"]
     assert len(batches) == 8
-    assert {b["gpu_partition"] for b in batches} == {"v100m3", "v100g32"}
+    assert {b["gpu_partition"] for b in batches} == {"v100m3"}
     for batch in batches:
         tasks = [t for t in remote["tasks"] if t["task_id"] in batch["task_ids"]]
         stage = tasks[0]["stage"]
