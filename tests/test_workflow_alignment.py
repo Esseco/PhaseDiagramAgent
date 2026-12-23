@@ -25,7 +25,9 @@ def evidence():
             "model_version": "m1",
             "method": "mlip",
             "complete": True,
-            "hull_change": 0.0003,
+            "hull_change": 0.001,
+            "phase_hull_change": 0.0003,
+            "phases_unchanged": True,
             "ground_state_unchanged": True,
         }
     ]

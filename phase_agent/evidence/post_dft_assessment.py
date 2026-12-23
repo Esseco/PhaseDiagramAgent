@@ -182,8 +182,8 @@ def post_dft_assessment(state, config=None):
         or (gs_f_rmse is not None and gs_f_rmse >= gs_force_tol)
     )
     sample_error_high = bool(
-        (sample_e_mae is not None and sample_e_mae > energy_tol)
-        or (sample_f_rmse is not None and sample_f_rmse > force_tol)
+        (sample_e_mae is not None and sample_e_mae >= energy_tol)
+        or (sample_f_rmse is not None and sample_f_rmse >= force_tol)
     )
     untrained_count = len(untrained_valid_ids)
     data_sufficient = untrained_count >= minimum

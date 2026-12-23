@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from math import isfinite
+from math import isclose, isfinite
 from phase_agent.analysis.convergence.single_point_validation import single_point_validation
 from phase_agent.tools.state.task_waiting import awaiting_task_result
 
@@ -20,8 +20,10 @@ def feedback_rules(rules):
     """Use the same confirmed error limits for training decisions and final checks."""
     config = _normalize_rules({k: v for k, v in rules.items() if v is not None})
     return {
-        "stable_feedback_cycles": 1, "minimum_ground_state_dft_fraction": 0.6,
-        "final_energy_mae_tolerance": 0.005, "final_force_rmse_tolerance": 0.05,
+        "stable_feedback_cycles": 1,
+        "minimum_ground_state_dft_fraction": 0.6,
+        "final_energy_mae_tolerance": 0.005,
+        "final_force_rmse_tolerance": 0.05,
         **config,
     }
 
@@ -98,10 +100,10 @@ def check_global_convergence(
         )
     tail = epochs[-required:]
     enough_epochs = len(tail) == required
-    hull_values_known = enough_epochs and all(_number(row.get("hull_change")) for row in tail)
-    ground_states_known = enough_epochs and all(
-        row.get("ground_state_unchanged") is not None for row in tail
-    )
+    change_key = "phase_hull_change" if strict_gs else "hull_change"
+    stable_key = "phases_unchanged" if strict_gs else "ground_state_unchanged"
+    hull_values_known = enough_epochs and all(_number(row.get(change_key)) for row in tail)
+    ground_states_known = enough_epochs and all(row.get(stable_key) is not None for row in tail)
     errors = (
         list(state.get("final_frame_dft_errors") or [])[-minimum_checks:] if minimum_checks else []
     )
@@ -135,15 +137,18 @@ def check_global_convergence(
         limit = float(config[key])
         return value < limit if feedback else value <= limit
 
+    def stable_hull(row):
+        delta = abs(float(row[change_key]))
+        limit = float(config["hull_change_tolerance"])
+        if strict_gs:
+            return delta < limit and not isclose(delta, limit, rel_tol=0, abs_tol=1e-12)
+        return delta <= limit
+
     checks = {
         "model_update_epoch_count": enough_epochs,
-        "hull_stable": hull_values_known
-        and all(
-            (abs(float(row["hull_change"])) < float(config["hull_change_tolerance"])
-             if strict_gs else abs(float(row["hull_change"])) <= float(config["hull_change_tolerance"])) for row in tail
-        ),
+        "hull_stable": hull_values_known and all(stable_hull(row) for row in tail),
         "ground_states_stable": ground_states_known
-        and all(row.get("ground_state_unchanged") is True for row in tail),
+        and all(row.get(stable_key) is True for row in tail),
         "final_frame_dft_calibrated": errors_known
         and recent_mae is not None
         and within(recent_mae, "final_energy_mae_tolerance"),
@@ -157,11 +162,7 @@ def check_global_convergence(
     ):
         if config.get(rule) is not None:
             value = metrics[metric][statistic]
-            checks[rule] = (
-                errors_known
-                and value is not None
-                and within(value, rule)
-            )
+            checks[rule] = errors_known and value is not None and within(value, rule)
     if feedback:
         from phase_agent.analysis.convergence.independent_evidence import ground_state_validation
 
@@ -181,6 +182,8 @@ def check_global_convergence(
                 "fraction"
             ] > float(config.get("minimum_ground_state_dft_fraction", 0.6))
     missing = []
+    if strict_gs and not checks["ground_state_dft_validated"]:
+        missing.append("ground_state_same_frame_single_points")
     if not enough_epochs:
         missing.append(
             "complete_search_dft_feedback_cycles"
