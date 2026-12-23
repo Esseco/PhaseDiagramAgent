@@ -25,6 +25,8 @@ def log_tails(root, batch):
     script = Path(batch.get("script_path") or root / "missing-script")
     job = str(batch.get("job_id") or "unknown")
     paths = {script.parent / f"slurm-{job}.out", root / f"slurm-{job}.out"}
+    if batch.get("array_job_id"):
+        paths.update({root / f"{job}.out", root / f"{job}.err"})
     if script.is_file() and script.resolve().is_relative_to(root):
         content = script.read_text(encoding="utf-8", errors="replace")
         name = re.search(r"^#SBATCH --job-name=(.+)$", content, re.M)

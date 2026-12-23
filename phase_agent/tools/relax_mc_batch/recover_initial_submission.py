@@ -10,7 +10,7 @@ from phase_agent.configuration.defaults.default_slurm_cluster_config import mlip
 from phase_agent.persistence.ledger.phase_data_manager import PhaseDataManager
 from phase_agent.tools.relax_mc_batch.dependencies import submit_analysis
 from phase_agent.tools.relax_mc_batch.files import gpu_profile, read, rebase
-from phase_agent.tools.relax_mc_batch.run import SlurmIO, checkpoint, submit_once, validate_frozen_inputs
+from phase_agent.tools.relax_mc_batch.run import SlurmIO, checkpoint, submit_batches, validate_frozen_inputs
 from phase_agent.tools.remote.integrity import file_checksum, payload_checksum, verify_result
 from phase_agent.tools.remote.transfer_bundle import _archive_lock
 
@@ -32,7 +32,7 @@ def scheduler_rows(since):
             "-S",
             since,
             "-o",
-            "JobIDRaw,JobName%120,State,ExitCode",
+            "JobID%64,JobName%120,State,ExitCode",
         ],
         text=True,
         timeout=45,
@@ -110,7 +110,10 @@ def _plan(root, manifest, state, since, partition, scheduler):
         ]:
             raise ValueError("recovery_script_identity_mismatch:" + batch_id)
         receipt = batch.get("job_id")
-        rows = {tuple(row) for row in accounting if row[1] == name}
+        if batch.get("array_name"):
+            name = batch["array_name"]
+        rows = {tuple(row) for row in accounting if row[1] == name
+                and (not batch.get("array_job_id") or row[0] == receipt)}
         if receipt and rows != {(str(receipt), name, "COMPLETED", "0:0")}:
             raise ValueError("recovery_known_job_unverified:" + batch_id)
         if not receipt and (rows or batch.get("submission_state") == "submitted"):
@@ -158,9 +161,13 @@ def _plan(root, manifest, state, since, partition, scheduler):
             )
     if not known or not retry:
         raise ValueError("recovery_requires_completed_and_unsubmitted_batches")
-    known_names = {bundle_id, *(f"{bundle_id}-{b['batch_id']}" for b in known)}
+    known_jobs = {
+        (str(b["job_id"]), b.get("array_name") or f"{bundle_id}-{b['batch_id']}")
+        for b in batches if b.get("job_id")
+    }
     if any(
-        name.startswith(bundle_id + "-") and name not in known_names for _, name, _, _ in accounting
+        name.startswith(bundle_id + "-") and (job, name) not in known_jobs
+        for job, name, _, _ in accounting
     ):
         raise ValueError("recovery_unexpected_scheduler_job")
     return {
@@ -215,6 +222,7 @@ def recover_initial_submission(
         checkpoint(root, state, manager)
         by_id = {row["batch_id"]: row for row in state["slurm_batches"]}
         try:
+            scripts = {}
             for row in plan["retry_batches"]:
                 batch = by_id[row["batch_id"]]
                 original = root / row["script"]
@@ -236,7 +244,10 @@ def recover_initial_submission(
                 # The approved plan verified absence in squeue, sacct and the result directory.
                 batch.pop("submission_state", None)
                 batch["gpu_partition"] = partition
-                submit_once(root, state, manager, io, batch, script)
+                for key in ("array_name", "array_index", "array_job_id"):
+                    batch.pop(key, None)
+                scripts[row["batch_id"]] = script
+            submit_batches(root, state, manager, io, [by_id[k] for k in scripts], manifest, scripts=scripts)
             if hold_after_relax:
                 # Preserve all job and result bindings until the scientific review.
                 attempt.update(status="awaiting_relax_review")

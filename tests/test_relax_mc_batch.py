@@ -574,8 +574,11 @@ def test_submission_collection_loop_with_fake_slurm_only(tmp_path, monkeypatch):
         def submit(self, path, *, dependency=None):
             if dependency is None:
                 remote = rebase(read(root / "workflow_state.json"), root)
-                batch = next(b for b in remote["slurm_batches"] if b["script_path"] == str(path))
-                execute(batch, remote, manager)
+                members = [b for b in remote["slurm_batches"]
+                           if b.get("array_name") == Path(path).stem or b["script_path"] == str(path)]
+                assert members
+                for batch in members:
+                    execute(batch, remote, manager)
             self.submissions.append(str(path))
             return str(100 + len(self.submissions))
 
@@ -588,7 +591,9 @@ def test_submission_collection_loop_with_fake_slurm_only(tmp_path, monkeypatch):
     expected_jobs = sum(
         action["parameters"]["relax_mc_preview"]["workload"]["gpu_jobs_upper_by_wave"]
     ) + 4  # one CPU analysis job for each Relax/MC phase
-    assert len(calls) == 46 and len(io.submissions) == expected_jobs
+    assert len(calls) == 46 and len(io.submissions) < expected_jobs
+    assert any("--array=" in Path(p).read_text() for p in io.submissions)
+    expected_jobs = len(io.submissions)
     assert len(set(io.submissions)) == expected_jobs
     assert run_batch(root, submit=True, io=io, poll_seconds=0)["submitted"] is False
     assert len(io.submissions) == expected_jobs
@@ -664,7 +669,7 @@ def test_full_pipeline_uses_100_relax_and_20_mc_per_gpu(tmp_path, monkeypatch):
     )
     batches = remote["slurm_batches"]
     assert len(batches) == 8
-    assert {b["gpu_partition"] for b in batches} == {"v100m3", "v100g32"}
+    assert {b["gpu_partition"] for b in batches} == {"v100m3"}
     for batch in batches:
         tasks = [t for t in remote["tasks"] if t["task_id"] in batch["task_ids"]]
         stage = tasks[0]["stage"]

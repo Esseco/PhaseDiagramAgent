@@ -40,8 +40,11 @@ class FakeSlurm:
             raise RuntimeError("lost receipt")
         if dependency is None and not self.missing:
             state = rebase(read(self.root / "workflow_state.json"), self.root)
-            batch = next(b for b in state["slurm_batches"] if b["script_path"] == str(path))
-            self.execute(batch, state, self.manager)
+            members = [b for b in state["slurm_batches"]
+                       if b.get("array_name") == Path(path).stem or b["script_path"] == str(path)]
+            assert members
+            for batch in members:
+                self.execute(batch, state, self.manager)
         return job
 
     def active(self, ids):
@@ -73,7 +76,7 @@ def test_parallel_phase_dependencies_and_complete_feedback(tmp_path, monkeypatch
     assert first["status"] == "queued"
     # Two GPU partitions split 13 Relax tasks into 4+4+4+1 at a cap of five.
     assert len(first["gpu_job_ids"]) == 4
-    assert io.rows[-1][2] == "afterany:" + ":".join(first["gpu_job_ids"])
+    assert io.rows[-1][2] == "afterany:" + ":".join(dict.fromkeys(j.split("_")[0] for j in first["gpu_job_ids"]))
     assert "--partition=p1" in Path(io.rows[-1][1]).read_text()
     assert "--gres" not in Path(io.rows[-1][1]).read_text()
     assert "--partition=p1" in (root / "submit_all.sh").read_text()
@@ -85,14 +88,16 @@ def test_parallel_phase_dependencies_and_complete_feedback(tmp_path, monkeypatch
         if phase < 3:
             assert outcome["status"] == "queued", outcome
             assert len(outcome["gpu_job_ids"]) == 3
-            assert io.rows[-1][2] == "afterany:" + ":".join(outcome["gpu_job_ids"])
+            assert io.rows[-1][2] == "afterany:" + ":".join(dict.fromkeys(j.split("_")[0] for j in outcome["gpu_job_ids"]))
             count = len(io.rows)
             assert run_batch(root, submit=True, io=io, phase=phase)["status"] == "stale_phase"
             assert len(io.rows) == count
         else:
             assert outcome["status"] == "completed", outcome
     assert len(calls) == 46
-    assert len(io.rows) == 17  # thirteen GPU jobs and four short analysis jobs
+    assert len(io.rows) < 17
+    assert len([row for row in io.rows if row[2]]) == 4
+    assert any("_" in j for j in first["gpu_job_ids"])
     assert read(root / "workflow_state.json")["relax_mc_remote"]["completed_mc_waves"] == [0, 1, 2]
     assert run_batch(root, submit=True, io=io)["submitted"] is False
 

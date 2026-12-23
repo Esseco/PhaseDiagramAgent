@@ -9,6 +9,9 @@ import subprocess
 import tempfile
 import zipfile
 
+if "array_groups" not in globals():
+    from phase_agent.tools.slurm.job_arrays import array_groups, array_script
+
 if "preflight_environment" not in globals():
     from phase_agent.tools.remote.environment_preflight import preflight_environment
 
@@ -327,9 +330,12 @@ def _dispatch_package(root, stream, confirmation=None):
             _extract_input(archive, row, target)
     try:
         modules = set()
+        stages = {}
         for job in remaining:
+            stages[job] = set()
             for source in _task_files_for_job(root, job):
                 task = json.loads(source.read_text(encoding="utf-8-sig"))
+                stages[job].add(str(task.get("stage") or ""))
                 if task.get("worker_job") and task.get("stage") in {
                     "relax_and_feature",
                     "deep_search",
@@ -374,19 +380,32 @@ def _dispatch_package(root, stream, confirmation=None):
         (root.with_name(root.name[:-6] + "_output") / "diagnostics.zip").unlink(missing_ok=True)
     receipt.pop("model_preflight", None)
     submitted = 0
-    for job in remaining:
-        target = safe_path(root, job)
-        parent_ids = [receipt["jobs"][parent]["job_id"] for parent in dependencies.get(job, [])]
+    groups = array_groups(
+        (key, safe_path(root, key), (Path(key).name, tuple(sorted(stages[key])),
+                                    tuple(dependencies.get(key, []))))
+        for key in remaining
+    )
+    for members in groups:
+        job = members[0]
+        paths = [safe_path(root, key) for key in members]
+        target = paths[0]
+        if len(paths) > 1:
+            target = array_script(root, paths, "phase-" + archive_hash[:12],
+                                  [script_hashes[key] for key in members])
+        parent_ids = list(dict.fromkeys(
+            receipt["jobs"][parent]["job_id"] for parent in dependencies.get(job, [])
+        ))
         if any(not isinstance(job_id, str) or not job_id.isdigit() for job_id in parent_ids):
             raise ValueError("Invalid submitted dependency job ID")
         command = ["sbatch", "--parsable"]
         if parent_ids:
             command.append("--dependency=afterany:" + ":".join(parent_ids))
         command.append(target.name)
-        if hashlib.sha256(target.read_bytes()).hexdigest() != script_hashes[job]:
+        if len(paths) == 1 and hashlib.sha256(target.read_bytes()).hexdigest() != script_hashes[job]:
             raise ValueError("child script changed after preflight: " + job)
         # Persist intent immediately before the side effect, after validation.
-        receipt["jobs"][job] = {"status": "submitting"}
+        for key in members:
+            receipt["jobs"][key] = {"status": "submitting"}
         save(receipt_path, receipt)
         result = subprocess.run(
             command,
@@ -395,7 +414,8 @@ def _dispatch_package(root, stream, confirmation=None):
             text=True,
         )
         if _qos_limit_rejection(result):
-            receipt["jobs"][job] = {"status": "rejected", "code": _QOS_LIMIT}
+            for key in members:
+                receipt["jobs"][key] = {"status": "rejected", "code": _QOS_LIMIT}
             save(receipt_path, receipt)
             raise QosSubmissionRejected(
                 f"{job}: QOSMaxSubmitJobPerUserLimit; retry this dispatcher when quota allows"
@@ -411,9 +431,14 @@ def _dispatch_package(root, stream, confirmation=None):
                 f"Unexpected sbatch reply for {job}; check Slurm before retry: "
                 + result.stdout.strip()[:1024]
             )
-        receipt["jobs"][job] = {"status": "submitted", "job_id": job_id}
-        if parent_ids:
-            receipt["jobs"][job]["afterany_job_ids"] = parent_ids
+        for index, key in enumerate(members, 1):
+            row = {"status": "submitted", "job_id": job_id}
+            if len(members) > 1:
+                row.update(array_index=index, array_name=target.stem,
+                           array_task_id=f"{job_id}_{index}")
+            if parent_ids:
+                row["afterany_job_ids"] = parent_ids
+            receipt["jobs"][key] = row
         save(receipt_path, receipt)
         submitted += 1
     print(f"New jobs: {submitted}; see {receipt_path.name} for job IDs")

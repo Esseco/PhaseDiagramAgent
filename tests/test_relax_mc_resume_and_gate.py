@@ -54,7 +54,7 @@ def fixture(root):
         worker = root / "jobs" / batch
         worker.mkdir(parents=True)
         script = worker / "GPU.sh"
-        script.write_text("#!/bin/bash\ntrue\n")
+        script.write_text("#!/bin/bash\ntrue\n", newline="\n")
         ids = []
         for n in range(count):
             tid = batch + "-" + str(n)

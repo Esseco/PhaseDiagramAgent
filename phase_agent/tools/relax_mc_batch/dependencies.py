@@ -20,6 +20,7 @@ from phase_agent.tools.relax_mc_batch.run import (
     checkpoint,
     check_submission_receipt,
     submit_once,
+    submit_batches,
     prepare_wave,
     publish,
     SchedulerQueryError,
@@ -59,8 +60,7 @@ def submit_phase(root, state, manager, manifest, io):
         raise RuntimeError("submission_receipt_uncertain; phase dependencies already recorded")
     control["batch_ids"] = [b["batch_id"] for b in batches]
     checkpoint(root, state, manager)
-    for batch in batches:
-        submit_once(root, state, manager, io, batch, batch["script_path"])
+    submit_batches(root, state, manager, io, batches, manifest)
     return submit_analysis(root, state, manager, manifest, io, batches)
 
 
@@ -69,7 +69,7 @@ def submit_analysis(root, state, manager, manifest, io, batches):
     phase = state["relax_mc_remote"]["phase"]
     control = state["relax_mc_remote"]["phase_controllers"][str(phase)]
     check_submission_receipt(control, "analysis")
-    dependency_ids = [b["job_id"] for b in batches]
+    dependency_ids = list(dict.fromkeys(b.get("array_job_id") or b["job_id"] for b in batches))
     if not control.get("job_id"):
         from phase_agent.tools.relax_mc_batch.phase_groups import prepare_groups
 

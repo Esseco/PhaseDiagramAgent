@@ -150,14 +150,13 @@ def resume_batch(root, *, submit=False, expected_plan=None, exclude_nodes=(), io
                         "reason": "approved_startup_failure_retry",
                     }
                 )
-                batch["submission_state"] = "submitting"
-                batch.pop("job_id", None)
-                checkpoint(root, state, manager)
-                kwargs = {"exclude_nodes": exclude_nodes} if exclude_nodes else {}
-                job = io.submit(Path(row["script"]), **kwargs)
-                batch.update(job_id=job, submission_state="submitted")
-                attempt["gpu_job_ids"].append(job)
-                checkpoint(root, state, manager)
+                for key in ("job_id", "submission_state", "array_name", "array_job_id", "array_index"):
+                    batch.pop(key, None)
+            from phase_agent.tools.relax_mc_batch.run import submit_batches
+
+            retry = [by_id[row["batch_id"]] for row in plan["retry_batches"]]
+            submit_batches(root, state, manager, io, retry, manifest, exclude_nodes=exclude_nodes)
+            attempt["gpu_job_ids"] = [batch["job_id"] for batch in retry]
             meta["status"] = "running"
             meta.pop("failure_diagnostics", None)
             meta.pop("scheduler_query_error", None)
