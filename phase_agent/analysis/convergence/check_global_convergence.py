@@ -42,6 +42,7 @@ def check_global_convergence(
             "config_version": state.get("confirmed_config_version"),
         }
     feedback = "stable_feedback_cycles" in config
+    strict_gs = feedback and config.get("ground_state_energy_mae_tolerance") is not None
     required = int(config.get("stable_feedback_cycles", config["stable_model_update_epochs"]))
     minimum_checks = int(config["minimum_recent_dft_checks"])
     invalid_limits = any(
@@ -49,12 +50,16 @@ def check_global_convergence(
         for name in (
             "hull_change_tolerance",
             "final_energy_mae_tolerance",
+            "ground_state_energy_mae_tolerance",
+            "ground_state_force_rmse_tolerance",
             "final_energy_rmse_tolerance",
             "final_force_mae_tolerance",
             "final_force_rmse_tolerance",
             "phase_competition_gap_ev_per_atom",
         )
     )
+    if feedback and (strict_gs != (config.get("ground_state_force_rmse_tolerance") is not None)):
+        invalid_limits = True
     if required <= 0 or minimum_checks < 0 or invalid_limits:
         return {
             "status": "needs_confirmed_convergence_rules",
@@ -134,7 +139,8 @@ def check_global_convergence(
         "model_update_epoch_count": enough_epochs,
         "hull_stable": hull_values_known
         and all(
-            abs(float(row["hull_change"])) <= float(config["hull_change_tolerance"]) for row in tail
+            (abs(float(row["hull_change"])) < float(config["hull_change_tolerance"])
+             if strict_gs else abs(float(row["hull_change"])) <= float(config["hull_change_tolerance"])) for row in tail
         ),
         "ground_states_stable": ground_states_known
         and all(row.get("ground_state_unchanged") is True for row in tail),
@@ -142,7 +148,7 @@ def check_global_convergence(
         and recent_mae is not None
         and within(recent_mae, "final_energy_mae_tolerance"),
     }
-    if config.get("phase_competition_gap_ev_per_atom") is not None:
+    if not strict_gs and config.get("phase_competition_gap_ev_per_atom") is not None:
         checks["competing_phases_agree"] = validation["phase_competition"]["passed"]
     for rule, metric, statistic in (
         ("final_energy_rmse_tolerance", "energy_per_atom", "rmse"),
@@ -160,9 +166,20 @@ def check_global_convergence(
         from phase_agent.analysis.convergence.independent_evidence import ground_state_validation
 
         checked = ground_state_validation(state, version)
-        checks["ground_state_dft_validated"] = checked["fraction"] is not None and checked[
-            "fraction"
-        ] > float(config.get("minimum_ground_state_dft_fraction", 0.6))
+        validation["ground_state"] = checked
+        if strict_gs:
+            checks["ground_state_dft_validated"] = checked["fraction"] == 1.0
+            checks["ground_state_accuracy"] = all(
+                _number(checked.get(metric)) and within(checked[metric], rule)
+                for metric, rule in (
+                    ("energy_mae", "ground_state_energy_mae_tolerance"),
+                    ("force_rmse", "ground_state_force_rmse_tolerance"),
+                )
+            )
+        else:
+            checks["ground_state_dft_validated"] = checked["fraction"] is not None and checked[
+                "fraction"
+            ] > float(config.get("minimum_ground_state_dft_fraction", 0.6))
     missing = []
     if not enough_epochs:
         missing.append(
@@ -180,7 +197,7 @@ def check_global_convergence(
         )
     if not errors_known:
         missing.append("final_frame_dft_error")
-    if validation["phase_competition"]["status"] == "missing_evidence":
+    if not strict_gs and validation["phase_competition"]["status"] == "missing_evidence":
         missing.append("competing_phase_same_frame_dft")
     coverage = state.get("coverage") or state.get("coverage_summary")
     coverage_risk = _coverage_risk(coverage)

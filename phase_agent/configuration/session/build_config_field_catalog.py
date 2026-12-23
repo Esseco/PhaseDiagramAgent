@@ -52,6 +52,8 @@ def build_config_field_catalog(config):
             "convergence.final_energy_rmse_tolerance": "DFT同帧单点能量RMSE阈值，eV/atom；为空时仅报告",
             "convergence.final_force_mae_tolerance": "DFT同帧单点力分量MAE阈值，eV/Å；为空时仅报告",
             "convergence.final_force_rmse_tolerance": "DFT同帧单点力分量RMSE阈值，eV/Å；为空时仅报告",
+            "convergence.ground_state_energy_mae_tolerance": "基态同帧单点能量 MAE 上限，eV/atom",
+            "convergence.ground_state_force_rmse_tolerance": "基态同帧单点力分量 RMSE 上限，eV/Å",
             "convergence.phase_competition_gap_ev_per_atom": "同成分竞争相距MLIP最低能相小于此能差时需DFT单点排序复核，eV/atom",
             "convergence.hull_change_tolerance": "凸包变化阈值，采用相图定义的能量归一化",
             "convergence.stable_model_update_epochs": "连续稳定模型更新轮数，不是训练epoch数",

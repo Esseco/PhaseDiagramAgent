@@ -25,7 +25,7 @@ def evidence():
             "model_version": "m1",
             "method": "mlip",
             "complete": True,
-            "hull_change": 0.001,
+            "hull_change": 0.0003,
             "ground_state_unchanged": True,
         }
     ]
@@ -35,9 +35,12 @@ def evidence():
 def test_new_defaults_are_independent_mlip_feedback_contract():
     c = default_layered_search_config()["convergence"]
     assert c["stable_feedback_cycles"] == 1
+    assert c["hull_change_tolerance"] == 0.001
     assert c["final_energy_mae_tolerance"] == 0.005
-    assert c["final_force_rmse_tolerance"] == 0.05
-    assert c["minimum_ground_state_dft_fraction"] == 0.6
+    assert c["final_force_rmse_tolerance"] == 0.1
+    assert c["ground_state_force_rmse_tolerance"] == 0.05
+    assert c["ground_state_energy_mae_tolerance"] == 0.003
+    assert c["minimum_ground_state_dft_fraction"] == 1.0
 
 
 def test_current_untrained_dft_passes_but_training_geometry_is_excluded():
