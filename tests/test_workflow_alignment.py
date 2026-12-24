@@ -19,9 +19,11 @@ def evidence():
         r["checks_passed"] = True
     for r in s["phase_diagrams"]["mlip"]["entries"]:
         r.update(is_stable=True, ehull=0.0, structure_sha256="geometry-" + r["structure_id"])
+    s["phase_diagrams"]["mlip"]["version"] = "h1"
     s["feedback_cycles"] = [
         {
             "cycle_id": "c1",
+            "hull_version": "h1",
             "model_version": "m1",
             "method": "mlip",
             "complete": True,

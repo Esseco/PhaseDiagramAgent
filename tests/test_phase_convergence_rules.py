@@ -154,7 +154,7 @@ def test_poscar_comment_does_not_duplicate_a_verified_geometry(tmp_path):
 def test_ground_state_mae_counts_training_labels_without_claiming_independence():
     s = evidence()
     s["active_model"]["training_structure_hashes"] = ["geometry-a"]
-    s["dft_dataset_records"][0]["mlip_prediction"]["energy"] += 0.007
+    s["dft_dataset_records"][0]["energy"] -= 0.007
     result = assess(s)
     assert result["checks"]["final_frame_dft_calibrated"]
     assert not result["checks"]["ground_state_accuracy"]
@@ -167,3 +167,19 @@ def test_cycle_binds_phase_change_even_when_ids_match():
     assert compare_phase_envelopes(before, after) == (0.0, False)
     after["entries"][0]["composition"]["Mn"] = 3
     assert compare_phase_envelopes(before, after) == (None, None)
+
+
+@pytest.mark.parametrize("version", [None, "old"])
+def test_feedback_must_refer_to_current_hull(version):
+    s = evidence()
+    s["feedback_cycles"][0]["hull_version"] = version
+    assert not assess(s)["criteria_satisfied"]
+
+
+def test_stale_prediction_cannot_validate_current_ground_state():
+    s = evidence()
+    entry = s["phase_diagrams"]["mlip"]["entries"][0]
+    entry["normalized_total_energy"] += 1.0
+    result = assess(s)
+    assert not result["checks"]["ground_state_dft_validated"]
+    assert not result["criteria_satisfied"]

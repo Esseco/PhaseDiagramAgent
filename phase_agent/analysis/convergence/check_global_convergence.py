@@ -100,6 +100,9 @@ def check_global_convergence(
         )
     tail = epochs[-required:]
     enough_epochs = len(tail) == required
+    if strict_gs and enough_epochs:
+        hull = ((state.get("phase_diagrams") or {}).get("mlip") or {}).get("version")
+        enough_epochs = bool(hull and tail[-1].get("hull_version") == hull)
     change_key = "phase_hull_change" if strict_gs else "hull_change"
     stable_key = "phases_unchanged" if strict_gs else "ground_state_unchanged"
     hull_values_known = enough_epochs and all(_number(row.get(change_key)) for row in tail)

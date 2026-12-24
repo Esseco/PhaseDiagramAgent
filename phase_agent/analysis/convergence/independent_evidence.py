@@ -103,7 +103,17 @@ def ground_state_validation(state, version):
         for r in records
         if r.get("structure_sha256") and by_task[r["task_id"]]
     }
-    keys = {aliases.get(k, k) for k in map(stable_key, stable)}
+    expected = {}
+    for row in stable:
+        key = stable_key(row)
+        key = aliases.get(key, key)
+        try:
+            n = sum(map(float, row["composition"].values()))
+            energy = float(row["normalized_total_energy"]) / n
+        except (KeyError, TypeError, ValueError, AttributeError, ZeroDivisionError):
+            energy = float("nan")
+        expected.setdefault(key, []).append(energy)
+    keys = set(expected)
     total = len(stable) if None in keys else len(keys)
     keys.discard(None)
     energies, forces = build_comparison_tables(
@@ -111,7 +121,15 @@ def ground_state_validation(state, version):
         state.get("dft_mlip_comparisons") or [],
         round_name="ground_state",
     )
-    valid = {r["task_id"] for r in energies if r["comparison_status"] == "completed"}
+    valid = {
+        r["task_id"]
+        for r in energies
+        if r["comparison_status"] == "completed"
+        and all(
+            abs(r["mlip_energy_eV_per_atom"] - energy) <= 1e-8
+            for energy in expected[by_task[r["task_id"]]]
+        )
+    }
     # Keep the latest valid pair in ledger order, independent of task name ordering.
     chosen = {by_task[t]: t for t in by_task if t in valid}
     ids = set(chosen.values())
