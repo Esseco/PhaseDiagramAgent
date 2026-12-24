@@ -27,10 +27,17 @@ def require(condition, reason):
         raise ValueError("external_single_point:" + reason)
 
 
+def _inside(path, root):
+    """Compare resolved ancestors by directory identity across Windows path namespaces."""
+    if path.is_relative_to(root):
+        return True
+    return path.drive != root.drive and any(parent.samefile(root) for parent in path.parents)
+
+
 def _record(item, label, frame, version, digest, root, overrides):
     key = item["sha256"]
     path = Path(frame["structure_path"]).resolve()
-    require(path.is_relative_to(root) and sha256(path.read_bytes()).hexdigest() == key, "geometry")
+    require(_inside(path, root) and sha256(path.read_bytes()).hexdigest() == key, "geometry")
     atoms = Structure.from_file(path)
     n = len(atoms)
     for field, shape in (
@@ -132,7 +139,7 @@ def review(state, root, report, digest, plan):
     sampling = batch["remote_dft_sampling"]
     require(sampling["status"] == "accepted", "sampling")
     path = Path(sampling["result_path"]).resolve()
-    require(path.is_relative_to(root), "sampling_path")
+    require(_inside(path, root), "sampling_path")
     pool = json.loads(path.read_bytes())
     require(
         pool["bundle_id"] == report["bundle_id"] and pool["model_version"] == version,
@@ -208,7 +215,7 @@ def register(control, *, evidence_path, evidence_sha256, plan_path, plan_sha256,
 
     def read(file, expected):
         p = Path(file).resolve()
-        require(p.is_relative_to(root), "outside_project")
+        require(_inside(p, root), "outside_project")
         raw = p.read_bytes()
         require(sha256(raw).hexdigest() == expected, "checksum")
         return json.loads(raw)

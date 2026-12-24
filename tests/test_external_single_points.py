@@ -178,3 +178,23 @@ def test_reject_unconverged_label(case):
     next(iter(case[4]["labels"].values()))["converged"] = False
     with pytest.raises(ValueError, match="label_source"):
         review(*case)
+
+
+def test_outside_sampling_path(case):
+    with pytest.raises(ValueError, match="sampling_path"):
+        review(case[0], case[1] / "other", *case[2:])
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows extended paths")
+def test_mixed_windows_namespaces(case):
+    state, root, *_ = case
+    sampling = state["relax_mc_batches"]["batch"]["remote_dft_sampling"]
+    entry = state["phase_diagrams_by_model"]["v"]["entries"][0]
+    prefix = "\\\\?\\"
+    sampling["result_path"] = prefix + sampling["result_path"]
+    entry["structure_path"] = prefix + entry["structure_path"]
+    assert review(*case)["ground_state"]["fraction"] == 1
+    other = root / "other"
+    other.mkdir()
+    with pytest.raises(ValueError, match="sampling_path"):
+        review(state, other, *case[2:])
