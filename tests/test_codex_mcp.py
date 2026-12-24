@@ -72,6 +72,7 @@ def test_mcp_lists_only_existing_codex_control_tools():
         "phase_register_diagnostic_retry",
         "phase_regenerate_training_preflight",
         "phase_register_external_committee",
+        "phase_register_external_single_points",
         "phase_bind_model_refresh_threshold",
         "phase_finalize_refresh_archive",
         "phase_team_restore_dft_audit",

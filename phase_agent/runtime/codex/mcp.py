@@ -23,6 +23,18 @@ from phase_agent.runtime.codex.team import TOOLS as TEAM_TOOLS, TOOL_NAMES, call
 
 _TOOLS = (
     {
+        "name": "phase_register_external_single_points",
+        "description": "核验外部单点与当前模型逐原子预测，默认只预览。明确批准后可登记证据，不自动接受收敛。",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "required": ["evidence_path","evidence_sha256","plan_path","plan_sha256"],
+            "properties": {
+                **{k: {"type":"string"} for k in ("evidence_path","evidence_sha256","plan_path","plan_sha256")},
+                "commit": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "name": "phase_register_external_committee",
         "description": "登记已训练的外部委员会，按预先冻结的分组划分只评估主模型测试集，不重训、不提交。旧五折方案仅可查询已登记记录。",
         "inputSchema": {
@@ -1462,6 +1474,10 @@ class CodexMcpServer:
             if set(args) != {"observation"}:
                 raise ValueError("invalid_prepared_unsubmitted_evidence_arguments")
             return self.codex.control.register_prepared_unsubmitted_evidence(args["observation"])
+        if name == "phase_register_external_single_points":
+            from phase_agent.runtime.codex.external_single_points import register
+
+            return register(self.codex.control, **args)
         if name == "phase_register_external_committee":
             from phase_agent.runtime.codex.external_committee import register
 
