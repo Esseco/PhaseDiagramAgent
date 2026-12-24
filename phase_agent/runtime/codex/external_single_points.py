@@ -102,7 +102,7 @@ def _record(item, label, frame, version, digest, root, overrides):
     )
 
 
-def review(state, root, report, digest, plan):
+def verified_records(state, root, report, digest, plan):
     """Only accept an exact inventory from an independently pinned calculation plan."""
     version = state["active_model_version"]
     model = state["active_model"]
@@ -175,7 +175,13 @@ def review(state, root, report, digest, plan):
         )
     keys = {geometry_key(r) for r in records}
     require(None not in keys and len(keys) == len(records), "duplicate_geometry")
-    pairs = [dict(task_id=r["task_id"], status="completed") for r in records]
+    return records, [dict(task_id=r["task_id"], status="completed") for r in records]
+
+
+def review(state, root, report, digest, plan):
+    records, pairs = verified_records(state, root, report, digest, plan)
+    version = state["active_model_version"]
+    snapshot = state["phase_diagrams_by_model"][version]
     fresh = [r for r in records if r["dft_data_role"] != "reference"]
     energies, forces = build_comparison_tables(fresh, pairs, round_name=report["bundle_id"])
     require(
