@@ -23,6 +23,19 @@ from phase_agent.runtime.codex.team import TOOLS as TEAM_TOOLS, TOOL_NAMES, call
 
 _TOOLS = (
     {
+        "name": "phase_review_external_convergence",
+        "description": "按已登记单点和冻结训练归档复核收敛。默认预览，仅在用户明确接受该预览后传入 accept_digest。",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "required": ["bundle_id", "rules_path", "excluded_task_ids"],
+            "properties": {
+                "bundle_id": {"type": "string"}, "rules_path": {"type": "string"},
+                "excluded_task_ids": {"type": "array", "items": {"type": "string"}},
+                "accept_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            },
+        },
+    },
+    {
         "name": "phase_register_external_single_points",
         "description": "核验外部单点与当前模型逐原子预测，默认只预览。明确批准后可登记证据，不自动接受收敛。",
         "inputSchema": {
@@ -1474,6 +1487,10 @@ class CodexMcpServer:
             if set(args) != {"observation"}:
                 raise ValueError("invalid_prepared_unsubmitted_evidence_arguments")
             return self.codex.control.register_prepared_unsubmitted_evidence(args["observation"])
+        if name == "phase_review_external_convergence":
+            from phase_agent.runtime.codex.external_convergence import review_convergence
+
+            return review_convergence(self.codex.control, **args)
         if name == "phase_register_external_single_points":
             from phase_agent.runtime.codex.external_single_points import register
 

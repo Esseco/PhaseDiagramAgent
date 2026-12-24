@@ -214,7 +214,10 @@ def check_global_convergence(
         and t.get("status") in {"pending", "running", "submitted", "unknown"}
     ]
     if all(checks.values()):
-        accepted = state.get("user_accepted_convergence") is True
+        # An external preview is accepted only for its bound evidence, never for a later run.
+        accepted = state.get("user_accepted_convergence") is True and not state.get(
+            "external_convergence_acceptance"
+        )
         return {
             "status": "finished" if accepted else "numerical_criteria_satisfied",
             "converged": accepted,

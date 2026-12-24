@@ -67,6 +67,25 @@ def independent_records(state, version):
     return {"status": "completed", "records": selected, "excluded": excluded}
 
 
+def _same_prediction(per_atom, total, count, fp32):
+    if abs(per_atom - total / count) <= 1e-8:
+        return True
+    if not fp32:
+        return False
+    import numpy as np
+
+    # Compare total energies on the model's native grid, never round DFT errors.
+    predicted = per_atom * count
+    a, b = np.float32(total), np.float32(predicted)
+    return bool(
+        np.isfinite(a)
+        and np.isfinite(b)
+        and float(a) == total
+        and abs(float(b) - predicted) <= 1e-12
+        and np.nextafter(a, b) == b
+    )
+
+
 def ground_state_validation(state, version):
     """Score one verified current prediction per distinct stable geometry, including trained ones."""
     from phase_agent.analysis.feedback.dft_comparison_tables import (
@@ -103,16 +122,18 @@ def ground_state_validation(state, version):
         for r in records
         if r.get("structure_sha256") and by_task[r["task_id"]]
     }
+    model = state.get("active_model") or {}
+    fp32 = model.get("version") == version and model.get("mace_default_dtype") == "float32"
     expected = {}
     for row in stable:
         key = stable_key(row)
         key = aliases.get(key, key)
         try:
             n = sum(map(float, row["composition"].values()))
-            energy = float(row["normalized_total_energy"]) / n
+            energy = float(row["normalized_total_energy"]) if n > 0 else float("nan")
         except (KeyError, TypeError, ValueError, AttributeError, ZeroDivisionError):
-            energy = float("nan")
-        expected.setdefault(key, []).append(energy)
+            energy, n = float("nan"), 1
+        expected.setdefault(key, []).append((energy, n))
     keys = set(expected)
     total = len(stable) if None in keys else len(keys)
     keys.discard(None)
@@ -126,8 +147,8 @@ def ground_state_validation(state, version):
         for r in energies
         if r["comparison_status"] == "completed"
         and all(
-            abs(r["mlip_energy_eV_per_atom"] - energy) <= 1e-8
-            for energy in expected[by_task[r["task_id"]]]
+            _same_prediction(r["mlip_energy_eV_per_atom"], energy, n, fp32)
+            for energy, n in expected[by_task[r["task_id"]]]
         )
     }
     # Keep the latest valid pair in ledger order, independent of task name ordering.
