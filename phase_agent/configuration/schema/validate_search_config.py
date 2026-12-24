@@ -102,6 +102,8 @@ def validate_search_config(config: dict, *, stage="full") -> dict:
         "final_energy_rmse_tolerance",
         "final_force_mae_tolerance",
         "final_force_rmse_tolerance",
+        "ground_state_energy_mae_tolerance",
+        "ground_state_force_rmse_tolerance",
         "phase_competition_gap_ev_per_atom",
     ):
         value = convergence.get(

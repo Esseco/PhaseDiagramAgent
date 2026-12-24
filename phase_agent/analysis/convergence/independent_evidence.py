@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 
 
 def geometry_key(record):
@@ -67,23 +68,80 @@ def independent_records(state, version):
 
 
 def ground_state_validation(state, version):
-    from phase_agent.analysis.feedback.dft_comparison_tables import build_comparison_tables
+    """Score one verified current prediction per distinct stable geometry, including trained ones."""
+    from phase_agent.analysis.feedback.dft_comparison_tables import (
+        build_comparison_tables,
+        comparison_metrics,
+    )
 
     snapshot = (state.get("phase_diagrams") or {}).get("mlip") or {}
     if snapshot.get("model_version") != version or snapshot.get("status") != "completed":
         return {"fraction": None, "validated": 0, "total": 0}
-    stable = {geometry_key(r): r for r in snapshot.get("entries") or [] if r.get("is_stable")}
-    # Missing geometry cannot silently shrink the denominator.
-    total = (
-        len(stable)
-        if None not in stable
-        else sum(bool(r.get("is_stable")) for r in snapshot.get("entries", []))
+    stable = [r for r in snapshot.get("entries", []) if r.get("is_stable")]
+
+    # A hull row can carry just a POSCAR digest, while the label also has coordinates.
+    # Bind both representations through a verified single-point record.
+    def stable_key(row):
+        path = row.get("structure_path")
+        digest = row.get("structure_sha256")
+        if not row.get("structure") and path and digest and Path(path).is_file():
+            if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest:
+                return None
+            return geometry_key({"structure": path}) or digest
+        return geometry_key(row)
+
+    records = [
+        r
+        for r in state.get("dft_dataset_records") or []
+        if r.get("checks_passed") is True
+        and r.get("model_version") == version
+        and r.get("stage") == "dft_single_point"
+    ]
+    by_task = {r["task_id"]: stable_key(r) for r in records}
+    aliases = {
+        r["structure_sha256"]: by_task[r["task_id"]]
+        for r in records
+        if r.get("structure_sha256") and by_task[r["task_id"]]
+    }
+    expected = {}
+    for row in stable:
+        key = stable_key(row)
+        key = aliases.get(key, key)
+        try:
+            n = sum(map(float, row["composition"].values()))
+            energy = float(row["normalized_total_energy"]) / n
+        except (KeyError, TypeError, ValueError, AttributeError, ZeroDivisionError):
+            energy = float("nan")
+        expected.setdefault(key, []).append(energy)
+    keys = set(expected)
+    total = len(stable) if None in keys else len(keys)
+    keys.discard(None)
+    energies, forces = build_comparison_tables(
+        [r for r in records if by_task[r["task_id"]] in keys],
+        state.get("dft_mlip_comparisons") or [],
+        round_name="ground_state",
     )
-    records = [r for r in state.get("dft_dataset_records") or [] if r.get("checks_passed") is True]
-    energies, _ = build_comparison_tables(
-        records, state.get("dft_mlip_comparisons") or [], round_name="ground_state"
+    valid = {
+        r["task_id"]
+        for r in energies
+        if r["comparison_status"] == "completed"
+        and all(
+            abs(r["mlip_energy_eV_per_atom"] - energy) <= 1e-8
+            for energy in expected[by_task[r["task_id"]]]
+        )
+    }
+    # Keep the latest valid pair in ledger order, independent of task name ordering.
+    chosen = {by_task[t]: t for t in by_task if t in valid}
+    ids = set(chosen.values())
+    metrics = comparison_metrics(
+        [r for r in energies if r["task_id"] in ids],
+        [r for r in forces if r["task_id"] in ids],
+        {"model_version": version},
     )
-    valid = {r["task_id"] for r in energies if r["comparison_status"] == "completed"}
-    checked = {geometry_key(r) for r in records if r.get("task_id") in valid}
-    count = len((set(stable) - {None}) & checked)
-    return {"fraction": count / total if total else None, "validated": count, "total": total}
+    return {
+        "fraction": len(ids) / total if total else None,
+        "validated": len(ids),
+        "total": total,
+        "energy_mae": metrics["energy_per_atom"]["mae"],
+        "force_rmse": metrics["forces"]["rmse"],
+    }

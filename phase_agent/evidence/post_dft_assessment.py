@@ -166,6 +166,8 @@ def post_dft_assessment(state, config=None):
     conv = feedback_rules(config.get("convergence") or {})
     energy_tol = float(conv["final_energy_mae_tolerance"])
     force_tol = float(conv["final_force_rmse_tolerance"])
+    gs_energy_tol = float(conv.get("ground_state_energy_mae_tolerance", energy_tol))
+    gs_force_tol = float(conv.get("ground_state_force_rmse_tolerance", force_tol))
 
     def _metric_val(metric_dict, name, stat):
         entry = (metric_dict or {}).get(name)
@@ -176,12 +178,12 @@ def post_dft_assessment(state, config=None):
     sample_e_mae = _metric_val(sample_metrics, "energy_per_atom", "mae")
     sample_f_rmse = _metric_val(sample_metrics, "forces", "rmse")
     gs_error_high = bool(
-        (gs_e_mae is not None and gs_e_mae > energy_tol)
-        or (gs_f_rmse is not None and gs_f_rmse > force_tol)
+        (gs_e_mae is not None and gs_e_mae >= gs_energy_tol)
+        or (gs_f_rmse is not None and gs_f_rmse >= gs_force_tol)
     )
     sample_error_high = bool(
-        (sample_e_mae is not None and sample_e_mae > energy_tol)
-        or (sample_f_rmse is not None and sample_f_rmse > force_tol)
+        (sample_e_mae is not None and sample_e_mae >= energy_tol)
+        or (sample_f_rmse is not None and sample_f_rmse >= force_tol)
     )
     untrained_count = len(untrained_valid_ids)
     data_sufficient = untrained_count >= minimum
@@ -197,7 +199,7 @@ def post_dft_assessment(state, config=None):
         and not sampling_conflict
     )
     gs_only_mode = bool(conv.get("gs_only_convergence_mode", True))
-    gs_converged = gs_complete and gs_e_mae < energy_tol and gs_f_rmse < force_tol
+    gs_converged = gs_complete and gs_e_mae < gs_energy_tol and gs_f_rmse < gs_force_tol
     if high_loss or failure_review or role_review or not gs_complete:
         route_hint = "review"
     elif gs_error_high or (sample_error_high and not gs_only_mode):
@@ -253,6 +255,8 @@ def post_dft_assessment(state, config=None):
         "post_dft_decision_signals": {
             "energy_mae_tolerance": energy_tol,
             "force_rmse_tolerance": force_tol,
+            "gs_energy_mae_tolerance": gs_energy_tol,
+            "gs_force_rmse_tolerance": gs_force_tol,
             "gs_energy_mae": gs_e_mae,
             "gs_force_rmse": gs_f_rmse,
             "sample_energy_mae": sample_e_mae,

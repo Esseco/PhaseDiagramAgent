@@ -32,6 +32,74 @@ def compare_hulls(before, after):
     return change, ground(old) == ground(new) if old and new else None
 
 
+def compare_phase_envelopes(before, after):
+    """Compare per-atom hulls on both sets of vertices, independent of cell size and IDs."""
+    import numpy as np
+
+    if (
+        not before
+        or not before.get("model_version")
+        or before["model_version"] != after.get("model_version")
+        or not before.get("energy_basis_id")
+        or before["energy_basis_id"] != after.get("energy_basis_id")
+    ):
+        return None, None
+
+    def vertices(snapshot):
+        values, phases = {}, {}
+        frameworks = set()
+        for row in snapshot.get("entries") or []:
+            if row.get("source_version") not in (None, snapshot["model_version"]):
+                raise ValueError("mixed model versions")
+            if not row.get("is_stable"):
+                continue
+            if row.get("phase_identification_status") not in (None, "identified") or not row.get(
+                "phase"
+            ):
+                raise ValueError("unverified vertex")
+            comp = row["composition"]
+            count = sum(map(float, comp.values()))
+            host = count - float(comp.get("Na", 0))
+            if host <= 0:
+                raise ValueError("missing host")
+            frameworks.add(
+                tuple(
+                    sorted(
+                        (k, round(float(v) / host, 10)) for k, v in comp.items() if k != "Na" and v
+                    )
+                )
+            )
+            x = round(float(comp.get("Na", 0)) / count, 12)
+            energy = float(row["normalized_total_energy"]) / count
+            if not isfinite(energy) or not 0 <= x <= 1:
+                raise ValueError("invalid vertex")
+            values[x] = min(energy, values.get(x, energy))
+            phases.setdefault(x, set()).add(row["phase"])
+        return sorted(values), values, phases, frameworks
+
+    try:
+        old, a, pa, host_a = vertices(before)
+        new, b, pb, host_b = vertices(after)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, AttributeError):
+        return None, None
+    if len(host_a | host_b) != 1:
+        return None, None
+    if not old or not new or old[0] != new[0] or old[-1] != new[-1]:
+        return None, None
+    # Atomic fraction makes energy per atom linear on each tie line.
+    grid = sorted(a.keys() | b.keys())
+    delta = np.interp(grid, old, [a[x] for x in old]) - np.interp(grid, new, [b[x] for x in new])
+
+    def phases_at(x, xs, phases):
+        if x in phases:
+            return phases[x]
+        i = np.searchsorted(xs, x)
+        return phases[xs[i - 1]] | phases[xs[i]]
+
+    same = all(phases_at(x, old, pa) == phases_at(x, new, pb) for x in grid)
+    return float(np.max(np.abs(delta))), same
+
+
 def record_feedback_cycle(state):
     version = state.get("active_model_version")
     snapshot = (state.get("phase_diagrams") or {}).get("mlip") or {}
@@ -91,6 +159,7 @@ def record_feedback_cycle(state):
             continue  # Legacy/unrelated DFT cannot prove a new search feedback cycle.
         baseline = (state.get("mlip_feedback_baselines") or {}).get(version)
         change, unchanged = compare_hulls(baseline, snapshot)
+        delta, same_phases = compare_phase_envelopes(baseline, snapshot)
         cycles.append(
             {
                 "cycle_id": batch["scope_key"],
@@ -98,6 +167,8 @@ def record_feedback_cycle(state):
                 "method": "mlip",
                 "complete": True,
                 "hull_change": change,
+                "phase_hull_change": delta,
+                "phases_unchanged": same_phases,
                 "ground_state_unchanged": unchanged,
                 "hull_version": snapshot.get("version"),
                 "dft_task_ids": batch["recovered_task_ids"],
