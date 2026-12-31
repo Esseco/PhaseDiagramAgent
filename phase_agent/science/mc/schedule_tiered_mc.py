@@ -173,7 +173,7 @@ def schedule_tiered_mc(
         if hb:
             base = _initial_band(candidate, policy)
             base_steps = int(base["max_mc_steps"])
-            base_patience = int(base["patience_steps"])
+            base_patience = _patience(base)
             resource_tier = (
                 _hb_resource_tier(candidate, previous, policy) if previous else "initial"
             )
@@ -201,7 +201,7 @@ def schedule_tiered_mc(
             "planned_relative_cost": requested,
             "max_mc_steps": requested,
             "requested_max_mc_steps": requested,
-            "patience_steps": int(tier["patience_steps"]),
+            "patience_steps": _patience(tier),
             "min_improvement": float(tier["min_improvement"]),
             "seed": seed + segment_index + len(actions),
             "tier": tier.get("name", tier_index),
@@ -656,7 +656,7 @@ def _initial_band(candidate, policy):
         return {
             "name": "unknown_reference_exploration",
             "max_mc_steps": policy["exploration_max_mc_steps"],
-            "patience_steps": policy["exploration_patience_steps"],
+            "patience_steps": policy.get("exploration_patience_steps"),
             "min_improvement": 0.001,
         }
     for index, band in enumerate(bands):
@@ -665,16 +665,22 @@ def _initial_band(candidate, policy):
     return {
         "name": "high_ehull_exploration",
         "max_mc_steps": policy["exploration_max_mc_steps"],
-        "patience_steps": policy["exploration_patience_steps"],
+        "patience_steps": policy.get("exploration_patience_steps"),
         "min_improvement": 0.001,
     }
 
 
+def _patience(tier):
+    value = tier.get("patience_steps")
+    return None if value is None else int(value)
+
+
 def _validate_tiers(tiers):
     for tier in tiers:
-        for key in ("max_mc_steps", "patience_steps", "min_improvement"):
+        for key in ("max_mc_steps", "min_improvement"):
             if tier.get(key) is None:
                 raise ValueError(f"MC tier missing {key}")
+        patience = _patience(tier)
         steps = int(tier["max_mc_steps"])
-        if steps <= 0 or int(tier["patience_steps"]) <= 0:
+        if steps <= 0 or (patience is not None and patience <= 0):
             raise ValueError("MC tiers must have positive max_mc_steps and patience")

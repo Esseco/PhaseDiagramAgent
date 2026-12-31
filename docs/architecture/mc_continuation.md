@@ -1,6 +1,6 @@
 # Shared feedback-tier MC continuation
 
-The unified workflow reuses the existing MC scheduler, State, task/approval/preview and HPC interfaces. Initial selection is unchanged: protected hull ground and near-degenerate competitors, phase/composition/structure coverage, favor low Ehull plus about10%exploration. Initial Ehull<=10,<=20,<=40,>40meV/atom maps to100/10,80/8,60/6,40/4steps/patience.
+The unified workflow reuses the existing MC scheduler, State, task/approval/preview and HPC interfaces. Initial selection is unchanged: protected hull ground and near-degenerate competitors, phase/composition/structure coverage, favor low Ehull plus about10%exploration. Initial Ehull<=10,<=20,<=40,>40meV/atom maps to 100, 80, 60 or 40 steps. New segments disable patience unless explicitly requested.
 
 ## Same feedback standard for both additions
 After each completed wave update the existing phase diagram and classify each branch using current-model latest Ehull and previous-segment energy improvement per atom. Missing improvement is explicitly unknown, conservatively classified with weak; never fabricated as measured zero.
@@ -14,10 +14,10 @@ After each completed wave update the existing phase diagram and classify each br
 
 | Resource tier | New segment maximum steps | Patience |
 | --- | --- | --- |
-| high |200|20|
-| medium |150|15|
-| low |100|10|
-| exploration |50|5|
+| high |200|off|
+| medium |150|off|
+| low |100|off|
+| exploration |50|off|
 
 Both additions use this identical table; budget can decrease or increase with feedback. It no longer doubles with segment number. At most3segments per branch/model. Restart from the prior result structure with a recorded seed; no exact Markov-chain checkpoint claim.
 

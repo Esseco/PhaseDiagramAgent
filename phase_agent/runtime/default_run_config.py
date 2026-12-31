@@ -71,19 +71,19 @@ def default_run_config() -> dict[str, Any]:
                 {
                     "name": "small",
                     "max_mc_steps": 10,
-                    "patience_steps": 3,
+                    "patience_steps": None,
                     "min_improvement": 0.001,
                 },
                 {
                     "name": "medium",
                     "max_mc_steps": 30,
-                    "patience_steps": 6,
+                    "patience_steps": None,
                     "min_improvement": 0.001,
                 },
                 {
                     "name": "large",
                     "max_mc_steps": 90,
-                    "patience_steps": 12,
+                    "patience_steps": None,
                     "min_improvement": 0.0005,
                 },
             ],

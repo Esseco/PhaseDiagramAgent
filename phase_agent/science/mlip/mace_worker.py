@@ -544,6 +544,9 @@ def run_mace_worker(job: dict) -> dict:
         min_improvement = None
     if "patience_steps" in parameters:
         parameters["patience"] = parameters.pop("patience_steps")
+    elif operation == "mc":
+        # Omission would silently restore the backend default of ten steps.
+        parameters.setdefault("patience", None)
 
     model_paths = job.get("model_paths")
     mace_head = parameters.pop("mace_head", None)
