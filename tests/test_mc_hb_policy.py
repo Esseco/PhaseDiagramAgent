@@ -66,7 +66,7 @@ def test_halving_80_40_20_and_shared_feedback_resources():
     assert source["completed_count"] == 40
     third = schedule(candidates, state)
     assert len(third["actions"]) == 20
-    for result, pair in [(first, (80, 8)), (second, (150, 15)), (third, (150, 15))]:
+    for result, pair in [(first, (80, None)), (second, (150, None)), (third, (150, None))]:
         assert {(row["max_mc_steps"], row["patience_steps"]) for row in result["actions"]} == {pair}
         assert all(row["min_improvement"] is None for row in result["actions"])
     assert schedule(candidates, complete(third))["actions"] == []
@@ -78,7 +78,7 @@ def test_four_initial_bands_and_reclassification_after_ehull_change(gap, steps):
     first = schedule(candidates, random_exploration_fraction=1)
     assert len(first["actions"]) == 10
     assert all(
-        row["max_mc_steps"] == steps and row["patience_steps"] == steps // 10
+        row["max_mc_steps"] == steps and row["patience_steps"] is None
         for row in first["actions"]
     )
     # Both additions reclassify against latest Ehull and segment feedback.
@@ -86,7 +86,7 @@ def test_four_initial_bands_and_reclassification_after_ehull_change(gap, steps):
         row["relaxed_ehull"] = 0.015
     second = schedule(candidates, complete(first))
     assert all(
-        row["max_mc_steps"] == 150 and row["patience_steps"] == 15 for row in second["actions"]
+        row["max_mc_steps"] == 150 and row["patience_steps"] is None for row in second["actions"]
     )
 
 
@@ -187,8 +187,8 @@ def test_both_additions_use_ninety_ten_main_and_seeded_exploration():
     assert sum(row["selection_group"] == "main" for row in second["actions"]) == 18
     assert sum(row["selection_group"] == "exploration" for row in second["actions"]) == 2
     assert {(row["max_mc_steps"], row["patience_steps"]) for row in second["actions"]} == {
-        (150, 15),
-        (100, 10),
+        (150, None),
+        (100, None),
     }
     assert second["actions"] == schedule(list(reversed(candidates)), state)["actions"]
     third = schedule(candidates, complete(second))
@@ -196,8 +196,8 @@ def test_both_additions_use_ninety_ten_main_and_seeded_exploration():
     assert sum(row["selection_group"] == "main" for row in third["actions"]) == 9
     assert sum(row["selection_group"] == "exploration" for row in third["actions"]) == 1
     assert {(row["max_mc_steps"], row["patience_steps"]) for row in third["actions"]} == {
-        (150, 15),
-        (100, 10),
+        (150, None),
+        (100, None),
     }
     explore = lambda result: {
         row["branch_id"]
@@ -385,8 +385,12 @@ def test_mc_dry_run_calls_no_handlers_and_creates_no_tasks(mode, tmp_path, monke
 
 
 @pytest.mark.parametrize("configured", [None, 0.5])
+@pytest.mark.parametrize("options,expected", [
+    ({}, None), ({"patience_steps": None, "patience": 99}, None),
+    ({"patience_steps": 10, "patience": 99}, 10),
+])
 def test_mc_worker_leaves_library_default_stopping_threshold_untouched(
-    tmp_path, monkeypatch, configured
+    tmp_path, monkeypatch, configured, options, expected
 ):
     import sys
     from types import SimpleNamespace
@@ -426,11 +430,11 @@ def test_mc_worker_leaves_library_default_stopping_threshold_untouched(
             "output_directory": str(tmp_path),
             "segment_budget": 100,
             "stopping_threshold_source": "library_default",
-            "parameters": {"patience_steps": 10, "patience": 99, "min_improvement": configured},
+            "parameters": {"min_improvement": configured, **options},
         }
     )
     assert captured["threshold"] is sentinel
-    assert captured["max_steps"] == 100 and captured["patience"] == 10
+    assert captured["max_steps"] == 100 and captured["patience"] == expected
 
 
 def test_prepared_mc_payload_omits_inherited_threshold_and_is_not_submitted(tmp_path):
@@ -464,4 +468,4 @@ def test_prepared_mc_payload_omits_inherited_threshold_and_is_not_submitted(tmp_
     ]
     assert payload["stopping_threshold_source"] == "library_default"
     assert "min_improvement" not in payload["parameters"]
-    assert payload["segment_budget"] == 100 and payload["parameters"]["patience_steps"] == 10
+    assert payload["segment_budget"] == 100 and payload["parameters"]["patience_steps"] is None

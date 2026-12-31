@@ -7,14 +7,14 @@ import pytest
 
 def test_default_initial_and_followup_budgets():
     policy = default_layered_search_config()["mc_policy"]
-    for gap, steps, patience in [(0.005, 100, 10), (0.015, 80, 8), (0.03, 60, 6), (0.05, 40, 4)]:
+    for gap, steps, patience in [(0.005, 100, None), (0.015, 80, None), (0.03, 60, None), (0.05, 40, None)]:
         actual = _initial_band({"relaxed_ehull": gap}, policy)
         assert actual["max_mc_steps"] == steps
         assert actual["patience_steps"] == patience
     assert [(t["max_mc_steps"], t["patience_steps"]) for t in policy["tiers"]] == [
-        (100, 10),
-        (200, 20),
-        (200, 20),
+        (100, None),
+        (200, None),
+        (200, None),
     ]
     _validate_tiers(policy["tiers"])
     previous = [
@@ -35,3 +35,11 @@ def test_nonpositive_tier_budgets_still_rejected(field):
     tier = {"max_mc_steps": 200, "patience_steps": 20, "min_improvement": 0.001, field: 0}
     with pytest.raises(ValueError, match="positive"):
         _validate_tiers([tier])
+
+
+def test_optional_patience_preserves_saved_integer_strings():
+    from phase_agent.science.mc.schedule_tiered_mc import _patience
+
+    assert _patience({}) is None
+    assert _patience({"patience_steps": None}) is None
+    assert _patience({"patience_steps": "10"}) == 10

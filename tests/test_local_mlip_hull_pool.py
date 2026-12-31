@@ -95,4 +95,4 @@ def test_current_default_first_mc_bands():
     by_branch = {row["branch_id"]: row for row in result["actions"]}
     assert [
         (by_branch[f"b{i}"]["max_mc_steps"], by_branch[f"b{i}"]["patience_steps"]) for i in range(3)
-    ] == [(100, 10), (80, 8), (60, 6)]
+    ] == [(100, None), (80, None), (60, None)]

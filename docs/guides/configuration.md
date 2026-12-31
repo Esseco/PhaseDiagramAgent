@@ -134,7 +134,7 @@ DFT action_costs 从 default_budget_rules 派生，正式主动学习以 run_con
 
 建议在同一后端、模型和DFT参数下记录原子数、MC步数、离子步数、核数/GPU数、耗时及任务状态，用同组任务资源消耗的中位数校准 task_cost 和指数。CPU核时与GPU时需明确换算权重；不能直接相加。后端 actual_cost 必须换算成同一 relative_cost 单位再提交。优先使用可靠调度器记录中的 GPU 数与实际运行秒数计算 `actual_gpu_core_hours`。没有实测值时 `actual_cost` 保持 null；预算台账另存 `estimated_cost`、`accounted_cost` 和估计依据。已知实际步数可用于释放部分预留，但不能改名为实测 GPU 成本；连实际步数也未知时以预留额作为保守估计上界。
 
-MC 任务分别保存 `max_mc_steps/requested_max_mc_steps`、`patience_steps`、
+新 MC 搜索和续搜默认传入 `patience_steps: null`，在步数上限内持续搜索。候选耗尽、重复提案上限和安全检查仍可使搜索提前结束。显式任务可用正整数指定早停窗口。MC 任务分别保存 `max_mc_steps/requested_max_mc_steps`、`patience_steps`、
 `min_improvement`、`actual_mc_steps`、`stop_reason`、请求预算、预留成本、实测成本
 和估计成本。`patience_steps` 是早停参数，不是实际执行步数。失败、超时和取消若有
 已消耗成本同样结算；settlement ID 与 task ID 保证重复回收不重复扣费。

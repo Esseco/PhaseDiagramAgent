@@ -9,3 +9,5 @@ New task preparation automatically merges recovered `mc_occupations.bin` deltas 
 `max_duplicate_trials=100` limits consecutive duplicate proposals; stopping sets `duplicate_trial_limit`. Duplicate proposals do not consume effective MC steps or patience. This limit indicates failure to find a fresh proposal within the budget, not exhaustive enumeration.
 
 Old tasks can backfill retained initial/final structures only. Unsaved historical trials cannot be reconstructed. Existing submission packages are unchanged; regenerated/new packages bundle the updated backend automatically. Concurrent jobs seeded before either returns do not share a live remote index.
+
+New MC segments default to `patience_steps: null`. The worker passes `patience=None` explicitly. A positive window on an explicit task still requests early stopping. Step budgets, duplicate limits, safety checks and historical stop reasons are preserved.

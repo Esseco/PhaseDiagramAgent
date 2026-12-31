@@ -124,6 +124,8 @@ def validate_search_config(config: dict, *, stage="full") -> dict:
             missing.append("mc_policy.tiers")
         for index, tier in enumerate(tiers):
             for field in ("max_mc_steps", "patience_steps", "min_improvement"):
+                if field == "patience_steps" and tier.get(field) is None:
+                    continue
                 if tier.get(field) is None:
                     missing.append(f"mc_policy.tiers[{index}].{field}")
                 elif (

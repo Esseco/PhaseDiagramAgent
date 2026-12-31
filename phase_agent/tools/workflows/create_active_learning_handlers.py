@@ -623,7 +623,7 @@ def _allocate_mc_bohb(*, action, context):
                 {
                     "name": str(value),
                     "max_mc_steps": value,
-                    "patience_steps": max(1, value // 3),
+                    "patience_steps": None,
                     "min_improvement": 0.001,
                 }
                 for value in bohb.get("budget_levels", [10, 30, 90])
